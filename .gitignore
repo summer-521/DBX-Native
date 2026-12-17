@@ -4,5 +4,6 @@ macos/.build/
 macos/DBX Native.app/
 macos/.swiftpm/
 upstream-dbx/
+dist/
 *.xcuserstate
 DerivedData/

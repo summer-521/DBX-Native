@@ -3,10 +3,19 @@ import Foundation
 import PackageDescription
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let rustLibDir = packageDir
+let rustTargetDir = packageDir
     .deletingLastPathComponent()
-    .appendingPathComponent("rust/target/debug")
-    .path
+    .appendingPathComponent("rust/target")
+
+func rustLinkerFlags(for profile: String) -> [String] {
+    let rustLibDir = rustTargetDir.appendingPathComponent(profile).path
+    return [
+        "-L", rustLibDir,
+        "-ldbx_ffi",
+        "-Xlinker", "-rpath",
+        "-Xlinker", rustLibDir,
+    ]
+}
 
 let package = Package(
     name: "DBXNative",
@@ -35,12 +44,8 @@ let package = Package(
             dependencies: ["DBXFFI"],
             path: "Sources/DBXNative",
             linkerSettings: [
-                .unsafeFlags([
-                    "-L", rustLibDir,
-                    "-ldbx_ffi",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", rustLibDir,
-                ])
+                .unsafeFlags(rustLinkerFlags(for: "debug"), .when(configuration: .debug)),
+                .unsafeFlags(rustLinkerFlags(for: "release"), .when(configuration: .release))
             ]
         )
     ]

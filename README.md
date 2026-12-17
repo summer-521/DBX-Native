@@ -40,6 +40,32 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
 
 产物位于 `macos/DBX Native.app`。脚本会使用本机 ad-hoc 签名对应用包签名。
 
+### 打 Release 包（自用）
+
+先编译 Release 版 Rust 动态库，再以 Release 配置构建并打包应用：
+
+```bash
+./scripts/build-rust-ffi.sh release
+./scripts/run-app.sh --release --build-only
+open "macos/DBX Native.app"
+```
+
+如果希望构建后直接启动，省略 `--build-only` 即可。需要自定义版本号时：
+
+```bash
+DBX_VERSION=0.2.0 DBX_BUILD_NUMBER=2 ./scripts/run-app.sh --release --build-only
+```
+
+脚本会移除构建目录的绝对 rpath，让应用包只加载 `Contents/Frameworks/libdbx_ffi.dylib`，随后使用本机 ad-hoc 签名。该应用包可直接拖入“应用程序”目录，在本机自用，无需 Apple Developer 账号；如果要公开分发给其他 Mac 用户，则需要使用 Developer ID 签名并完成 Apple 公证。
+
+可将成品压缩留档：
+
+```bash
+mkdir -p dist
+ditto -c -k --norsrc --noextattr --keepParent \
+  "macos/DBX Native.app" "dist/DBX-Native-0.1.0-$(uname -m).zip"
+```
+
 ## 目录结构
 
 ```text
