@@ -1,0 +1,890 @@
+import AppKit
+import DBXFFI
+import Foundation
+import Observation
+
+@Observable
+@MainActor
+final class AppState {
+    let backend: DBXBackend
+    private static let savedProfilesKey = "com.dbx.native.savedProfiles.v1"
+    private static let savedGroupsKey = "com.dbx.native.savedGroups.v1"
+    private static let queryHistoryKey = "com.dbx.native.queryHistory.v1"
+    private static let savedQueriesKey = "com.dbx.native.savedQueries.v1"
+
+    var connectionGroups: [ConnectionGroup] = []
+    var expandedGroupIDs: Set<String> = []
+    var creatingConnectionGroupID: String?
+    var profiles: [ConnectionProfile] = []
+    var selectedProfileID: String?
+    var connectedIDs: Set<String> = []
+
+    // 侧边栏树形结构数据缓存与过滤
+    var sidebarFilter: String = ""
+    var databasesByConnection: [String: [DatabaseNode]] = [:]
+    var schemasByDatabase: [String: [String]] = [:]
+    var tablesByDatabase: [String: [TableNode]] = [:]
+    var objectsByDatabase: [String: [DatabaseObjectItem]] = [:]
+    var columnsByTable: [String: [ColumnMetadata]] = [:]
+    var expandedConnectionIDs: Set<String> = []
+    var openedDatabaseKeys: Set<String> = []
+    var expandedDatabaseKeys: Set<String> = []
+    var expandedSchemaKeys: Set<String> = []
+    var expandedCategoryKeys: Set<String> = []
+
+    // 对象浏览器视图状态（单击库/Schema 或分类时展示）
+    var showingObjectBrowser: Bool = false
+    var objectBrowserFilter: ObjectBrowserFilter = .all
+    var objectSearchText: String = ""
+    var selectedObjectID: String?
+
+    var selectedDatabase: String?
+    var selectedSchema: String?
+    var selectedTable: String?
+
+    // 多标签页 SQL 工作区 & 表设计器标签页
+    var sqlTabs: [SQLWorkspaceTab] = []
+    var activeTabID: UUID?
+    var designerTabs: [TableDesignerDraft] = []
+    var activeDesignerID: UUID?
+    var importTarget: ImportTarget?
+
+    // 高危 SQL 确认拦截
+    var pendingDangerousSQL: String?
+    var pendingDangerousDatabase: String?
+    var pendingDangerousSchema: String?
+    var pendingDangerousConnectionID: String?
+    var dangerousSQLReason: String?
+
+    // Redis 工作区状态
+    var redisKeys: [RedisKeyItem] = []
+    var redisNextCursor: UInt64 = 0
+    var redisPattern: String = "*"
+    var selectedRedisKey: RedisKeyItem?
+    var redisValueDetail: RedisValueDetail?
+    var redisValueText: String = ""
+    var redisTTLInput: String = "-1"
+    var redisCLIInput: String = ""
+    var redisCLIOutput: String = ""
+    var redisCLIHistory: [String] = []
+    var showNewRedisKeySheet: Bool = false
+    var openedRedisDatabases: [String: [String]] = [:]
+    var redisSlowlogText: String = ""
+
+    // 全局 UI 状态
+    var isBusy: Bool = false
+    var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
+    var errorMessage: String?
+
+    var showInspector: Bool = false
+    var showConnectionSheet: Bool = false
+    var showInsertRowSheet: Bool = false
+    var showSaveQuerySheet: Bool = false
+    var editingProfile: ConnectionProfile?
+    var createDatabaseTarget: ConnectionProfile?
+    var queryHistory: [QueryHistoryItem] = []
+    var savedQueries: [SavedQueryItem] = []
+
+    init(backend: DBXBackend = RustFFIBackend()) {
+        self.backend = backend
+        let loadedGroups = Self.loadSavedGroups()
+        self.connectionGroups = loadedGroups
+        self.expandedGroupIDs = Set(loadedGroups.map(\.id))
+        self.profiles = Self.loadSavedProfiles()
+        self.queryHistory = Self.loadQueryHistory()
+        self.savedQueries = Self.loadSavedQueries()
+    }
+
+    var activeProfile: ConnectionProfile? {
+        profiles.first { $0.id == selectedProfileID }
+    }
+
+    var activeTabIndex: Int? {
+        guard let id = activeTabID else { return nil }
+        return sqlTabs.firstIndex { $0.id == id }
+    }
+
+    var activeTab: SQLWorkspaceTab? {
+        guard let idx = activeTabIndex else { return nil }
+        return sqlTabs[idx]
+    }
+
+    var columns: [ColumnMetadata] {
+        activeTab?.columns ?? []
+    }
+
+    var sqlText: String {
+        get { activeTab?.sqlText ?? "" }
+        set {
+            if let idx = activeTabIndex {
+                sqlTabs[idx].sqlText = newValue
+            }
+        }
+    }
+
+    var queryResult: QueryResultSet? {
+        get { activeTab?.result }
+        set {
+            if let idx = activeTabIndex {
+                sqlTabs[idx].result = newValue
+            }
+        }
+    }
+
+    var selectedRowIndex: Int? {
+        get { activeTab?.selectedRowIndex }
+        set {
+            if let idx = activeTabIndex {
+                sqlTabs[idx].selectedRowIndex = newValue
+            }
+        }
+    }
+
+    var pendingEdits: [CellCoordinate: String?] {
+        activeTab?.pendingEdits ?? [:]
+    }
+
+    var canEditCurrentGrid: Bool {
+        guard let tab = activeTab, tab.tableName != nil, tab.result != nil else { return false }
+        return tab.columns.contains { $0.isPrimaryKey }
+    }
+
+    // MARK: - 引擎与作用域辅助
+
+    func profile(for connectionID: String) -> ConnectionProfile? {
+        profiles.first { $0.id == connectionID }
+    }
+
+    func engine(for connectionID: String) -> DatabaseEngine {
+        profile(for: connectionID)?.engine ?? .mysql
+    }
+
+    func isPostgreSQL(connectionID: String) -> Bool {
+        engine(for: connectionID) == .postgresql
+    }
+
+    func databaseKey(connectionID: String, database: String) -> String {
+        "\(connectionID)::\(database)"
+    }
+
+    func schemaKey(connectionID: String, database: String, schema: String) -> String {
+        "\(connectionID)::\(database)::\(schema)"
+    }
+
+    func objectCacheKey(connectionID: String, database: String, schema: String?) -> String {
+        if isPostgreSQL(connectionID: connectionID) {
+            let s = (schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema! : "public"
+            return schemaKey(connectionID: connectionID, database: database, schema: s)
+        }
+        return databaseKey(connectionID: connectionID, database: database)
+    }
+
+    func quoteIdent(_ name: String, isPG: Bool) -> String {
+        if isPG {
+            return "\"\(name.replacingOccurrences(of: "\"", with: "\"\""))\""
+        }
+        return "`\(name.replacingOccurrences(of: "`", with: "``"))`"
+    }
+
+    func qualifiedTableTarget(connectionID: String, database: String, schema: String?, tableName: String) -> String {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        if isPG {
+            let s = (schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema! : "public"
+            return "\(quoteIdent(s, isPG: true)).\(quoteIdent(tableName, isPG: true))"
+        }
+        return "\(quoteIdent(database, isPG: false)).\(quoteIdent(tableName, isPG: false))"
+    }
+
+    func sqlLiteral(_ value: String?) -> String {
+        guard let value else { return "NULL" }
+        let escaped = value.replacingOccurrences(of: "'", with: "''")
+        return "'\(escaped)'"
+    }
+
+    func escapeCSV(_ value: String) -> String {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") {
+            return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+        }
+        return value
+    }
+
+    // MARK: - 树形过滤与对象列表
+
+    func databases(for connectionID: String) -> [DatabaseNode] {
+        let all = databasesByConnection[connectionID] ?? []
+        let filter = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !filter.isEmpty else { return all }
+        return all.filter { db in
+            if db.name.lowercased().contains(filter) { return true }
+            if isPostgreSQL(connectionID: connectionID) {
+                let schs = schemasByDatabase[databaseKey(connectionID: connectionID, database: db.name)] ?? []
+                if schs.contains(where: { sch in
+                    if sch.lowercased().contains(filter) { return true }
+                    let objs = objectsByDatabase[schemaKey(connectionID: connectionID, database: db.name, schema: sch)] ?? []
+                    return objs.contains { $0.name.lowercased().contains(filter) }
+                }) {
+                    return true
+                }
+            }
+            let childTables = tablesByDatabase[databaseKey(connectionID: connectionID, database: db.name)] ?? []
+            return childTables.contains { $0.name.lowercased().contains(filter) }
+        }
+    }
+
+    func schemas(for connectionID: String, database: String) -> [String] {
+        let all = schemasByDatabase[databaseKey(connectionID: connectionID, database: database)] ?? []
+        let filter = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !filter.isEmpty else { return all }
+        if database.lowercased().contains(filter) { return all }
+        return all.filter { sch in
+            if sch.lowercased().contains(filter) { return true }
+            let objs = objectsByDatabase[schemaKey(connectionID: connectionID, database: database, schema: sch)] ?? []
+            return objs.contains { $0.name.lowercased().contains(filter) }
+        }
+    }
+
+    func objects(for connectionID: String, database: String, schema: String? = nil, kind: DatabaseObjectKind? = nil) -> [DatabaseObjectItem] {
+        let key = objectCacheKey(connectionID: connectionID, database: database, schema: schema)
+        let all = objectsByDatabase[key] ?? []
+        let filteredByKind = kind.map { k in all.filter { $0.kind == k } } ?? all
+        let filter = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !filter.isEmpty else { return filteredByKind }
+        if database.lowercased().contains(filter) { return filteredByKind }
+        if let schema, schema.lowercased().contains(filter) { return filteredByKind }
+        return filteredByKind.filter { $0.name.lowercased().contains(filter) }
+    }
+
+    var currentBrowserObjects: [DatabaseObjectItem] {
+        guard let connID = selectedProfileID, let db = selectedDatabase else { return [] }
+        let key = objectCacheKey(connectionID: connID, database: db, schema: selectedSchema)
+        let all = objectsByDatabase[key] ?? []
+        switch objectBrowserFilter {
+        case .all:
+            return all
+        case .kind(let kind):
+            return all.filter { $0.kind == kind }
+        }
+    }
+
+    func tableCacheKey(connectionID: String, database: String, schema: String?, table: String) -> String {
+        "\(objectCacheKey(connectionID: connectionID, database: database, schema: schema))::\(table.lowercased())"
+    }
+
+    var sqlCompletionItems: [SQLCompletionItem] {
+        var items: [SQLCompletionItem] = []
+        guard let connID = activeTab?.connectionID ?? selectedProfileID else {
+            return items
+        }
+
+        if let dbs = databasesByConnection[connID] {
+            for db in dbs {
+                items.append(SQLCompletionItem(text: db.name, kind: .database, detail: "数据库"))
+            }
+        }
+
+        let db = activeTab?.database ?? selectedDatabase
+        let schema = activeTab?.schema ?? selectedSchema
+
+        if let db {
+            let scopePrefix = objectCacheKey(connectionID: connID, database: db, schema: schema)
+            let objs = objectsByDatabase[scopePrefix] ?? []
+            for obj in objs {
+                if obj.kind == .table {
+                    items.append(SQLCompletionItem(text: obj.name, kind: .table, detail: obj.comment ?? "表"))
+                } else if obj.kind == .view {
+                    items.append(SQLCompletionItem(text: obj.name, kind: .view, detail: obj.comment ?? "视图"))
+                }
+            }
+
+            // 当前已打开表的字段
+            for col in columns {
+                items.append(SQLCompletionItem(text: col.name, kind: .column, detail: col.dataType))
+            }
+
+            // 当前库中已缓存字段的表列（去重由 SQLTextEditor 负责，优先保留当前表）
+            let cachePrefix = "\(scopePrefix)::"
+            for (key, cols) in columnsByTable where key.hasPrefix(cachePrefix) {
+                for col in cols {
+                    items.append(SQLCompletionItem(text: col.name, kind: .column, detail: col.dataType))
+                }
+            }
+        }
+
+        return items
+    }
+
+    var columnsByTableForCurrentContext: [String: [ColumnMetadata]] {
+        guard let connID = activeTab?.connectionID ?? selectedProfileID,
+              let db = activeTab?.database ?? selectedDatabase
+        else { return [:] }
+        let schema = activeTab?.schema ?? selectedSchema
+        let scopePrefix = objectCacheKey(connectionID: connID, database: db, schema: schema) + "::"
+        var map: [String: [ColumnMetadata]] = [:]
+        for (key, cols) in columnsByTable where key.hasPrefix(scopePrefix) {
+            let tableName = String(key.dropFirst(scopePrefix.count))
+            map[tableName] = cols
+        }
+        if let activeTbl = activeTab?.tableName, !columns.isEmpty {
+            map[activeTbl.lowercased()] = columns
+        }
+        return map
+    }
+
+    func ensureColumnsLoadedForCompletion(tableName: String) async {
+        let trimmed = tableName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let connID = activeTab?.connectionID ?? selectedProfileID,
+              let db = activeTab?.database ?? selectedDatabase,
+              engine(for: connID).isSQL
+        else { return }
+
+        let schema = activeTab?.schema ?? selectedSchema
+        let key = tableCacheKey(connectionID: connID, database: db, schema: schema, table: trimmed)
+        if columnsByTable[key] != nil {
+            return
+        }
+
+        let scopeKey = objectCacheKey(connectionID: connID, database: db, schema: schema)
+        let matchingObj = (objectsByDatabase[scopeKey] ?? []).first {
+            ($0.kind == .table || $0.kind == .view) && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        let targetTableName = matchingObj?.name ?? trimmed
+        if let cols = try? await backend.getColumns(connectionId: connID, database: db, schema: schema, table: targetTableName),
+           !cols.isEmpty {
+            columnsByTable[tableCacheKey(connectionID: connID, database: db, schema: schema, table: targetTableName)] = cols
+        }
+    }
+
+    // MARK: - 持久化（连接配置、查询历史、已保存查询）
+
+    private static func loadSavedGroups() -> [ConnectionGroup] {
+        guard let data = UserDefaults.standard.data(forKey: savedGroupsKey),
+              let decoded = try? JSONDecoder().decode([ConnectionGroup].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
+    func persistConnectionGroups() {
+        if let data = try? JSONEncoder().encode(connectionGroups) {
+            UserDefaults.standard.set(data, forKey: Self.savedGroupsKey)
+        }
+    }
+
+    var ungroupedProfiles: [ConnectionProfile] {
+        let validGroupIDs = Set(connectionGroups.map(\.id))
+        return profiles.filter { profile in
+            guard let gid = profile.groupID else { return true }
+            return !validGroupIDs.contains(gid)
+        }
+    }
+
+    func profiles(inGroup groupID: String) -> [ConnectionProfile] {
+        profiles.filter { $0.groupID == groupID }
+    }
+
+    func createGroup(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let group = ConnectionGroup(name: trimmed)
+        connectionGroups.append(group)
+        expandedGroupIDs.insert(group.id)
+        persistConnectionGroups()
+        statusMessage = "已新建分组「\(trimmed)」"
+    }
+
+    func renameGroup(id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = connectionGroups.firstIndex(where: { $0.id == id })
+        else { return }
+        connectionGroups[idx].name = trimmed
+        persistConnectionGroups()
+        statusMessage = "分组已重命名为「\(trimmed)」"
+    }
+
+    func deleteGroup(id: String) {
+        for idx in profiles.indices where profiles[idx].groupID == id {
+            profiles[idx].groupID = nil
+        }
+        connectionGroups.removeAll { $0.id == id }
+        expandedGroupIDs.remove(id)
+        persistConnectionGroups()
+        persistProfiles()
+        statusMessage = "已删除分组（组内连接已移至未分组）"
+    }
+
+    func moveConnection(_ profile: ConnectionProfile, toGroupID groupID: String?) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profile.id }) else { return }
+        profiles[idx].groupID = groupID
+        if let groupID {
+            expandedGroupIDs.insert(groupID)
+        }
+        persistProfiles()
+        if let groupID, let gName = connectionGroups.first(where: { $0.id == groupID })?.name {
+            statusMessage = "已将「\(profile.name)」移入分组「\(gName)」"
+        } else {
+            statusMessage = "已将「\(profile.name)」移出分组"
+        }
+    }
+
+    func disconnectAllConnections() async {
+        let targets = profiles.filter { connectedIDs.contains($0.id) }
+        for profile in targets {
+            await disconnect(profile: profile)
+        }
+        statusMessage = "已关闭所有连接"
+    }
+
+    func disconnectGroup(id: String) async {
+        let targets = profiles(inGroup: id).filter { connectedIDs.contains($0.id) }
+        for profile in targets {
+            await disconnect(profile: profile)
+        }
+        if let gName = connectionGroups.first(where: { $0.id == id })?.name {
+            statusMessage = "已关闭分组「\(gName)」内连接"
+        }
+    }
+
+    func refreshConnectedSidebar() async {
+        let targets = profiles.filter { connectedIDs.contains($0.id) }
+        for profile in targets {
+            await selectAndConnect(profile: profile)
+        }
+        statusMessage = targets.isEmpty ? "已刷新" : "已刷新 \(targets.count) 个已打开连接"
+    }
+
+    private static func loadSavedProfiles() -> [ConnectionProfile] {
+        guard let data = UserDefaults.standard.data(forKey: savedProfilesKey),
+              let decoded = try? JSONDecoder().decode([ConnectionProfile].self, from: data),
+              !decoded.isEmpty
+        else {
+            return ConnectionProfile.sampleProfiles
+        }
+        return decoded
+    }
+
+    func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Self.savedProfilesKey)
+        }
+    }
+
+    private static func loadQueryHistory() -> [QueryHistoryItem] {
+        guard let data = UserDefaults.standard.data(forKey: queryHistoryKey),
+              let decoded = try? JSONDecoder().decode([QueryHistoryItem].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
+    func recordHistory(sql: String, database: String?, durationMs: UInt64, rowCount: Int, error: String?) {
+        let item = QueryHistoryItem(
+            sql: sql,
+            database: database,
+            executedAt: Date(),
+            durationMs: durationMs,
+            rowCount: rowCount,
+            succeeded: error == nil,
+            errorMessage: error
+        )
+        queryHistory.insert(item, at: 0)
+        if queryHistory.count > 100 {
+            queryHistory = Array(queryHistory.prefix(100))
+        }
+        if let data = try? JSONEncoder().encode(queryHistory) {
+            UserDefaults.standard.set(data, forKey: Self.queryHistoryKey)
+        }
+    }
+
+    func clearQueryHistory() {
+        queryHistory = []
+        UserDefaults.standard.removeObject(forKey: Self.queryHistoryKey)
+    }
+
+    func loadHistoryIntoEditor(_ item: QueryHistoryItem) {
+        if activeTab == nil, let connID = selectedProfileID {
+            openNewQuery(connectionID: connID, database: item.database ?? selectedDatabase ?? "", schema: selectedSchema)
+        }
+        showingObjectBrowser = false
+        activeDesignerID = nil
+        sqlText = item.sql
+    }
+
+    private static func loadSavedQueries() -> [SavedQueryItem] {
+        guard let data = UserDefaults.standard.data(forKey: savedQueriesKey),
+              let decoded = try? JSONDecoder().decode([SavedQueryItem].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistSavedQueries() {
+        if let data = try? JSONEncoder().encode(savedQueries) {
+            UserDefaults.standard.set(data, forKey: Self.savedQueriesKey)
+        }
+    }
+
+    func savedQueries(for connectionID: String, database: String, schema: String? = nil) -> [SavedQueryItem] {
+        savedQueries.filter { q in
+            q.connectionID == connectionID
+                && (q.database == database || q.database == nil)
+                && (schema == nil || q.schema == nil || q.schema == schema)
+        }
+    }
+
+    func saveCurrentQuery(name: String) {
+        guard let tab = activeTab else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let item = SavedQueryItem(
+            name: trimmed,
+            connectionID: tab.connectionID,
+            database: tab.database ?? selectedDatabase,
+            schema: tab.schema ?? selectedSchema,
+            sql: tab.sqlText,
+            updatedAt: Date()
+        )
+        savedQueries.insert(item, at: 0)
+        persistSavedQueries()
+        statusMessage = "已保存查询「\(trimmed)」"
+    }
+
+    func openSavedQuery(_ item: SavedQueryItem) {
+        selectedProfileID = item.connectionID
+        if let db = item.database { selectedDatabase = db }
+        if let sch = item.schema { selectedSchema = sch }
+        let tab = SQLWorkspaceTab(
+            title: item.name,
+            connectionID: item.connectionID,
+            database: item.database,
+            schema: item.schema,
+            tableName: nil,
+            sqlText: item.sql,
+            statusMessage: "已打开保存的查询：\(item.name)"
+        )
+        sqlTabs.append(tab)
+        activeTabID = tab.id
+        activeDesignerID = nil
+        showingObjectBrowser = false
+    }
+
+    func deleteSavedQuery(_ item: SavedQueryItem) {
+        savedQueries.removeAll { $0.id == item.id }
+        persistSavedQueries()
+        statusMessage = "已删除保存的查询「\(item.name)」"
+    }
+
+    // MARK: - 连接与树形展开
+
+    func selectAndConnect(profile: ConnectionProfile) async {
+        selectedProfileID = profile.id
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            if !connectedIDs.contains(profile.id) {
+                let password = KeychainService.loadPassword(account: profile.id)
+                let sshPass = KeychainService.loadPassword(account: "\(profile.id)::ssh")
+                let sshPhrase = KeychainService.loadPassword(account: "\(profile.id)::ssh_passphrase")
+                _ = try await backend.connect(
+                    profile: profile,
+                    password: password,
+                    sshPassword: sshPass.isEmpty ? nil : sshPass,
+                    sshPassphrase: sshPhrase.isEmpty ? nil : sshPhrase
+                )
+                connectedIDs.insert(profile.id)
+            }
+            expandedConnectionIDs.insert(profile.id)
+            statusMessage = "已连接 \(profile.name)"
+
+            let dbs = try await backend.listDatabases(connectionId: profile.id)
+            databasesByConnection[profile.id] = dbs
+
+            // 仅列出数据库，不自动打开或默认加载第一个库（MySQL/PostgreSQL/Redis 均一致）
+            if selectedProfileID == profile.id {
+                selectedDatabase = nil
+                selectedSchema = nil
+                selectedTable = nil
+                showingObjectBrowser = false
+                if profile.engine == .redis {
+                    redisKeys = []
+                    redisNextCursor = 0
+                    selectedRedisKey = nil
+                    redisValueDetail = nil
+                    redisValueText = ""
+                    redisTTLInput = "-1"
+                    redisSlowlogText = ""
+                }
+            }
+            statusMessage = "已连接 \(profile.name)（共 \(dbs.count) 个数据库）"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "连接失败"
+        }
+    }
+
+    func disconnect(profile: ConnectionProfile) async {
+        await backend.disconnect(connectionId: profile.id)
+        connectedIDs.remove(profile.id)
+        expandedConnectionIDs.remove(profile.id)
+        openedDatabaseKeys = openedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
+        openedRedisDatabases.removeValue(forKey: profile.id)
+        expandedDatabaseKeys = expandedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
+        expandedSchemaKeys = expandedSchemaKeys.filter { !$0.hasPrefix("\(profile.id)::") }
+        expandedCategoryKeys = expandedCategoryKeys.filter { !$0.hasPrefix("\(profile.id)::") }
+        databasesByConnection.removeValue(forKey: profile.id)
+        schemasByDatabase = schemasByDatabase.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        tablesByDatabase = tablesByDatabase.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        objectsByDatabase = objectsByDatabase.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        columnsByTable = columnsByTable.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        sqlTabs.removeAll { $0.connectionID == profile.id }
+        designerTabs.removeAll { $0.connectionID == profile.id }
+        if activeTabIndex == nil {
+            activeTabID = sqlTabs.first?.id
+        }
+        if let activeDID = activeDesignerID, !designerTabs.contains(where: { $0.id == activeDID }) {
+            activeDesignerID = designerTabs.last?.id
+        }
+        if selectedProfileID == profile.id {
+            selectedDatabase = nil
+            selectedSchema = nil
+            selectedTable = nil
+            redisKeys = []
+            selectedRedisKey = nil
+            redisValueDetail = nil
+            redisSlowlogText = ""
+        }
+        statusMessage = "已断开 \(profile.name)"
+    }
+
+    func deleteConnection(_ profile: ConnectionProfile) async {
+        await disconnect(profile: profile)
+        KeychainService.deletePassword(account: profile.id)
+        KeychainService.deletePassword(account: "\(profile.id)::ssh")
+        KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
+        profiles.removeAll { $0.id == profile.id }
+        if selectedProfileID == profile.id {
+            selectedProfileID = nil
+        }
+        persistProfiles()
+    }
+
+    func beginCreateConnection(inGroupID: String? = nil) {
+        editingProfile = nil
+        creatingConnectionGroupID = inGroupID
+        showConnectionSheet = true
+    }
+
+    func beginEditConnection(_ profile: ConnectionProfile) {
+        editingProfile = profile
+        creatingConnectionGroupID = nil
+        showConnectionSheet = true
+    }
+
+    func saveConnection(
+        _ profile: ConnectionProfile,
+        password: String,
+        sshPassword: String = "",
+        sshPassphrase: String = ""
+    ) async {
+        creatingConnectionGroupID = nil
+        KeychainService.savePassword(password, account: profile.id)
+        if profile.sshTunnel?.enabled == true {
+            KeychainService.savePassword(sshPassword, account: "\(profile.id)::ssh")
+            KeychainService.savePassword(sshPassphrase, account: "\(profile.id)::ssh_passphrase")
+        } else {
+            KeychainService.deletePassword(account: "\(profile.id)::ssh")
+            KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
+        }
+
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            let oldProfile = profiles[idx]
+            await disconnect(profile: oldProfile)
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+        persistProfiles()
+        await selectAndConnect(profile: profile)
+    }
+
+    func loadDatabaseSchemas(connectionID: String, database: String, forceRefresh: Bool = false) async {
+        guard isPostgreSQL(connectionID: connectionID) else { return }
+        let dbKey = databaseKey(connectionID: connectionID, database: database)
+        if !forceRefresh, schemasByDatabase[dbKey] != nil {
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let schemas = try await backend.listSchemas(connectionId: connectionID, database: database)
+            schemasByDatabase[dbKey] = schemas
+            let defaultSchema = schemas.contains("public") ? "public" : schemas.first
+            if selectedDatabase == database && (selectedSchema == nil || !schemas.contains(selectedSchema ?? "")) {
+                selectedSchema = defaultSchema
+            }
+            if let defaultSchema {
+                expandedSchemaKeys.insert(schemaKey(connectionID: connectionID, database: database, schema: defaultSchema))
+                await loadDatabaseObjects(connectionID: connectionID, database: database, schema: defaultSchema, forceRefresh: forceRefresh)
+            }
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "加载 Schema 失败"
+        }
+    }
+
+    func loadDatabaseObjects(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        forceRefresh: Bool = false
+    ) async {
+        let effectiveSchema = isPostgreSQL(connectionID: connectionID)
+            ? ((schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema : (selectedSchema ?? "public"))
+            : nil
+        let key = objectCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema)
+        if !forceRefresh, objectsByDatabase[key] != nil {
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let items = try await backend.listDatabaseObjects(
+                connectionId: connectionID,
+                database: database,
+                schema: effectiveSchema
+            )
+            objectsByDatabase[key] = items
+            tablesByDatabase[key] = items
+                .filter { $0.kind == .table || $0.kind == .view }
+                .map { TableNode(name: $0.name, tableType: $0.kind.rawValue, comment: $0.comment) }
+            let scopeLabel = effectiveSchema.map { "\(database).\($0)" } ?? database
+            statusMessage = "\(scopeLabel)：共 \(items.count) 个对象"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "加载对象列表失败"
+        }
+    }
+
+    func showObjectBrowser(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        filter: ObjectBrowserFilter
+    ) async {
+        selectedProfileID = connectionID
+        selectedDatabase = database
+        openedDatabaseKeys.insert(databaseKey(connectionID: connectionID, database: database))
+        if isPostgreSQL(connectionID: connectionID) {
+            selectedSchema = (schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema : (selectedSchema ?? "public")
+        } else {
+            selectedSchema = nil
+        }
+        objectBrowserFilter = filter
+        showingObjectBrowser = true
+        activeDesignerID = nil
+        selectedObjectID = nil
+        await loadDatabaseObjects(connectionID: connectionID, database: database, schema: selectedSchema)
+    }
+
+    func expandAndLoadDatabase(connectionID: String, database: String) async {
+        selectedProfileID = connectionID
+        selectedDatabase = database
+        let key = databaseKey(connectionID: connectionID, database: database)
+        openedDatabaseKeys.insert(key)
+        expandedDatabaseKeys.insert(key)
+
+        guard engine(for: connectionID).isSQL else {
+            await loadRedisKeys(reset: true)
+            return
+        }
+
+        if isPostgreSQL(connectionID: connectionID) {
+            await loadDatabaseSchemas(connectionID: connectionID, database: database)
+        } else {
+            selectedSchema = nil
+            await loadDatabaseObjects(connectionID: connectionID, database: database)
+        }
+    }
+
+    func closeDatabase(connectionID: String, database: String) {
+        let dbKey = databaseKey(connectionID: connectionID, database: database)
+        let prefix = "\(dbKey)::"
+        openedDatabaseKeys.remove(dbKey)
+        expandedDatabaseKeys.remove(dbKey)
+        expandedSchemaKeys = expandedSchemaKeys.filter { $0 != dbKey && !$0.hasPrefix(prefix) }
+        expandedCategoryKeys = expandedCategoryKeys.filter { $0 != dbKey && !$0.hasPrefix(prefix) }
+        schemasByDatabase.removeValue(forKey: dbKey)
+        tablesByDatabase = tablesByDatabase.filter { $0.key != dbKey && !$0.key.hasPrefix(prefix) }
+        objectsByDatabase = objectsByDatabase.filter { $0.key != dbKey && !$0.key.hasPrefix(prefix) }
+        columnsByTable = columnsByTable.filter { !$0.key.hasPrefix(prefix) }
+
+        sqlTabs.removeAll { $0.connectionID == connectionID && $0.database == database }
+        designerTabs.removeAll { $0.connectionID == connectionID && $0.database == database }
+
+        if activeTabIndex == nil {
+            activeTabID = sqlTabs.first?.id
+        }
+        if let activeDID = activeDesignerID, !designerTabs.contains(where: { $0.id == activeDID }) {
+            activeDesignerID = designerTabs.last?.id
+        }
+
+        if selectedProfileID == connectionID && selectedDatabase == database {
+            selectedDatabase = activeTab?.database
+            selectedSchema = activeTab?.schema
+            selectedTable = activeTab?.tableName
+            showingObjectBrowser = false
+        }
+        statusMessage = "已关闭数据库 \(database)"
+    }
+
+    func expandAndLoadSchema(connectionID: String, database: String, schema: String) async {
+        selectedProfileID = connectionID
+        selectedDatabase = database
+        selectedSchema = schema
+        expandedSchemaKeys.insert(schemaKey(connectionID: connectionID, database: database, schema: schema))
+        await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema)
+    }
+
+    func testConnection(
+        _ profile: ConnectionProfile,
+        password: String,
+        sshPassword: String = "",
+        sshPassphrase: String = ""
+    ) async -> Result<String, Error> {
+        do {
+            let msg = try await backend.testConnection(
+                profile: profile,
+                password: password,
+                sshPassword: sshPassword.isEmpty ? nil : sshPassword,
+                sshPassphrase: sshPassphrase.isEmpty ? nil : sshPassphrase
+            )
+            return .success(msg)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func formatError(_ error: Error) -> String {
+        if let dbxErr = error as? DbxError {
+            switch dbxErr {
+            case .Connection(let message): return "连接错误：\(message)"
+            case .Query(let message): return "查询错误：\(message)"
+            case .Unsupported(let message): return "暂不支持：\(message)"
+            case .NotConnected(let connectionId): return "未连接到数据库（\(connectionId)）"
+            }
+        }
+        return error.localizedDescription
+    }
+}

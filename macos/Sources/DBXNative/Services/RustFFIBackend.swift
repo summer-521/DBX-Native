@@ -1,0 +1,292 @@
+import DBXFFI
+import Foundation
+
+/// Production backend backed by the `dbx` Rust core via UniFFI (`libdbx_ffi`).
+final class RustFFIBackend: DBXBackend, @unchecked Sendable {
+    private let engine = DbxNativeEngine()
+
+    func connect(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String {
+        try await engine.connect(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase))
+    }
+
+    func disconnect(connectionId: String) async {
+        await engine.disconnect(connectionId: connectionId)
+    }
+
+    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String {
+        try await engine.testConnection(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase))
+    }
+
+    func listDatabases(connectionId: String) async throws -> [DatabaseNode] {
+        let items = try await engine.listDatabases(connectionId: connectionId)
+        return items.map {
+            DatabaseNode(name: $0.name, sizeBytes: $0.sizeBytes, comment: $0.comment)
+        }
+    }
+
+    func listSchemas(connectionId: String, database: String) async throws -> [String] {
+        try await engine.listSchemas(connectionId: connectionId, database: database)
+    }
+
+    func listTables(connectionId: String, database: String, schema: String?) async throws -> [TableNode] {
+        let items = try await engine.listTables(connectionId: connectionId, database: database, schema: schema)
+        return items.map {
+            TableNode(name: $0.name, tableType: $0.tableType, comment: $0.comment)
+        }
+    }
+
+    func listDatabaseObjects(connectionId: String, database: String, schema: String?) async throws -> [DatabaseObjectItem] {
+        let items = try await engine.listDatabaseObjects(
+            connectionId: connectionId,
+            database: database,
+            schema: schema
+        )
+        return items.map { item in
+            let kind = DatabaseObjectKind(rawValue: item.objectType.uppercased()) ?? .table
+            return DatabaseObjectItem(
+                name: item.name,
+                kind: kind,
+                engine: item.engine,
+                rowCount: item.rowCount,
+                comment: item.comment,
+                sizeBytes: item.sizeBytes,
+                createdAt: item.createdAt,
+                updatedAt: item.updatedAt,
+                collation: item.collation
+            )
+        }
+    }
+
+    func getColumns(connectionId: String, database: String, schema: String?, table: String) async throws -> [ColumnMetadata] {
+        let items = try await engine.getColumns(
+            connectionId: connectionId,
+            database: database,
+            schema: schema,
+            table: table
+        )
+        return items.map {
+            ColumnMetadata(
+                name: $0.name,
+                dataType: $0.dataType,
+                isNullable: $0.isNullable,
+                isPrimaryKey: $0.isPrimaryKey,
+                columnDefault: $0.columnDefault,
+                comment: $0.comment,
+                extra: $0.extra
+            )
+        }
+    }
+
+    func listTableIndexes(connectionId: String, database: String, schema: String?, table: String) async throws -> [IndexMetadata] {
+        let items = try await engine.listTableIndexes(
+            connectionId: connectionId,
+            database: database,
+            schema: schema,
+            table: table
+        )
+        return items.map {
+            IndexMetadata(
+                name: $0.name,
+                columns: $0.columns,
+                isUnique: $0.isUnique,
+                isPrimary: $0.isPrimary,
+                indexType: $0.indexType
+            )
+        }
+    }
+
+    func getTableDDL(connectionId: String, database: String, schema: String?, table: String) async throws -> String {
+        try await engine.getTableDdl(
+            connectionId: connectionId,
+            database: database,
+            schema: schema,
+            table: table
+        )
+    }
+
+    func getObjectDDL(connectionId: String, database: String, schema: String?, objectName: String, objectType: String) async throws -> String {
+        try await engine.getObjectDdl(
+            connectionId: connectionId,
+            database: database,
+            schema: schema,
+            objectName: objectName,
+            objectType: objectType
+        )
+    }
+
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet {
+        let res = try await engine.executeSql(
+            connectionId: connectionId,
+            sql: sql,
+            database: database,
+            schema: schema
+        )
+        return QueryResultSet(
+            columns: res.columns,
+            columnTypes: res.columnTypes,
+            rows: res.rowsJson,
+            affectedRows: res.affectedRows,
+            executionTimeMs: res.executionTimeMs
+        )
+    }
+
+    func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64 {
+        try await engine.executeSqlTransaction(
+            connectionId: connectionId,
+            statements: statements,
+            database: database,
+            schema: schema
+        )
+    }
+
+    func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String] {
+        DBXFFI.splitSqlStatements(engine: toNativeEngineKind(engine), sql: sql)
+    }
+
+    func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String? {
+        DBXFFI.checkSqlRisk(engine: toNativeEngineKind(engine), sql: sql)
+    }
+
+    func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage {
+        let page = try await engine.redisScanKeys(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            cursor: cursor,
+            pattern: pattern.isEmpty ? "*" : pattern,
+            count: count
+        )
+        return RedisScanPage(
+            nextCursor: page.nextCursor,
+            keys: page.keys.map {
+                RedisKeyItem(
+                    key: $0.key,
+                    keyType: $0.keyType,
+                    ttl: $0.ttl,
+                    valuePreview: ""
+                )
+            }
+        )
+    }
+
+    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String) async throws -> RedisValueDetail {
+        let detail = try await engine.redisGetValue(connectionId: connectionId, dbIndex: dbIndex, key: key)
+        return RedisValueDetail(
+            key: detail.key,
+            redisType: detail.redisType,
+            ttl: detail.ttl,
+            valueText: detail.valueText,
+            entries: detail.entries.map {
+                RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index)
+            }
+        )
+    }
+
+    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {
+        try await engine.redisSetString(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            key: key,
+            value: value,
+            ttl: ttl
+        )
+    }
+
+    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64) async throws {
+        try await engine.redisSetTtl(connectionId: connectionId, dbIndex: dbIndex, key: key, ttl: ttl)
+    }
+
+    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String) async throws {
+        try await engine.redisDeleteKey(connectionId: connectionId, dbIndex: dbIndex, key: key)
+    }
+
+    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String) async throws {
+        try await engine.redisRenameKey(connectionId: connectionId, dbIndex: dbIndex, oldKey: oldKey, newKey: newKey)
+    }
+
+    func flushRedisDB(connectionId: String, dbIndex: UInt32) async throws {
+        try await engine.redisFlushDb(connectionId: connectionId, dbIndex: dbIndex)
+    }
+
+    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?) async throws {
+        try await engine.redisHashSet(connectionId: connectionId, dbIndex: dbIndex, key: key, field: field, value: value, ttl: ttl)
+    }
+
+    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String) async throws {
+        try await engine.redisHashDel(connectionId: connectionId, dbIndex: dbIndex, key: key, field: field)
+    }
+
+    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {
+        try await engine.redisListPush(connectionId: connectionId, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
+    }
+
+    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String) async throws {
+        try await engine.redisListSet(connectionId: connectionId, dbIndex: dbIndex, key: key, index: index, value: value)
+    }
+
+    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64) async throws {
+        try await engine.redisListRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, index: index)
+    }
+
+    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?) async throws {
+        try await engine.redisSetAdd(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member, ttl: ttl)
+    }
+
+    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {
+        try await engine.redisSetRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member)
+    }
+
+    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws {
+        try await engine.redisZadd(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member, score: score, ttl: ttl)
+    }
+
+    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {
+        try await engine.redisZrem(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member)
+    }
+
+    func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String {
+        try await engine.redisExecuteCommand(connectionId: connectionId, dbIndex: dbIndex, command: command)
+    }
+
+    private func toNativeEngineKind(_ engine: DatabaseEngine) -> NativeEngineKind {
+        switch engine {
+        case .mysql: .mySql
+        case .mariadb: .mariaDb
+        case .postgresql: .postgreSql
+        case .redis: .redis
+        }
+    }
+
+    private func toNativeConfig(
+        _ profile: ConnectionProfile,
+        password: String,
+        sshPassword: String?,
+        sshPassphrase: String?
+    ) -> NativeConnectionConfig {
+        let nativeSSH: NativeSshTunnelConfig?
+        if let ssh = profile.sshTunnel, ssh.enabled, !ssh.host.trimmingCharacters(in: .whitespaces).isEmpty {
+            nativeSSH = NativeSshTunnelConfig(
+                host: ssh.host,
+                port: ssh.port,
+                username: ssh.username,
+                password: sshPassword?.isEmpty == false ? sshPassword : nil,
+                privateKeyPath: ssh.privateKeyPath.isEmpty ? nil : ssh.privateKeyPath,
+                passphrase: sshPassphrase?.isEmpty == false ? sshPassphrase : nil
+            )
+        } else {
+            nativeSSH = nil
+        }
+
+        return NativeConnectionConfig(
+            id: profile.id,
+            name: profile.name,
+            engine: toNativeEngineKind(profile.engine),
+            host: profile.host,
+            port: profile.port,
+            username: profile.username,
+            password: password,
+            database: profile.database.isEmpty ? nil : profile.database,
+            useTls: profile.useTLS,
+            sshTunnel: nativeSSH
+        )
+    }
+}

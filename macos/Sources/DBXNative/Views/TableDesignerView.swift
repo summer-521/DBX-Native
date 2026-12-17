@@ -1,0 +1,1277 @@
+import AppKit
+import SwiftUI
+
+enum DesignerSubTab: String, CaseIterable, Identifiable {
+    case fields = "字段"
+    case indexes = "索引"
+    case options = "选项与注释"
+    case sqlPreview = "SQL 预览"
+
+    var id: String { rawValue }
+}
+
+/// 字段类型与长度/小数点/无符号/自增的联动规则（对齐 DBX / Navicat）
+struct SQLTypeSpec {
+    let supportsLength: Bool
+    let supportsDecimals: Bool
+    let supportsUnsigned: Bool
+    let supportsAutoIncrement: Bool
+    let defaultLength: String
+    let defaultDecimals: String
+
+    static func spec(for rawType: String) -> SQLTypeSpec {
+        switch rawType.lowercased() {
+        case "varchar", "character varying":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "255", defaultDecimals: "")
+        case "char":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "36", defaultDecimals: "")
+        case "decimal", "numeric":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "10", defaultDecimals: "2")
+        case "double", "float", "double precision", "real":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+        case "bigint", "int", "integer", "smallint", "int4", "int8", "int2":
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "", defaultDecimals: "")
+        case "tinyint":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "1", defaultDecimals: "")
+        case "datetime", "timestamp", "timestamptz", "time":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+        case "text", "longtext", "mediumtext", "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial":
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+        default:
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+        }
+    }
+}
+
+struct DesignerFieldRow: Identifiable, Hashable {
+    let id: UUID = UUID()
+    var originalName: String? // nil 表示新增列
+    var originalSnapshot: String? // 用于对比是否被修改
+    var originalDefaultValue: String = ""
+    var originalComment: String = ""
+    var name: String
+    var baseType: String
+    var length: String
+    var decimals: String
+    var notNull: Bool
+    var isPrimaryKey: Bool
+    var autoIncrement: Bool
+    var unsigned: Bool
+    var defaultValue: String
+    var comment: String
+
+    var fullSQLType: String {
+        let trimmedBase = baseType.trimmingCharacters(in: .whitespaces)
+        let spec = SQLTypeSpec.spec(for: trimmedBase)
+        let len = spec.supportsLength ? length.trimmingCharacters(in: .whitespaces) : ""
+        let dec = spec.supportsDecimals ? decimals.trimmingCharacters(in: .whitespaces) : ""
+        var result = trimmedBase
+        if !len.isEmpty && !trimmedBase.contains("(") {
+            if !dec.isEmpty {
+                result += "(\(len),\(dec))"
+            } else {
+                result += "(\(len))"
+            }
+        }
+        if unsigned && spec.supportsUnsigned && !result.lowercased().contains("unsigned") {
+            result += " UNSIGNED"
+        }
+        return result
+    }
+
+    mutating func applyTypeChange(_ newType: String) {
+        baseType = newType
+        let spec = SQLTypeSpec.spec(for: newType)
+        length = spec.defaultLength
+        decimals = spec.defaultDecimals
+        if !spec.supportsUnsigned {
+            unsigned = false
+        }
+        if !spec.supportsAutoIncrement {
+            autoIncrement = false
+        }
+    }
+
+    var snapshotKey: String {
+        "\(name)|\(fullSQLType.lowercased())|\(notNull)|\(isPrimaryKey)|\(autoIncrement)|\(defaultValue)|\(comment)"
+    }
+
+    var isModified: Bool {
+        guard let originalSnapshot else { return true }
+        return snapshotKey != originalSnapshot
+    }
+
+    static func fromColumn(_ col: ColumnMetadata) -> DesignerFieldRow {
+        let rawType = col.dataType.trimmingCharacters(in: .whitespaces)
+        let isUnsigned = rawType.lowercased().contains("unsigned")
+        let withoutUnsigned = rawType.replacingOccurrences(of: "unsigned", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespaces)
+
+        var base = withoutUnsigned
+        var len = ""
+        var dec = ""
+        if let open = withoutUnsigned.firstIndex(of: "("),
+           let close = withoutUnsigned.lastIndex(of: ")"),
+           open < close {
+            base = String(withoutUnsigned[..<open]).trimmingCharacters(in: .whitespaces)
+            let inside = String(withoutUnsigned[withoutUnsigned.index(after: open)..<close])
+            let parts = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if let first = parts.first { len = first }
+            if parts.count > 1 { dec = parts[1] }
+        }
+
+        let defStr = col.columnDefault ?? ""
+        let isAuto = col.isAutoIncrement
+        let effectiveDefault = isAuto ? "" : defStr
+        let comStr = col.comment ?? ""
+
+        var row = DesignerFieldRow(
+            originalName: col.name,
+            originalSnapshot: nil,
+            originalDefaultValue: effectiveDefault,
+            originalComment: comStr,
+            name: col.name,
+            baseType: base.isEmpty ? "varchar" : base,
+            length: len,
+            decimals: dec,
+            notNull: !col.isNullable,
+            isPrimaryKey: col.isPrimaryKey,
+            autoIncrement: isAuto,
+            unsigned: isUnsigned,
+            defaultValue: effectiveDefault,
+            comment: comStr
+        )
+        row.originalSnapshot = row.snapshotKey
+        return row
+    }
+}
+
+struct DesignerIndexRow: Identifiable, Hashable {
+    let id: UUID = UUID()
+    var originalName: String?
+    var originalSnapshot: String?
+    var name: String
+    var columnsText: String
+    var indexKind: String // "NORMAL" | "UNIQUE" | "FULLTEXT"
+    var indexMethod: String // "BTREE" | "HASH"
+
+    var snapshotKey: String {
+        let normalizedCols = columnsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ",")
+        return "\(name)|\(normalizedCols)|\(indexKind)|\(indexMethod)"
+    }
+
+    var isModified: Bool {
+        guard let originalSnapshot else { return true }
+        return snapshotKey != originalSnapshot
+    }
+}
+
+struct TableDesignerDraft: Identifiable {
+    let id: UUID = UUID()
+    let isNewTable: Bool
+    let connectionID: String
+    let database: String
+    var schema: String?
+    let engine: DatabaseEngine
+    var originalTableName: String?
+    var tableName: String
+    var originalTableComment: String = ""
+    var tableComment: String = ""
+    var originalStorageEngine: String = "InnoDB"
+    var storageEngine: String = "InnoDB"
+    var charset: String = "utf8mb4"
+    var originalCollation: String = "utf8mb4_general_ci"
+    var collation: String = "utf8mb4_general_ci"
+    var originalPrimaryKeyColumns: [String] = []
+    var fields: [DesignerFieldRow]
+    var indexes: [DesignerIndexRow] = []
+    var deletedFieldNames: [String] = []
+    var deletedIndexNames: [String] = []
+
+    var tabTitle: String {
+        if isNewTable {
+            let n = tableName.trimmingCharacters(in: .whitespaces)
+            return n.isEmpty ? "新建表 @\(database)" : "新建：\(n)"
+        } else {
+            return "设计：\(originalTableName ?? tableName)"
+        }
+    }
+
+    func generateSQLStatements() -> [String] {
+        let isPG = engine == .postgresql
+        let q: (String) -> String = { isPG ? "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" : "`\($0.replacingOccurrences(of: "`", with: "``"))`" }
+        let escStr: (String) -> String = { $0.replacingOccurrences(of: "'", with: "''") }
+        let tblName = tableName.trimmingCharacters(in: .whitespaces).isEmpty ? "untitled_table" : tableName.trimmingCharacters(in: .whitespaces)
+        let scopeName = isPG ? (schema ?? "public") : database
+        let target = "\(q(scopeName)).\(q(tblName))"
+
+        if isNewTable {
+            var lines: [String] = []
+            var pks: [String] = []
+            for f in fields where !f.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                let colName = f.name.trimmingCharacters(in: .whitespaces)
+                lines.append("  \(columnDefinition(f, colName: colName, isPG: isPG, q: q))")
+                if f.isPrimaryKey {
+                    pks.append(q(colName))
+                }
+            }
+            if !pks.isEmpty {
+                lines.append("  PRIMARY KEY (\(pks.joined(separator: ", ")))")
+            }
+            if !isPG {
+                for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
+                    let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
+                    let prefix = idx.indexKind == "UNIQUE" ? "UNIQUE KEY" : (idx.indexKind == "FULLTEXT" ? "FULLTEXT KEY" : "KEY")
+                    lines.append("  \(prefix) \(q(idx.name.trimmingCharacters(in: .whitespaces))) (\(cols)) USING \(idx.indexMethod)")
+                }
+            }
+
+            var tail = ""
+            if !isPG {
+                tail = " ENGINE=\(storageEngine) DEFAULT CHARSET=\(charset) COLLATE=\(collation)"
+                let tc = tableComment.trimmingCharacters(in: .whitespaces)
+                if !tc.isEmpty {
+                    tail += " COMMENT='\(escStr(tc))'"
+                }
+            }
+            var stmts = ["CREATE TABLE \(target) (\n\(lines.joined(separator: ",\n"))\n)\(tail);"]
+            if isPG {
+                for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
+                    let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
+                    let unique = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
+                    stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(target) (\(cols));")
+                }
+                let tc = tableComment.trimmingCharacters(in: .whitespaces)
+                if !tc.isEmpty {
+                    stmts.append("COMMENT ON TABLE \(target) IS '\(escStr(tc))';")
+                }
+                for f in fields where !f.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    let com = f.comment.trimmingCharacters(in: .whitespaces)
+                    if !com.isEmpty {
+                        stmts.append("COMMENT ON COLUMN \(target).\(q(f.name.trimmingCharacters(in: .whitespaces))) IS '\(escStr(com))';")
+                    }
+                }
+            }
+            return stmts
+        } else {
+            var stmts: [String] = []
+            let origName = originalTableName ?? tblName
+            let origTarget = "\(q(scopeName)).\(q(origName))"
+
+            // 1. 删除的列
+            for delName in deletedFieldNames {
+                stmts.append("ALTER TABLE \(origTarget) DROP COLUMN \(q(delName));")
+            }
+
+            // 2. 修改或新增的列
+            for f in fields where !f.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                let colName = f.name.trimmingCharacters(in: .whitespaces)
+                if let orig = f.originalName {
+                    if f.isModified {
+                        if isPG {
+                            if orig != colName {
+                                stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
+                            }
+                            stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType);")
+                            stmts.append(f.notNull
+                                ? "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET NOT NULL;"
+                                : "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) DROP NOT NULL;")
+                            if f.defaultValue != f.originalDefaultValue {
+                                let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
+                                if defTrim.isEmpty {
+                                    stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) DROP DEFAULT;")
+                                } else {
+                                    stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET DEFAULT \(defTrim);")
+                                }
+                            }
+                            if f.comment != f.originalComment {
+                                let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
+                                if comTrim.isEmpty {
+                                    stmts.append("COMMENT ON COLUMN \(origTarget).\(q(colName)) IS NULL;")
+                                } else {
+                                    stmts.append("COMMENT ON COLUMN \(origTarget).\(q(colName)) IS '\(escStr(comTrim))';")
+                                }
+                            }
+                        } else {
+                            let def = columnDefinition(f, colName: colName, isPG: false, q: q)
+                            if orig != colName {
+                                stmts.append("ALTER TABLE \(origTarget) CHANGE COLUMN \(q(orig)) \(def);")
+                            } else {
+                                stmts.append("ALTER TABLE \(origTarget) MODIFY COLUMN \(def);")
+                            }
+                        }
+                    }
+                } else {
+                    let def = columnDefinition(f, colName: colName, isPG: isPG, q: q)
+                    stmts.append("ALTER TABLE \(origTarget) ADD COLUMN \(def);")
+                    if isPG {
+                        let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
+                        if !comTrim.isEmpty {
+                            stmts.append("COMMENT ON COLUMN \(origTarget).\(q(colName)) IS '\(escStr(comTrim))';")
+                        }
+                    }
+                }
+            }
+
+            // 3. 主键变更
+            let currentPKs = fields
+                .filter { $0.isPrimaryKey && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+                .map { $0.name.trimmingCharacters(in: .whitespaces) }
+            if currentPKs != originalPrimaryKeyColumns {
+                if isPG {
+                    if !originalPrimaryKeyColumns.isEmpty {
+                        stmts.append("ALTER TABLE \(origTarget) DROP CONSTRAINT IF EXISTS \(q("\(origName)_pkey"));")
+                    }
+                    if !currentPKs.isEmpty {
+                        let pkList = currentPKs.map { q($0) }.joined(separator: ", ")
+                        stmts.append("ALTER TABLE \(origTarget) ADD PRIMARY KEY (\(pkList));")
+                    }
+                } else {
+                    var clauses: [String] = []
+                    if !originalPrimaryKeyColumns.isEmpty {
+                        clauses.append("DROP PRIMARY KEY")
+                    }
+                    if !currentPKs.isEmpty {
+                        let pkList = currentPKs.map { q($0) }.joined(separator: ", ")
+                        clauses.append("ADD PRIMARY KEY (\(pkList))")
+                    }
+                    if !clauses.isEmpty {
+                        stmts.append("ALTER TABLE \(origTarget) \(clauses.joined(separator: ", "));")
+                    }
+                }
+            }
+
+            // 4. 删除与修改的索引
+            for delIdx in deletedIndexNames {
+                if isPG {
+                    stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(delIdx));")
+                } else {
+                    stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(delIdx));")
+                }
+            }
+
+            for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
+                let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
+                let unique = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
+                if let origIdxName = idx.originalName {
+                    if idx.isModified {
+                        if isPG {
+                            stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(origIdxName));")
+                            stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
+                        } else {
+                            let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
+                            stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(origIdxName)), ADD \(kind)INDEX \(q(idx.name)) (\(cols)) USING \(idx.indexMethod);")
+                        }
+                    }
+                } else {
+                    if isPG {
+                        stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
+                    } else {
+                        let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
+                        stmts.append("ALTER TABLE \(origTarget) ADD \(kind)INDEX \(q(idx.name)) (\(cols)) USING \(idx.indexMethod);")
+                    }
+                }
+            }
+
+            // 5. 表选项与注释变更
+            if isPG {
+                if tableComment != originalTableComment {
+                    let tc = tableComment.trimmingCharacters(in: .whitespaces)
+                    if tc.isEmpty {
+                        stmts.append("COMMENT ON TABLE \(origTarget) IS NULL;")
+                    } else {
+                        stmts.append("COMMENT ON TABLE \(origTarget) IS '\(escStr(tc))';")
+                    }
+                }
+            } else {
+                var tableOpts: [String] = []
+                if tableComment != originalTableComment {
+                    tableOpts.append("COMMENT='\(escStr(tableComment.trimmingCharacters(in: .whitespaces)))'")
+                }
+                if storageEngine != originalStorageEngine {
+                    tableOpts.append("ENGINE=\(storageEngine)")
+                }
+                if collation != originalCollation {
+                    tableOpts.append("CONVERT TO CHARACTER SET \(charset) COLLATE \(collation)")
+                }
+                if !tableOpts.isEmpty {
+                    stmts.append("ALTER TABLE \(origTarget) \(tableOpts.joined(separator: " "));")
+                }
+            }
+
+            // 6. 重命名表
+            if let orig = originalTableName, orig != tblName {
+                if isPG {
+                    stmts.append("ALTER TABLE \(origTarget) RENAME TO \(q(tblName));")
+                } else {
+                    stmts.append("RENAME TABLE \(origTarget) TO \(target);")
+                }
+            }
+
+            return stmts
+        }
+    }
+
+    private func columnDefinition(_ f: DesignerFieldRow, colName: String, isPG: Bool, q: (String) -> String) -> String {
+        var line = "\(q(colName)) "
+        if isPG && f.autoIncrement {
+            line += "BIGSERIAL"
+        } else {
+            line += f.fullSQLType
+        }
+        if f.notNull || f.isPrimaryKey {
+            line += " NOT NULL"
+        } else if !isPG {
+            line += " NULL"
+        }
+        if !isPG && f.autoIncrement {
+            line += " AUTO_INCREMENT"
+        }
+        let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
+        if !defTrim.isEmpty {
+            line += " DEFAULT \(defTrim)"
+        }
+        let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
+        if !isPG && !comTrim.isEmpty {
+            let esc = comTrim.replacingOccurrences(of: "'", with: "''")
+            line += " COMMENT '\(esc)'"
+        }
+        return line
+    }
+}
+
+/// 精细化表设计器视图（紧凑细线网格 + 左对齐选项表单 + 自适应分段标签）
+struct TableDesignerView: View {
+    @Bindable var appState: AppState
+    @Binding var draft: TableDesignerDraft
+
+    @State private var subTab: DesignerSubTab = .fields
+    @State private var selectedFieldID: UUID?
+    @State private var selectedIndexID: UUID?
+
+    private var commonTypes: [String] {
+        if draft.engine == .postgresql {
+            return [
+                "bigint", "integer", "smallint", "varchar", "char", "text",
+                "numeric", "double precision", "real", "timestamp", "timestamptz",
+                "date", "time", "jsonb", "json", "boolean", "bytea", "uuid",
+            ]
+        }
+        return [
+            "bigint", "int", "tinyint", "smallint", "varchar", "char", "text", "longtext",
+            "decimal", "double", "float", "datetime", "timestamp", "date", "json", "boolean", "blob",
+        ]
+    }
+
+    private var selectedFieldIndex: Int? {
+        guard let id = selectedFieldID else { return nil }
+        return draft.fields.firstIndex { $0.id == id }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topToolbar
+            Divider()
+
+            switch subTab {
+            case .fields:
+                fieldsEditorView
+            case .indexes:
+                indexesEditorView
+            case .options:
+                optionsEditorView
+            case .sqlPreview:
+                sqlPreviewView
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if selectedFieldID == nil {
+                selectedFieldID = draft.fields.first?.id
+            }
+        }
+    }
+
+    // MARK: - 顶部工具栏
+
+    private var topToolbar: some View {
+        HStack(spacing: 8) {
+            Button {
+                Task { await appState.saveTableDesigner(draft) }
+            } label: {
+                Label("保存", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(appState.isBusy || (draft.isNewTable && draft.tableName.trimmingCharacters(in: .whitespaces).isEmpty))
+
+            if subTab == .fields {
+                Button {
+                    let newRow = DesignerFieldRow(
+                        originalName: nil,
+                        originalSnapshot: nil,
+                        name: "",
+                        baseType: "varchar",
+                        length: "255",
+                        decimals: "",
+                        notNull: false,
+                        isPrimaryKey: false,
+                        autoIncrement: false,
+                        unsigned: false,
+                        defaultValue: "",
+                        comment: ""
+                    )
+                    draft.fields.append(newRow)
+                    selectedFieldID = newRow.id
+                } label: {
+                    Label("添加字段", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    deleteSelectedField()
+                } label: {
+                    Label("删除字段", systemImage: "minus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedFieldIndex == nil)
+
+                Button {
+                    moveSelectedField(offset: -1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled((selectedFieldIndex ?? 0) <= 0)
+                .help("上移字段")
+
+                Button {
+                    moveSelectedField(offset: 1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedFieldIndex == nil || (selectedFieldIndex ?? Int.max) >= draft.fields.count - 1)
+                .help("下移字段")
+            } else if subTab == .indexes {
+                Button {
+                    let newIdx = DesignerIndexRow(
+                        originalName: nil,
+                        originalSnapshot: nil,
+                        name: "",
+                        columnsText: "",
+                        indexKind: "NORMAL",
+                        indexMethod: "BTREE"
+                    )
+                    draft.indexes.append(newIdx)
+                    selectedIndexID = newIdx.id
+                } label: {
+                    Label("添加索引", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    deleteSelectedIndex()
+                } label: {
+                    Label("删除索引", systemImage: "minus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedIndexID == nil)
+            }
+
+            Divider()
+                .frame(height: 16)
+
+            HStack(spacing: 6) {
+                Text("表名")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                TextField("请输入表名", text: $draft.tableName)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(width: 170)
+            }
+
+            Spacer(minLength: 12)
+
+            Picker("", selection: $subTab) {
+                ForEach(DesignerSubTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(.bar)
+    }
+
+    // MARK: - 字段设计页
+
+    private let colWSelector: CGFloat = 28
+    private let colWName: CGFloat = 168
+    private let colWType: CGFloat = 128
+    private let colWLength: CGFloat = 76
+    private let colWDecimals: CGFloat = 68
+    private let colWNotNull: CGFloat = 56
+    private let colWPrimaryKey: CGFloat = 52
+
+    private var fieldsEditorView: some View {
+        VSplitView {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Color.clear
+                        .frame(width: colWSelector)
+                    columnDivider
+                    Text("名称")
+                        .padding(.horizontal, 8)
+                        .frame(width: colWName, alignment: .leading)
+                    columnDivider
+                    Text("类型")
+                        .padding(.horizontal, 8)
+                        .frame(width: colWType, alignment: .leading)
+                    columnDivider
+                    Text("长度")
+                        .padding(.horizontal, 8)
+                        .frame(width: colWLength, alignment: .leading)
+                    columnDivider
+                    Text("小数点")
+                        .padding(.horizontal, 8)
+                        .frame(width: colWDecimals, alignment: .leading)
+                    columnDivider
+                    Text("非空")
+                        .frame(width: colWNotNull, alignment: .center)
+                    columnDivider
+                    Text("主键")
+                        .frame(width: colWPrimaryKey, alignment: .center)
+                    columnDivider
+                    Text("注释")
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 8)
+                .frame(height: 26)
+                .background(.bar)
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach($draft.fields) { $field in
+                            let isSelected = selectedFieldID == field.id
+                            let typeSpec = SQLTypeSpec.spec(for: field.baseType)
+                            HStack(spacing: 0) {
+                                Button {
+                                    selectedFieldID = field.id
+                                } label: {
+                                    ZStack {
+                                        Color.clear
+                                        if isSelected {
+                                            Image(systemName: "arrowtriangle.right.fill")
+                                                .font(.system(size: 7))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    .frame(width: colWSelector, height: 30)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                columnDivider
+
+                                TextField("字段名", text: $field.name)
+                                    .textFieldStyle(.plain)
+                                    .font(.callout.monospaced())
+                                    .padding(.horizontal, 8)
+                                    .frame(width: colWName, alignment: .leading)
+
+                                columnDivider
+
+                                NativeTypePopUpButton(
+                                    selection: field.baseType,
+                                    options: commonTypes
+                                ) { newType in
+                                    field.applyTypeChange(newType)
+                                }
+                                .padding(.horizontal, 4)
+                                .frame(width: colWType, height: 26)
+
+                                columnDivider
+
+                                Group {
+                                    if typeSpec.supportsLength {
+                                        TextField("-", text: $field.length)
+                                            .textFieldStyle(.plain)
+                                            .font(.callout.monospacedDigit())
+                                    } else {
+                                        Text("—")
+                                            .font(.callout)
+                                            .foregroundStyle(.quaternary)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(width: colWLength, alignment: .leading)
+
+                                columnDivider
+
+                                Group {
+                                    if typeSpec.supportsDecimals {
+                                        TextField("-", text: $field.decimals)
+                                            .textFieldStyle(.plain)
+                                            .font(.callout.monospacedDigit())
+                                    } else {
+                                        Text("—")
+                                            .font(.callout)
+                                            .foregroundStyle(.quaternary)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(width: colWDecimals, alignment: .leading)
+
+                                columnDivider
+
+                                Toggle("", isOn: $field.notNull)
+                                    .labelsHidden()
+                                    .toggleStyle(.checkbox)
+                                    .controlSize(.small)
+                                    .frame(width: colWNotNull, alignment: .center)
+
+                                columnDivider
+
+                                Button {
+                                    field.isPrimaryKey.toggle()
+                                    if field.isPrimaryKey { field.notNull = true }
+                                } label: {
+                                    Image(systemName: field.isPrimaryKey ? "key.fill" : "key")
+                                        .font(.caption)
+                                        .foregroundStyle(field.isPrimaryKey ? Color.orange : Color.secondary.opacity(0.3))
+                                }
+                                .buttonStyle(.plain)
+                                .frame(width: colWPrimaryKey, alignment: .center)
+
+                                columnDivider
+
+                                TextField("添加注释…", text: $field.comment)
+                                    .textFieldStyle(.plain)
+                                    .font(.callout)
+                                    .padding(.horizontal, 8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.trailing, 8)
+                            .frame(height: 30)
+                            .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
+                            .overlay(alignment: .leading) {
+                                if isSelected {
+                                    Rectangle()
+                                        .fill(Color.accentColor)
+                                        .frame(width: 2.5)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                selectedFieldID = field.id
+                            }
+
+                            Divider().opacity(0.45)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+
+            VStack(alignment: .leading, spacing: 10) {
+                if let idx = selectedFieldIndex {
+                    HStack(spacing: 8) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("字段属性：\(draft.fields[idx].name)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+
+                    HStack(spacing: 24) {
+                        HStack(spacing: 8) {
+                            Text("默认值")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            TextField("例如：''、0、CURRENT_TIMESTAMP", text: $draft.fields[idx].defaultValue)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .frame(width: 240)
+                        }
+
+                        Toggle("自动递增", isOn: $draft.fields[idx].autoIncrement)
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+
+                        if draft.engine != .postgresql {
+                            Toggle("无符号 (UNSIGNED)", isOn: $draft.fields[idx].unsigned)
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    Spacer()
+                } else {
+                    HStack {
+                        Text("点击上方任意字段行以配置默认值、自增与无符号属性")
+                            .font(.callout)
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                    }
+                    .padding(14)
+                    Spacer()
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 96, idealHeight: 118)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var columnDivider: some View {
+        Divider()
+            .frame(height: 16)
+            .opacity(0.45)
+    }
+
+    // MARK: - 索引设计页
+
+    private let idxWName: CGFloat = 200
+    private let idxWColumns: CGFloat = 280
+    private let idxWKind: CGFloat = 120
+    private let idxWMethod: CGFloat = 104
+
+    private var indexesEditorView: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: colWSelector)
+                columnDivider
+                Text("索引名")
+                    .padding(.horizontal, 8)
+                    .frame(width: idxWName, alignment: .leading)
+                columnDivider
+                Text("包含字段")
+                    .padding(.horizontal, 8)
+                    .frame(width: idxWColumns, alignment: .leading)
+                columnDivider
+                Text("索引类型")
+                    .padding(.horizontal, 8)
+                    .frame(width: idxWKind, alignment: .leading)
+                columnDivider
+                Text("索引方法")
+                    .padding(.horizontal, 8)
+                    .frame(width: idxWMethod, alignment: .leading)
+                columnDivider
+                Spacer()
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.trailing, 8)
+            .frame(height: 26)
+            .background(.bar)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if draft.indexes.isEmpty {
+                        HStack {
+                            Text("暂无二级索引，点击上方「添加索引」创建")
+                                .font(.callout)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .padding(16)
+                    } else {
+                        let availableFieldNames = draft.fields
+                            .map { $0.name.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty }
+
+                        ForEach($draft.indexes) { $idx in
+                            let isSelected = selectedIndexID == idx.id
+                            HStack(spacing: 0) {
+                                Button {
+                                    selectedIndexID = idx.id
+                                } label: {
+                                    ZStack {
+                                        Color.clear
+                                        if isSelected {
+                                            Image(systemName: "arrowtriangle.right.fill")
+                                                .font(.system(size: 7))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    .frame(width: colWSelector, height: 30)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                columnDivider
+
+                                TextField("输入索引名", text: $idx.name)
+                                    .textFieldStyle(.plain)
+                                    .font(.callout.monospaced())
+                                    .padding(.horizontal, 8)
+                                    .frame(width: idxWName, alignment: .leading)
+
+                                columnDivider
+
+                                IndexColumnsPickerCell(
+                                    columnsText: $idx.columnsText,
+                                    availableFields: availableFieldNames
+                                )
+                                .frame(width: idxWColumns, height: 28)
+
+                                columnDivider
+
+                                NativeTypePopUpButton(
+                                    selection: idx.indexKind,
+                                    options: ["NORMAL", "UNIQUE", "FULLTEXT"]
+                                ) { newKind in
+                                    idx.indexKind = newKind
+                                }
+                                .padding(.horizontal, 4)
+                                .frame(width: idxWKind, height: 26)
+
+                                columnDivider
+
+                                NativeTypePopUpButton(
+                                    selection: idx.indexMethod,
+                                    options: ["BTREE", "HASH"]
+                                ) { newMethod in
+                                    idx.indexMethod = newMethod
+                                }
+                                .padding(.horizontal, 4)
+                                .frame(width: idxWMethod, height: 26)
+
+                                columnDivider
+                                Spacer()
+                            }
+                            .padding(.trailing, 8)
+                            .frame(height: 30)
+                            .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
+                            .overlay(alignment: .leading) {
+                                if isSelected {
+                                    Rectangle()
+                                        .fill(Color.accentColor)
+                                        .frame(width: 2.5)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                selectedIndexID = idx.id
+                            }
+                            Divider().opacity(0.45)
+                        }
+                    }
+                }
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 选项与注释页
+
+    private var optionsEditorView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                optionRow("表名") {
+                    TextField("请输入表名", text: $draft.tableName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 320)
+                }
+
+                optionRow("表注释") {
+                    TextField("表用途说明（可选）", text: $draft.tableComment)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 320)
+                }
+
+                if draft.engine != .postgresql {
+                    Divider()
+                        .frame(maxWidth: 440)
+
+                    optionRow("存储引擎") {
+                        Picker("", selection: $draft.storageEngine) {
+                            Text("InnoDB").tag("InnoDB")
+                            Text("MyISAM").tag("MyISAM")
+                            Text("MEMORY").tag("MEMORY")
+                        }
+                        .labelsHidden()
+                        .frame(width: 200, alignment: .leading)
+                    }
+
+                    optionRow("字符集") {
+                        Picker("", selection: $draft.charset) {
+                            Text("utf8mb4").tag("utf8mb4")
+                            Text("utf8mb3").tag("utf8mb3")
+                            Text("latin1").tag("latin1")
+                        }
+                        .labelsHidden()
+                        .frame(width: 200, alignment: .leading)
+                    }
+
+                    optionRow("排序规则") {
+                        Picker("", selection: $draft.collation) {
+                            Text("utf8mb4_general_ci").tag("utf8mb4_general_ci")
+                            Text("utf8mb4_unicode_ci").tag("utf8mb4_unicode_ci")
+                            Text("utf8mb4_0900_ai_ci").tag("utf8mb4_0900_ai_ci")
+                            Text("utf8mb4_bin").tag("utf8mb4_bin")
+                        }
+                        .labelsHidden()
+                        .frame(width: 240, alignment: .leading)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func optionRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            Text(label)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(width: 84, alignment: .trailing)
+            control()
+            Spacer()
+        }
+    }
+
+    // MARK: - SQL 预览页
+
+    private var sqlPreviewView: some View {
+        let stmts = draft.generateSQLStatements()
+        let text = stmts.isEmpty ? "-- 当前没有结构变更" : stmts.joined(separator: "\n\n")
+        return VStack(spacing: 0) {
+            HStack {
+                Text("将要执行的 SQL（共 \(stmts.count) 条）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    appState.statusMessage = "已复制预览 SQL"
+                } label: {
+                    Label("复制 SQL", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.bar)
+
+            Divider()
+
+            ScrollView {
+                Text(text)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func deleteSelectedField() {
+        guard let idx = selectedFieldIndex else { return }
+        let removed = draft.fields.remove(at: idx)
+        if let orig = removed.originalName {
+            draft.deletedFieldNames.append(orig)
+        }
+        selectedFieldID = draft.fields.first?.id
+    }
+
+    private func moveSelectedField(offset: Int) {
+        guard let idx = selectedFieldIndex else { return }
+        let target = idx + offset
+        guard target >= 0 && target < draft.fields.count else { return }
+        let item = draft.fields.remove(at: idx)
+        draft.fields.insert(item, at: target)
+        selectedFieldID = item.id
+    }
+
+    private func deleteSelectedIndex() {
+        guard let id = selectedIndexID, let idx = draft.indexes.firstIndex(where: { $0.id == id }) else { return }
+        let removed = draft.indexes.remove(at: idx)
+        if let orig = removed.originalName {
+            draft.deletedIndexNames.append(orig)
+        }
+        selectedIndexID = draft.indexes.first?.id
+    }
+}
+
+/// 原生 AppKit `NSPopUpButton` 封装：文字严格左对齐、箭头固定靠右
+private struct NativeTypePopUpButton: NSViewRepresentable {
+    let selection: String
+    let options: [String]
+    let onSelect: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.isBordered = false
+        button.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        button.alignment = .left
+        button.controlSize = .small
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.selectionChanged(_:))
+        syncItems(button)
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.parent = self
+        syncItems(button)
+    }
+
+    private func syncItems(_ button: NSPopUpButton) {
+        var all = options
+        if !selection.isEmpty && !all.contains(selection) {
+            all.insert(selection, at: 0)
+        }
+        if button.itemTitles != all {
+            button.removeAllItems()
+            button.addItems(withTitles: all)
+        }
+        if button.titleOfSelectedItem != selection {
+            button.selectItem(withTitle: selection)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: NativeTypePopUpButton
+        init(_ parent: NativeTypePopUpButton) { self.parent = parent }
+
+        @objc func selectionChanged(_ sender: NSPopUpButton) {
+            guard let title = sender.titleOfSelectedItem else { return }
+            parent.onSelect(title)
+        }
+    }
+}
+
+/// 索引包含字段选择器：支持从当前表字段下拉多选（复合索引），也支持直接手动输入
+private struct IndexColumnsPickerCell: View {
+    @Binding var columnsText: String
+    let availableFields: [String]
+    @State private var showPicker: Bool = false
+
+    private var selectedList: [String] {
+        columnsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            TextField("点击右侧选择字段…", text: $columnsText)
+                .textFieldStyle(.plain)
+                .font(.callout.monospaced())
+
+            Button {
+                showPicker.toggle()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showPicker, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("选择索引字段（支持多选）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 6)
+                    Divider()
+                    if availableFields.isEmpty {
+                        Text("当前表暂无可选字段")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .padding(10)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(availableFields, id: \.self) { fieldName in
+                                    let isChecked = selectedList.contains(fieldName)
+                                    Button {
+                                        toggleField(fieldName)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                                .foregroundStyle(isChecked ? Color.accentColor : .secondary)
+                                            Text(fieldName)
+                                                .font(.callout.monospaced())
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .frame(maxHeight: 240)
+                    }
+                }
+                .frame(width: 220)
+                .padding(.bottom, 6)
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func toggleField(_ name: String) {
+        var list = selectedList
+        if let idx = list.firstIndex(of: name) {
+            list.remove(at: idx)
+        } else {
+            list.append(name)
+        }
+        columnsText = list.joined(separator: ", ")
+    }
+}

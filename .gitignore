@@ -1,0 +1,8 @@
+.DS_Store
+rust/target/
+macos/.build/
+macos/DBX Native.app/
+macos/.swiftpm/
+upstream-dbx/
+*.xcuserstate
+DerivedData/

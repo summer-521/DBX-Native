@@ -1,0 +1,723 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+extension AppState {
+    // MARK: - 建库、删库、删对象、清空表、删表
+
+    func createDatabase(connection: ConnectionProfile, name: String, charset: String, collation: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let isPG = connection.engine == .postgresql
+        let sql: String
+        if isPG {
+            sql = "CREATE DATABASE \(quoteIdent(trimmed, isPG: true));"
+        } else {
+            sql = "CREATE DATABASE \(quoteIdent(trimmed, isPG: false)) CHARACTER SET \(charset) COLLATE \(collation);"
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            _ = try await backend.executeSQL(connectionId: connection.id, sql: sql, database: nil, schema: nil)
+            statusMessage = "已创建数据库 \(trimmed)"
+            let dbs = try await backend.listDatabases(connectionId: connection.id)
+            databasesByConnection[connection.id] = dbs
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "创建数据库失败"
+        }
+    }
+
+    func requestDropDatabase(connection: ConnectionProfile, database: String) {
+        let isPG = connection.engine == .postgresql
+        let sql = "DROP DATABASE \(quoteIdent(database, isPG: isPG));"
+        pendingDangerousSQL = sql
+        pendingDangerousConnectionID = connection.id
+        pendingDangerousDatabase = nil
+        pendingDangerousSchema = nil
+        dangerousSQLReason = "确认永久删除数据库「\(database)」吗？所有表和数据将不可恢复。"
+    }
+
+    func requestDropObject(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        object: DatabaseObjectItem
+    ) {
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: object.name)
+        let keyword: String
+        switch object.kind {
+        case .table: keyword = "TABLE"
+        case .view: keyword = "VIEW"
+        case .procedure: keyword = "PROCEDURE"
+        case .function: keyword = "FUNCTION"
+        case .trigger: keyword = "TRIGGER"
+        case .event: keyword = "EVENT"
+        }
+        let sql = "DROP \(keyword) \(target);"
+        pendingDangerousSQL = sql
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        dangerousSQLReason = "确认永久删除\(object.kind.displayName)「\(object.name)」吗？此操作不可恢复。"
+    }
+
+    func requestTruncateTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let sql = "TRUNCATE TABLE \(target);"
+        pendingDangerousSQL = sql
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        dangerousSQLReason = "确认清空表「\(tableName)」的全部数据吗？此操作不可恢复。"
+    }
+
+    func requestDropTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let sql = "DROP TABLE \(target);"
+        pendingDangerousSQL = sql
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        dangerousSQLReason = "确认永久删除表「\(tableName)」吗？表结构和全部数据将无法恢复。"
+    }
+
+    func requestClearTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let sql = "DELETE FROM \(target);"
+        pendingDangerousSQL = sql
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        dangerousSQLReason = "确认清空表「\(tableName)」的所有记录（DELETE）吗？"
+    }
+
+    func openObjectDDL(connectionID: String, database: String, schema: String? = nil, object: DatabaseObjectItem) async {
+        selectedProfileID = connectionID
+        selectedDatabase = database
+        let effectiveSchema = isPostgreSQL(connectionID: connectionID) ? (schema ?? selectedSchema ?? "public") : nil
+        selectedSchema = effectiveSchema
+        showingObjectBrowser = false
+        activeDesignerID = nil
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let ddl = try await backend.getObjectDDL(
+                connectionId: connectionID,
+                database: database,
+                schema: effectiveSchema,
+                objectName: object.name,
+                objectType: object.kind.rawValue
+            )
+            let displayDDL = ddl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "-- 未获取到 \(object.name) 的 DDL 定义"
+                : (ddl.hasSuffix(";") ? ddl : ddl + ";")
+
+            let tab = SQLWorkspaceTab(
+                title: "\(object.name) (DDL)",
+                connectionID: connectionID,
+                database: database,
+                schema: effectiveSchema,
+                tableName: nil,
+                sqlText: displayDDL,
+                statusMessage: "已加载 \(object.kind.displayName) DDL"
+            )
+            sqlTabs.append(tab)
+            activeTabID = tab.id
+            statusMessage = "已打开 \(object.name) 的 DDL 定义"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "获取 DDL 失败"
+        }
+    }
+
+    // MARK: - 可视化表设计器（新建表 / 编辑表结构）
+
+    func openNewTableDesigner(connection: ConnectionProfile, database: String, schema: String? = nil) {
+        selectedProfileID = connection.id
+        selectedDatabase = database
+        let effectiveSchema = connection.engine == .postgresql ? (schema ?? selectedSchema ?? "public") : nil
+        selectedSchema = effectiveSchema
+        let draft = TableDesignerDraft(
+            isNewTable: true,
+            connectionID: connection.id,
+            database: database,
+            schema: effectiveSchema,
+            engine: connection.engine,
+            originalTableName: nil,
+            tableName: "",
+            fields: [
+                DesignerFieldRow(
+                    originalName: nil,
+                    originalSnapshot: nil,
+                    name: "id",
+                    baseType: "bigint",
+                    length: "",
+                    decimals: "",
+                    notNull: true,
+                    isPrimaryKey: true,
+                    autoIncrement: true,
+                    unsigned: false,
+                    defaultValue: "",
+                    comment: "主键 ID"
+                )
+            ]
+        )
+        designerTabs.append(draft)
+        activeDesignerID = draft.id
+        showingObjectBrowser = false
+    }
+
+    func openEditTableDesigner(
+        connection: ConnectionProfile,
+        database: String,
+        schema: String? = nil,
+        tableName: String
+    ) async {
+        selectedProfileID = connection.id
+        selectedDatabase = database
+        let effectiveSchema = connection.engine == .postgresql ? (schema ?? selectedSchema ?? "public") : nil
+        selectedSchema = effectiveSchema
+
+        if let existing = designerTabs.first(where: {
+            !$0.isNewTable
+                && $0.connectionID == connection.id
+                && $0.database == database
+                && $0.schema == effectiveSchema
+                && $0.originalTableName == tableName
+        }) {
+            activeDesignerID = existing.id
+            showingObjectBrowser = false
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            async let cols = backend.getColumns(
+                connectionId: connection.id,
+                database: database,
+                schema: effectiveSchema,
+                table: tableName
+            )
+            async let idxs = backend.listTableIndexes(
+                connectionId: connection.id,
+                database: database,
+                schema: effectiveSchema,
+                table: tableName
+            )
+            let loadedCols = try await cols
+            let loadedIdxs = try await idxs
+
+            let fieldRows = loadedCols.map { DesignerFieldRow.fromColumn($0) }
+            let indexRows = loadedIdxs
+                .filter { !$0.isPrimary }
+                .map { idx in
+                    DesignerIndexRow(
+                        originalName: idx.name,
+                        originalSnapshot: "\(idx.name)|\(idx.columns.joined(separator: ","))|\(idx.isUnique ? "UNIQUE" : "NORMAL")|\(idx.indexType ?? "BTREE")",
+                        name: idx.name,
+                        columnsText: idx.columns.joined(separator: ", "),
+                        indexKind: idx.isUnique ? "UNIQUE" : "NORMAL",
+                        indexMethod: idx.indexType ?? "BTREE"
+                    )
+                }
+
+            let cacheKey = objectCacheKey(connectionID: connection.id, database: database, schema: effectiveSchema)
+            let objMeta = (objectsByDatabase[cacheKey] ?? []).first { $0.name == tableName && $0.kind == .table }
+            let tblComment = objMeta?.comment ?? ""
+            let tblEngine = objMeta?.engine ?? "InnoDB"
+            let tblCollation = objMeta?.collation ?? "utf8mb4_general_ci"
+            let tblCharset = tblCollation.split(separator: "_").first.map(String.init) ?? "utf8mb4"
+            let origPKs = loadedCols.filter(\.isPrimaryKey).map(\.name)
+
+            let draft = TableDesignerDraft(
+                isNewTable: false,
+                connectionID: connection.id,
+                database: database,
+                schema: effectiveSchema,
+                engine: connection.engine,
+                originalTableName: tableName,
+                tableName: tableName,
+                originalTableComment: tblComment,
+                tableComment: tblComment,
+                originalStorageEngine: tblEngine,
+                storageEngine: tblEngine,
+                charset: tblCharset,
+                originalCollation: tblCollation,
+                collation: tblCollation,
+                originalPrimaryKeyColumns: origPKs,
+                fields: fieldRows,
+                indexes: indexRows
+            )
+            designerTabs.append(draft)
+            activeDesignerID = draft.id
+            showingObjectBrowser = false
+            statusMessage = "已打开表设计器：\(tableName)"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "加载表结构失败"
+        }
+    }
+
+    func closeDesignerTab(_ id: UUID) {
+        designerTabs.removeAll { $0.id == id }
+        if activeDesignerID == id {
+            activeDesignerID = designerTabs.last?.id
+            if activeDesignerID == nil && activeTabID == nil {
+                showingObjectBrowser = true
+            }
+        }
+    }
+
+    func saveTableDesigner(_ draft: TableDesignerDraft) async {
+        let statements = draft.generateSQLStatements()
+        guard !statements.isEmpty else {
+            statusMessage = "当前表结构没有变更"
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            _ = try await backend.executeSQLTransaction(
+                connectionId: draft.connectionID,
+                statements: statements,
+                database: draft.database,
+                schema: draft.schema
+            )
+            statusMessage = draft.isNewTable
+                ? "已成功创建表「\(draft.tableName)」"
+                : "已成功保存「\(draft.tableName)」的 \(statements.count) 项结构变更"
+            await loadDatabaseObjects(
+                connectionID: draft.connectionID,
+                database: draft.database,
+                schema: draft.schema,
+                forceRefresh: true
+            )
+
+            if let conn = profile(for: draft.connectionID) {
+                closeDesignerTab(draft.id)
+                await openEditTableDesigner(
+                    connection: conn,
+                    database: draft.database,
+                    schema: draft.schema,
+                    tableName: draft.tableName
+                )
+            }
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "保存表结构失败"
+        }
+    }
+
+    // MARK: - 列快速增删、复制表、转储 SQL、运行 SQL 文件、批量导入
+
+    func addColumn(name: String, dataType: String, isNullable: Bool, defaultValue: String, comment: String) async {
+        guard let idx = activeTabIndex,
+              let db = sqlTabs[idx].database,
+              let table = sqlTabs[idx].tableName
+        else { return }
+
+        let connID = sqlTabs[idx].connectionID
+        let schema = sqlTabs[idx].schema
+        let isPG = isPostgreSQL(connectionID: connID)
+        let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
+        let colIdent = quoteIdent(name.trimmingCharacters(in: .whitespaces), isPG: isPG)
+        let nullClause = isNullable ? "NULL" : "NOT NULL"
+        let defTrim = defaultValue.trimmingCharacters(in: .whitespaces)
+        let defClause = defTrim.isEmpty ? "" : " DEFAULT \(defTrim)"
+        let commentTrim = comment.trimmingCharacters(in: .whitespaces)
+        let commentClause = (!isPG && !commentTrim.isEmpty) ? " COMMENT \(sqlLiteral(commentTrim))" : ""
+
+        var stmts = ["ALTER TABLE \(target) ADD COLUMN \(colIdent) \(dataType) \(nullClause)\(defClause)\(commentClause);"]
+        if isPG && !commentTrim.isEmpty {
+            stmts.append("COMMENT ON COLUMN \(target).\(colIdent) IS \(sqlLiteral(commentTrim));")
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            _ = try await backend.executeSQLTransaction(connectionId: connID, statements: stmts, database: db, schema: schema)
+            statusMessage = "已新增列 \(name)"
+            await loadCurrentTabIndexesAndDDL()
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "新增列失败"
+        }
+    }
+
+    func dropColumn(name: String) async {
+        guard let idx = activeTabIndex,
+              let db = sqlTabs[idx].database,
+              let table = sqlTabs[idx].tableName
+        else { return }
+
+        let connID = sqlTabs[idx].connectionID
+        let schema = sqlTabs[idx].schema
+        let isPG = isPostgreSQL(connectionID: connID)
+        let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
+        let colIdent = quoteIdent(name, isPG: isPG)
+        let sql = "ALTER TABLE \(target) DROP COLUMN \(colIdent);"
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            _ = try await backend.executeSQL(connectionId: connID, sql: sql, database: db, schema: schema)
+            statusMessage = "已删除列 \(name)"
+            await loadCurrentTabIndexesAndDDL()
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "删除列失败"
+        }
+    }
+
+    func duplicateTable(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        tableName: String,
+        includeData: Bool
+    ) async {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let copyName = "\(tableName)_copy"
+        let src = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let dst = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: copyName)
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            if isPG {
+                let sql = includeData
+                    ? "CREATE TABLE \(dst) AS TABLE \(src);"
+                    : "CREATE TABLE \(dst) (LIKE \(src) INCLUDING ALL);"
+                _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
+            } else {
+                _ = try await backend.executeSQL(connectionId: connectionID, sql: "CREATE TABLE \(dst) LIKE \(src);", database: database, schema: schema)
+                if includeData {
+                    _ = try await backend.executeSQL(connectionId: connectionID, sql: "INSERT INTO \(dst) SELECT * FROM \(src);", database: database, schema: schema)
+                }
+            }
+            statusMessage = "已复制表为 \(copyName)"
+            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "复制表失败"
+        }
+    }
+
+    func dumpSQLFile(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        tableName: String?,
+        includeData: Bool
+    ) async {
+        let panel = NSSavePanel()
+        let suffix = includeData ? "struct_and_data" : "struct_only"
+        let base = tableName ?? database
+        panel.nameFieldStringValue = "\(base)_\(suffix).sql"
+        panel.allowedContentTypes = [.plainText]
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        let isPG = isPostgreSQL(connectionID: connectionID)
+
+        do {
+            let targetTables: [String]
+            if let tableName {
+                targetTables = [tableName]
+            } else {
+                let objs = try await backend.listDatabaseObjects(connectionId: connectionID, database: database, schema: schema)
+                targetTables = objs.filter { $0.kind == .table }.map(\.name)
+            }
+
+            var out: [String] = []
+            out.append("-- DBX Native SQL 转储")
+            out.append("-- 数据库: \(database)")
+            if let schema, isPG {
+                out.append("-- Schema: \(schema)")
+            }
+            out.append("-- 模式: \(includeData ? "结构和数据" : "仅结构")")
+            out.append("-- 生成时间: \(ISO8601DateFormatter().string(from: Date()))")
+            out.append("")
+            if !isPG {
+                out.append("SET NAMES utf8mb4;")
+                out.append("SET FOREIGN_KEY_CHECKS = 0;")
+                out.append("")
+            }
+
+            for tbl in targetTables {
+                let fullTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
+                let tblIdent = isPG ? fullTarget : quoteIdent(tbl, isPG: false)
+                out.append("-- ----------------------------")
+                out.append("-- Table structure for \(tbl)")
+                out.append("-- ----------------------------")
+                out.append("DROP TABLE IF EXISTS \(tblIdent);")
+                let ddl = try await backend.getTableDDL(connectionId: connectionID, database: database, schema: schema, table: tbl)
+                out.append(ddl.hasSuffix(";") ? ddl : ddl + ";")
+                out.append("")
+
+                if includeData {
+                    let res = try await backend.executeSQL(
+                        connectionId: connectionID,
+                        sql: "SELECT * FROM \(fullTarget) LIMIT 50000;",
+                        database: database,
+                        schema: schema
+                    )
+                    if !res.rows.isEmpty {
+                        out.append("-- ----------------------------")
+                        out.append("-- Records of \(tbl) (\(res.rows.count) rows)")
+                        out.append("-- ----------------------------")
+                        let colList = res.columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+                        for row in res.rows {
+                            let vals = row.map { sqlLiteral($0) }.joined(separator: ", ")
+                            out.append("INSERT INTO \(tblIdent) (\(colList)) VALUES (\(vals));")
+                        }
+                        out.append("")
+                    }
+                }
+            }
+
+            if !isPG {
+                out.append("SET FOREIGN_KEY_CHECKS = 1;")
+            }
+
+            try out.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            statusMessage = "已转储 SQL 文件：\(url.lastPathComponent)（\(targetTables.count) 张表）"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "转储 SQL 失败"
+        }
+    }
+
+    func runSQLFile(connectionID: String, database: String, schema: String? = nil) async {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "sql") ?? .plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            let statements = backend.splitSQLStatements(engine: engine(for: connectionID), sql: content)
+            guard !statements.isEmpty else {
+                statusMessage = "SQL 文件中没有可执行语句"
+                return
+            }
+
+            var executed = 0
+            for stmt in statements {
+                _ = try await backend.executeSQL(connectionId: connectionID, sql: stmt, database: database, schema: schema)
+                executed += 1
+            }
+            statusMessage = "已成功执行 SQL 文件（共 \(executed) 条语句）"
+            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "运行 SQL 文件失败"
+        }
+    }
+
+    func loadTargetColumnsForImport(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        tableName: String
+    ) async -> [ColumnMetadata] {
+        let key = tableCacheKey(connectionID: connectionID, database: database, schema: schema, table: tableName)
+        if let cached = columnsByTable[key], !cached.isEmpty {
+            return cached
+        }
+        if let loaded = try? await backend.getColumns(connectionId: connectionID, database: database, schema: schema, table: tableName) {
+            columnsByTable[key] = loaded
+            return loaded
+        }
+        return []
+    }
+
+    func importRowsIntoTable(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        tableName: String,
+        columns: [String],
+        rows: [[String?]],
+        mode: ImportMode = .append,
+        primaryKeyColumns: [String] = []
+    ) async throws -> Int {
+        var seenCols = Set<String>()
+        var duplicates: [String] = []
+        for col in columns where !seenCols.insert(col).inserted && !duplicates.contains(col) {
+            duplicates.append(col)
+        }
+        if !duplicates.isEmpty {
+            throw NSError(
+                domain: "DBXNative",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "目标字段存在重复映射：\(duplicates.joined(separator: "、"))"]
+            )
+        }
+
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let colList = columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+        let colIndexMap = Dictionary(columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            var statements: [String] = []
+            let batchSize = 100
+
+            switch mode {
+            case .copy:
+                statements.append("DELETE FROM \(target);")
+                fallthrough
+            case .append:
+                for start in stride(from: 0, to: rows.count, by: batchSize) {
+                    let end = min(start + batchSize, rows.count)
+                    let slice = rows[start..<end]
+                    let valueGroups = slice.map { row -> String in
+                        let vals = (0..<columns.count).map { i -> String in
+                            sqlLiteral(i < row.count ? row[i] : nil)
+                        }
+                        return "(\(vals.joined(separator: ", ")))"
+                    }
+                    statements.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+                }
+
+            case .appendIgnore:
+                for start in stride(from: 0, to: rows.count, by: batchSize) {
+                    let end = min(start + batchSize, rows.count)
+                    let slice = rows[start..<end]
+                    let valueGroups = slice.map { row -> String in
+                        let vals = (0..<columns.count).map { i -> String in
+                            sqlLiteral(i < row.count ? row[i] : nil)
+                        }
+                        return "(\(vals.joined(separator: ", ")))"
+                    }
+                    if isPG {
+                        let conflictTarget = primaryKeyColumns.isEmpty
+                            ? ""
+                            : "(\(primaryKeyColumns.map { quoteIdent($0, isPG: true) }.joined(separator: ", "))) "
+                        statements.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT \(conflictTarget)DO NOTHING;")
+                    } else {
+                        statements.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+                    }
+                }
+
+            case .appendOrUpdate:
+                let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
+                for start in stride(from: 0, to: rows.count, by: batchSize) {
+                    let end = min(start + batchSize, rows.count)
+                    let slice = rows[start..<end]
+                    let valueGroups = slice.map { row -> String in
+                        let vals = (0..<columns.count).map { i -> String in
+                            sqlLiteral(i < row.count ? row[i] : nil)
+                        }
+                        return "(\(vals.joined(separator: ", ")))"
+                    }
+                    if isPG {
+                        let pkList = primaryKeyColumns.map { quoteIdent($0, isPG: true) }.joined(separator: ", ")
+                        if nonPKCols.isEmpty {
+                            statements.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO NOTHING;")
+                        } else {
+                            let updates = nonPKCols.map { col in
+                                let q = quoteIdent(col, isPG: true)
+                                return "\(q) = EXCLUDED.\(q)"
+                            }.joined(separator: ", ")
+                            statements.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO UPDATE SET \(updates);")
+                        }
+                    } else {
+                        if nonPKCols.isEmpty {
+                            statements.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+                        } else {
+                            let updates = nonPKCols.map { col in
+                                let q = quoteIdent(col, isPG: false)
+                                return "\(q) = VALUES(\(q))"
+                            }.joined(separator: ", ")
+                            statements.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON DUPLICATE KEY UPDATE \(updates);")
+                        }
+                    }
+                }
+
+            case .update:
+                let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
+                guard !primaryKeyColumns.isEmpty, !nonPKCols.isEmpty else {
+                    throw DBXBackendError.queryFailed("更新模式需要指定至少一个主键列和至少一个非主键更新列。")
+                }
+                for row in rows {
+                    let setClauses = nonPKCols.map { col -> String in
+                        let val = colIndexMap[col].flatMap { $0 < row.count ? row[$0] : nil }
+                        return "\(quoteIdent(col, isPG: isPG)) = \(sqlLiteral(val))"
+                    }.joined(separator: ", ")
+                    let whereClauses = primaryKeyColumns.map { pk -> String in
+                        let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
+                        let q = quoteIdent(pk, isPG: isPG)
+                        return val.map { "\(q) = \(sqlLiteral($0))" } ?? "\(q) IS NULL"
+                    }.joined(separator: " AND ")
+                    statements.append("UPDATE \(target) SET \(setClauses) WHERE \(whereClauses);")
+                }
+
+            case .delete:
+                guard !primaryKeyColumns.isEmpty else {
+                    throw DBXBackendError.queryFailed("删除模式需要指定至少一个主键列。")
+                }
+                for row in rows {
+                    let whereClauses = primaryKeyColumns.map { pk -> String in
+                        let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
+                        let q = quoteIdent(pk, isPG: isPG)
+                        return val.map { "\(q) = \(sqlLiteral($0))" } ?? "\(q) IS NULL"
+                    }.joined(separator: " AND ")
+                    statements.append("DELETE FROM \(target) WHERE \(whereClauses);")
+                }
+            }
+
+            _ = try await backend.executeSQLTransaction(
+                connectionId: connectionID,
+                statements: statements,
+                database: database,
+                schema: schema
+            )
+            statusMessage = "已成功执行导入（处理 \(rows.count) 行）"
+            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
+            if activeTab?.connectionID == connectionID,
+               activeTab?.database == database,
+               activeTab?.tableName == tableName {
+                await refreshCurrentTableData()
+            }
+            return rows.count
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "导入数据失败"
+            throw error
+        }
+    }
+}

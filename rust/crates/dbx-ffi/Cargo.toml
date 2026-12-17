@@ -1,0 +1,31 @@
+[package]
+name = "dbx-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+name = "dbx_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+dbx-types = { path = "../dbx-types", default-features = false }
+dbx-driver-support = { path = "../dbx-driver-support" }
+dbx-sql-core = { path = "../dbx-sql-core" }
+dbx-driver-mysql = { path = "../dbx-driver-mysql" }
+dbx-driver-postgres = { path = "../dbx-driver-postgres" }
+dbx-driver-redis = { path = "../dbx-driver-redis" }
+deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
+redis = { version = "1.7.1", features = ["tokio-comp", "tls-rustls", "tls-rustls-insecure", "tokio-rustls-comp", "sentinel", "cluster-async"] }
+uniffi = { version = "0.29", features = ["cli", "tokio"] }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1.0"
+base64 = "0.22"
+percent-encoding = "2"
+russh = "0.60"
+thiserror = "2"

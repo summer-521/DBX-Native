@@ -1,0 +1,1506 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ImportTarget: Identifiable {
+    var id: String { "\(connectionID)::\(database)::\(schema ?? "")::\(tableName)" }
+    let connectionID: String
+    let database: String
+    let schema: String?
+    let tableName: String
+}
+
+private enum ImportSourceFormat: String, CaseIterable, Identifiable {
+    case txt
+    case csv
+    case json
+    case excel
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .txt: "文本文件 (*.txt)"
+        case .csv: "CSV 文件 (*.csv)"
+        case .json: "JSON 文件 (*.json)"
+        case .excel: "Excel 文件 (*.xlsx)"
+        }
+    }
+
+    var allowedTypes: [UTType] {
+        switch self {
+        case .txt: [.plainText]
+        case .csv: [.commaSeparatedText, .plainText]
+        case .json: [.json]
+        case .excel: [UTType(filenameExtension: "xlsx") ?? .data]
+        }
+    }
+
+    var usesTextDelimiters: Bool {
+        self == .csv || self == .txt
+    }
+}
+
+private enum WizardStep: Int, CaseIterable {
+    case format = 0
+    case source = 1
+    case delimiters = 2
+    case options = 3
+    case mapping = 4
+    case mode = 5
+    case result = 6
+}
+
+private enum TextEncodingOption: String, CaseIterable, Identifiable {
+    case utf8 = "65001 - [utf-8] Unicode (UTF-8)"
+    case utf16 = "1200 - [utf-16] Unicode (UTF-16)"
+    case gb18030 = "54936 - [gb18030] 简体中文 (GB18030 / GBK)"
+    case latin1 = "28591 - [iso-8859-1] 西欧 (ISO)"
+
+    var id: String { rawValue }
+
+    var encoding: String.Encoding {
+        switch self {
+        case .utf8: .utf8
+        case .utf16: .utf16
+        case .gb18030: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        case .latin1: .isoLatin1
+        }
+    }
+}
+
+private enum RecordDelimiterOption: String, CaseIterable, Identifiable {
+    case auto = "自动 (LF / CRLF)"
+    case lf = "LF"
+    case crlf = "CRLF"
+    case cr = "CR"
+
+    var id: String { rawValue }
+}
+
+private enum FieldDelimiterOption: String, CaseIterable, Identifiable {
+    case comma = "逗号 (,)"
+    case tab = "制表符 (Tab)"
+    case semicolon = "分号 (;)"
+    case pipe = "竖线 (|)"
+    case space = "空格"
+    case custom = "自定义"
+
+    var id: String { rawValue }
+}
+
+private enum TextQualifierOption: String, CaseIterable, Identifiable {
+    case doubleQuote = "\""
+    case singleQuote = "'"
+    case none = "无"
+
+    var id: String { rawValue }
+}
+
+private enum FieldValueStrategy: String, CaseIterable, Identifiable, Hashable {
+    case sourceValue = "使用源值"
+    case autoIncrement = "数据库自增（忽略源值）"
+    case uuid32 = "生成 UUID（32位）"
+    case uuid36 = "生成 UUID（36位）"
+    case uuid32IfEmpty = "空值补 UUID（32位）"
+    case uuid36IfEmpty = "空值补 UUID（36位）"
+    case currentTimestamp = "当前时间"
+    case currentTimestampIfEmpty = "空值补当前时间"
+
+    var id: String { rawValue }
+
+    var generatesFreshPKValue: Bool {
+        self == .uuid32 || self == .uuid36
+    }
+
+    var shortSummaryLabel: String {
+        switch self {
+        case .sourceValue: "使用源值"
+        case .autoIncrement: "数据库自增"
+        case .uuid32: "生成 UUID (32位)"
+        case .uuid36: "生成 UUID (36位)"
+        case .uuid32IfEmpty: "空值补 UUID (32位)"
+        case .uuid36IfEmpty: "空值补 UUID (36位)"
+        case .currentTimestamp: "当前时间"
+        case .currentTimestampIfEmpty: "空值补当前时间"
+        }
+    }
+
+    static func options(for column: ColumnMetadata?, hasSourceColumn: Bool) -> [FieldValueStrategy] {
+        guard let column else { return [.sourceValue] }
+        if column.isAutoIncrement {
+            return hasSourceColumn ? [.autoIncrement, .sourceValue] : [.autoIncrement]
+        }
+        if column.isStringOrUUIDType {
+            return hasSourceColumn
+                ? [.sourceValue, .uuid32, .uuid36, .uuid32IfEmpty, .uuid36IfEmpty]
+                : [.uuid32, .uuid36]
+        }
+        if column.isDateTimeType {
+            return hasSourceColumn
+                ? [.sourceValue, .currentTimestamp, .currentTimestampIfEmpty]
+                : [.currentTimestamp]
+        }
+        return [.sourceValue]
+    }
+}
+
+private struct FieldMappingRow: Identifiable, Hashable {
+    let id: String
+    let sourceIndex: Int? // nil for virtual auto-generated columns not in source file
+    let sourceName: String
+    var targetColumn: String // "" means ignore
+    var isPrimaryKey: Bool
+    var valueStrategy: FieldValueStrategy
+}
+
+/// Navicat 风格 6 步数据导入向导（支持 CSV / TXT / JSON / Excel .xlsx）
+struct ImportDataSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var appState: AppState
+    let target: ImportTarget
+
+    @State private var step: WizardStep = .format
+    @State private var sourceFormat: ImportSourceFormat = .csv
+
+    // Step 2: 源文件与编码/工作表
+    @State private var fileURL: URL?
+    @State private var textEncoding: TextEncodingOption = .utf8
+    @State private var workbookSheets: [XLSXSheetData] = []
+    @State private var selectedSheetIndex: Int = 0
+
+    // Step 3: 分隔符
+    @State private var recordDelimiter: RecordDelimiterOption = .auto
+    @State private var fieldDelimiter: FieldDelimiterOption = .comma
+    @State private var customDelimiter: String = ","
+    @State private var textQualifier: TextQualifierOption = .doubleQuote
+
+    // Step 4: 行选项
+    @State private var hasHeaderRow: Bool = true
+    @State private var headerRowText: String = "1"
+    @State private var dataStartRowText: String = "2"
+    @State private var dataEndRowText: String = ""
+
+    // Step 5: 字段映射
+    @State private var targetColumns: [ColumnMetadata] = []
+    @State private var mappings: [FieldMappingRow] = []
+
+    // Step 6: 导入模式
+    @State private var importMode: ImportMode = .append
+
+    // 解析与执行状态
+    @State private var parsedColumns: [String] = []
+    @State private var parsedRows: [[String?]] = []
+    @State private var parseError: String?
+    @State private var importError: String?
+    @State private var isImporting: Bool = false
+    @State private var importSucceeded: Bool = false
+    @State private var importedRowCount: Int = 0
+    @State private var importDurationSeconds: Double = 0
+    @State private var importLogs: [String] = []
+
+    private var activeSteps: [WizardStep] {
+        sourceFormat.usesTextDelimiters
+            ? [.format, .source, .delimiters, .options, .mapping, .mode]
+            : [.format, .source, .options, .mapping, .mode]
+    }
+
+    private var currentStepPos: Int {
+        activeSteps.firstIndex(of: step) ?? 0
+    }
+
+    private var effectiveMappedCount: Int {
+        mappings.filter { !$0.targetColumn.isEmpty && $0.valueStrategy != .autoIncrement }.count
+    }
+
+    private var selectedPKColumns: [String] {
+        mappings.filter { !$0.targetColumn.isEmpty && $0.isPrimaryKey && $0.valueStrategy != .autoIncrement }.map(\.targetColumn)
+    }
+
+    private var duplicateTargetColumns: [String] {
+        var counts: [String: Int] = [:]
+        for row in mappings where !row.targetColumn.isEmpty {
+            counts[row.targetColumn, default: 0] += 1
+        }
+        return counts.filter { $0.value > 1 }.keys.sorted()
+    }
+
+    private var pkStrategyWarning: String? {
+        guard importMode.requiresPrimaryKey else { return nil }
+        let mappedPKRows = mappings.filter { !$0.targetColumn.isEmpty && $0.isPrimaryKey }
+        if mappedPKRows.contains(where: { $0.valueStrategy == .autoIncrement }) && selectedPKColumns.isEmpty {
+            return "当前主键设为「数据库自增（忽略源值）」，无法按主键匹配已有记录；请在上一步将主键策略切换为「使用源值」，或改用「追加」模式。"
+        }
+        if mappedPKRows.contains(where: { $0.valueStrategy.generatesFreshPKValue }) {
+            return "当前主键设为每次生成新 UUID，无法按原主键匹配已有记录；请在上一步改为「使用源值」或「空值补 UUID」，或改用「追加」模式。"
+        }
+        if selectedPKColumns.isEmpty {
+            return "「\(importMode == .delete ? "删除" : "更新")」模式需要在上一步「字段映射」中至少勾选一个主键列。"
+        }
+        return nil
+    }
+
+    private var unmappedGeneratableTargetColumns: [ColumnMetadata] {
+        let mappedNames = Set(mappings.map(\.targetColumn).filter { !$0.isEmpty })
+        return targetColumns.filter { col in
+            !mappedNames.contains(col.name) && (col.isStringOrUUIDType || col.isDateTimeType)
+        }
+    }
+
+    private var activeSpecialStrategySummaries: [String] {
+        mappings.compactMap { row -> String? in
+            guard !row.targetColumn.isEmpty, row.valueStrategy != .sourceValue else { return nil }
+            return "\(row.targetColumn): \(row.valueStrategy.shortSummaryLabel)"
+        }
+    }
+
+    private var canProceedNext: Bool {
+        switch step {
+        case .format:
+            return true
+        case .source:
+            return fileURL != nil && parseError == nil && !parsedColumns.isEmpty
+        case .delimiters, .options:
+            return !parsedColumns.isEmpty
+        case .mapping:
+            return effectiveMappedCount > 0 && duplicateTargetColumns.isEmpty && !parsedRows.isEmpty
+        case .mode, .result:
+            return false
+        }
+    }
+
+    private var canStartImport: Bool {
+        guard !isImporting,
+              fileURL != nil,
+              parseError == nil,
+              effectiveMappedCount > 0,
+              duplicateTargetColumns.isEmpty,
+              !parsedRows.isEmpty,
+              pkStrategyWarning == nil
+        else { return false }
+        return true
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+
+            Group {
+                switch step {
+                case .format:
+                    stepFormatView
+                case .source:
+                    stepSourceView
+                case .delimiters:
+                    stepDelimitersView
+                case .options:
+                    stepOptionsView
+                case .mapping:
+                    stepMappingView
+                case .mode:
+                    stepModeView
+                case .result:
+                    stepResultView
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            Divider()
+            footerBar
+        }
+        .frame(width: 790, height: 540)
+        .task {
+            targetColumns = await appState.loadTargetColumnsForImport(
+                connectionID: target.connectionID,
+                database: target.database,
+                schema: target.schema,
+                tableName: target.tableName
+            )
+            rebuildMappings()
+        }
+    }
+
+    // MARK: - 顶部标题与步骤条
+
+    private var headerBar: some View {
+        HStack {
+            let scope = target.schema.map { "\(target.database).\($0)" } ?? target.database
+            Label("导入向导 — \(scope).\(target.tableName)", systemImage: "square.and.arrow.down.on.square")
+                .font(.headline)
+            Spacer()
+            Text(step == .result ? "导入结果" : "步骤 \(currentStepPos + 1) / \(activeSteps.count)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(.bar)
+    }
+
+    // MARK: - 第 1 步：选择导入格式
+
+    private var stepFormatView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("这个向导允许你指定如何导入数据。你要选择哪种数据导入格式？")
+                .font(.callout.weight(.semibold))
+
+            Text("导入类型：")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(ImportSourceFormat.allCases) { fmt in
+                    WizardRadioRow(title: fmt.title, isSelected: sourceFormat == fmt) {
+                        if sourceFormat != fmt {
+                            sourceFormat = fmt
+                            fileURL = nil
+                            parsedColumns = []
+                            parsedRows = []
+                            workbookSheets = []
+                            parseError = nil
+                            if fmt == .txt {
+                                fieldDelimiter = .tab
+                            } else if fmt == .csv {
+                                fieldDelimiter = .comma
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 4)
+
+            Spacer()
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 2 步：选择导入文件与编码 / 工作表
+
+    private var stepSourceView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("请提供要导入的文件。")
+                .font(.callout.weight(.semibold))
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("导入源")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(.bar)
+
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let url = fileURL {
+                            HStack(spacing: 8) {
+                                Image(systemName: sourceFormat == .excel ? "tablecells.badge.ellipsis" : "doc.text")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(url.path)
+                                    .font(.callout.monospaced())
+                                    .textSelection(.enabled)
+                                Spacer()
+                            }
+                            .padding(10)
+                        } else {
+                            Text("尚未选择 \(sourceFormat.title) 文件，请点击下方「添加文件…」按钮选择。")
+                                .font(.callout)
+                                .foregroundStyle(.tertiary)
+                                .padding(14)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+            .frame(height: 220)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+
+            HStack(spacing: 10) {
+                Button("添加文件…") {
+                    pickSourceFile()
+                }
+                .buttonStyle(.bordered)
+
+                if let parseError {
+                    Text(parseError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                } else if !parsedColumns.isEmpty {
+                    Text("已解析 \(parsedColumns.count) 列 · \(parsedRows.count) 行")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if sourceFormat == .excel && !workbookSheets.isEmpty {
+                HStack(spacing: 10) {
+                    Text("工作表:")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    FixedWidthPopUpButton(
+                        items: Array(workbookSheets.enumerated()).map { ($0.offset, "\($0.element.name) (\($0.element.rows.count) 行)") },
+                        selection: $selectedSheetIndex
+                    )
+                    .frame(width: 300, height: 24)
+                    .onChange(of: selectedSheetIndex) { _, _ in
+                        reparseCurrentSource()
+                    }
+                }
+            } else if sourceFormat.usesTextDelimiters {
+                HStack(spacing: 10) {
+                    Text("编码:")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    FixedWidthPopUpButton(
+                        items: TextEncodingOption.allCases.map { ($0, $0.rawValue) },
+                        selection: $textEncoding
+                    )
+                    .frame(width: 300, height: 24)
+                    .onChange(of: textEncoding) { _, _ in
+                        reparseCurrentSource()
+                    }
+                }
+            }
+
+            Spacer()
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 3 步：分隔符设置（CSV / TXT）
+
+    private var stepDelimitersView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("你的字段要用什么分隔符来分隔？请选择合适的分隔符。")
+                .font(.callout.weight(.semibold))
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+                GridRow {
+                    Text("记录分隔符:")
+                        .foregroundStyle(.secondary)
+                        .gridColumnAlignment(.trailing)
+                    FixedWidthPopUpButton(
+                        items: RecordDelimiterOption.allCases.map { ($0, $0.rawValue) },
+                        selection: $recordDelimiter
+                    )
+                    .frame(width: 220, height: 24)
+                    .onChange(of: recordDelimiter) { _, _ in reparseCurrentSource() }
+                }
+
+                GridRow {
+                    Text("字段分隔符:")
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        FixedWidthPopUpButton(
+                            items: FieldDelimiterOption.allCases.map { ($0, $0.rawValue) },
+                            selection: $fieldDelimiter
+                        )
+                        .frame(width: 220, height: 24)
+                        .onChange(of: fieldDelimiter) { _, _ in reparseCurrentSource() }
+
+                        if fieldDelimiter == .custom {
+                            TextField(",", text: $customDelimiter)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 60)
+                                .onChange(of: customDelimiter) { _, _ in reparseCurrentSource() }
+                        }
+                    }
+                }
+
+                GridRow {
+                    Text("文本识别符号:")
+                        .foregroundStyle(.secondary)
+                    FixedWidthPopUpButton(
+                        items: TextQualifierOption.allCases.map { ($0, $0.rawValue) },
+                        selection: $textQualifier
+                    )
+                    .frame(width: 220, height: 24)
+                    .onChange(of: textQualifier) { _, _ in reparseCurrentSource() }
+                }
+            }
+
+            if !parsedColumns.isEmpty {
+                Divider()
+                Text("当前分隔效果预览（共识别 \(parsedColumns.count) 列）：\(parsedColumns.joined(separator: " | "))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+
+            Spacer()
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 4 步：附加选项与数据预览
+
+    private var stepOptionsView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("你可以为源定义一些附加的选项。")
+                .font(.callout.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Toggle("字段名称行:", isOn: $hasHeaderRow)
+                        .toggleStyle(.checkbox)
+                        .onChange(of: hasHeaderRow) { _, _ in reparseCurrentSource() }
+                    Text("行")
+                        .foregroundStyle(.secondary)
+                    TextField("1", text: $headerRowText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 72)
+                        .disabled(!hasHeaderRow)
+                        .onChange(of: headerRowText) { _, _ in reparseCurrentSource() }
+                }
+
+                HStack(spacing: 10) {
+                    Text("数据行: 行")
+                        .foregroundStyle(.secondary)
+                    TextField("2", text: $dataStartRowText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 72)
+                        .onChange(of: dataStartRowText) { _, _ in reparseCurrentSource() }
+                    Text("~ 行")
+                        .foregroundStyle(.secondary)
+                    TextField("文件结束", text: $dataEndRowText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 100)
+                        .onChange(of: dataEndRowText) { _, _ in reparseCurrentSource() }
+                }
+            }
+
+            Divider()
+
+            Text("数据预览（共 \(parsedRows.count) 行，下方展示前 8 行）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            if parsedColumns.isEmpty {
+                ContentUnavailableView("暂无可预览数据", systemImage: "tablecells")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 12) {
+                            ForEach(Array(parsedColumns.enumerated()), id: \.offset) { _, col in
+                                Text(col)
+                                    .font(.caption.monospaced().weight(.bold))
+                                    .frame(width: 130, alignment: .leading)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.bar)
+
+                        Divider()
+
+                        ForEach(Array(parsedRows.prefix(8).enumerated()), id: \.offset) { _, row in
+                            HStack(spacing: 12) {
+                                ForEach(0..<parsedColumns.count, id: \.self) { cIdx in
+                                    let val = cIdx < row.count ? row[cIdx] : nil
+                                    Text(val ?? "NULL")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(val == nil ? .tertiary : .primary)
+                                        .frame(width: 130, alignment: .leading)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            Divider().opacity(0.4)
+                        }
+                    }
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+            }
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 5 步：字段映射
+
+    private var stepMappingView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("你可以定义字段映射。设置映射来指定源字段和目的字段之间的对应关系。")
+                .font(.callout.weight(.semibold))
+
+            HStack(spacing: 8) {
+                Image(systemName: "tablecells")
+                    .foregroundStyle(Color.accentColor)
+                Text("\(target.tableName)  <-  \(fileURL?.lastPathComponent ?? "")")
+                    .font(.callout.monospaced().weight(.medium))
+                Spacer()
+                if !unmappedGeneratableTargetColumns.isEmpty {
+                    Menu("+ 添加生成列") {
+                        ForEach(unmappedGeneratableTargetColumns) { col in
+                            Button("\(col.name) (\(col.dataType))") {
+                                addVirtualGeneratedColumn(col)
+                            }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                Text("已映射 \(effectiveMappedCount) / \(mappings.count) 列")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+
+            if !duplicateTargetColumns.isEmpty {
+                Label(
+                    "目标字段重复映射：\(duplicateTargetColumns.joined(separator: "、"))，请修改映射或忽略重复列。",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Text("源字段")
+                        .frame(width: 165, alignment: .leading)
+                    Divider().frame(height: 14)
+                    Text("目标字段")
+                        .padding(.leading, 10)
+                        .frame(width: 215, alignment: .leading)
+                    Divider().frame(height: 14)
+                    Text("值策略")
+                        .padding(.leading, 10)
+                        .frame(width: 205, alignment: .leading)
+                    Divider().frame(height: 14)
+                    Text("主键")
+                        .frame(width: 52, alignment: .center)
+                    Spacer()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(.bar)
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach($mappings) { $row in
+                            let rowID = row.id
+                            FieldMappingRowView(
+                                row: $row,
+                                targetColumns: targetColumns,
+                                onRemoveVirtual: {
+                                    mappings.removeAll { $0.id == rowID }
+                                }
+                            )
+                            Divider().opacity(0.45)
+                        }
+                    }
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+
+            if !activeSpecialStrategySummaries.isEmpty {
+                Text("策略摘要：\(activeSpecialStrategySummaries.joined(separator: " · "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 6 步：导入模式
+
+    private var stepModeView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("请选择一个所需的导入模式。")
+                .font(.callout.weight(.semibold))
+
+            Text("导入模式：")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(ImportMode.allCases) { mode in
+                    WizardRadioRow(title: mode.title, isSelected: importMode == mode) {
+                        importMode = mode
+                    }
+                }
+            }
+            .padding(.leading, 4)
+
+            if let pkStrategyWarning {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(pkStrategyWarning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .padding(.top, 4)
+            }
+
+            if let importError {
+                Text(importError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Label("目标：\(target.tableName)", systemImage: "tablecells")
+                    Label("映射字段：\(effectiveMappedCount) 列", systemImage: "arrow.left.arrow.right")
+                    Label("待处理：\(parsedRows.count) 行", systemImage: "list.number")
+                }
+                if !activeSpecialStrategySummaries.isEmpty {
+                    Text("值策略：\(activeSpecialStrategySummaries.joined(separator: " · "))")
+                        .lineLimit(2)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .padding(24)
+    }
+
+    // MARK: - 第 7 步：执行与导入结果
+
+    private var stepResultView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                if isImporting {
+                    ProgressView()
+                        .controlSize(.regular)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("正在事务导入 \(parsedRows.count) 行数据…")
+                            .font(.headline)
+                        Text("请勿关闭窗口，正在写入 \(target.tableName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if importSucceeded {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("导入完成")
+                            .font(.headline)
+                        Text("已成功处理 \(importedRowCount) 行数据（事务已提交）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("导入失败")
+                            .font(.headline)
+                        Text("事务已回滚，目标表数据未被修改")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("目标表")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(target.tableName)
+                        .font(.caption.monospaced().weight(.medium))
+                }
+                Divider().frame(height: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("导入模式")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(importMode.title)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                Divider().frame(height: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("处理行数")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("\(importedRowCount) / \(parsedRows.count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                }
+                Divider().frame(height: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("耗时")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.2f 秒", importDurationSeconds))
+                        .font(.caption.monospacedDigit().weight(.medium))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+
+            if let importError, !importSucceeded {
+                Text(importError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .lineLimit(4)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("执行日志")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(importLogs.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.caption.monospaced())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(10)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+            }
+        }
+        .padding(24)
+    }
+
+    // MARK: - 底部向导导航栏
+
+    private var footerBar: some View {
+        HStack {
+            if step == .result {
+                if isImporting {
+                    ProgressView().controlSize(.small)
+                    Text("正在执行事务导入…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                        .disabled(true)
+                } else if importSucceeded {
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("返回修改") {
+                        step = .mode
+                    }
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            } else {
+                if isImporting {
+                    ProgressView().controlSize(.small)
+                    Text("正在事务导入 \(parsedRows.count) 行数据…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                Spacer()
+
+                Button("上一步") {
+                    if currentStepPos > 0 {
+                        step = activeSteps[currentStepPos - 1]
+                    }
+                }
+                .disabled(isImporting || currentStepPos == 0)
+
+                Button("下一步") {
+                    if currentStepPos + 1 < activeSteps.count {
+                        step = activeSteps[currentStepPos + 1]
+                    }
+                }
+                .disabled(isImporting || !canProceedNext || currentStepPos >= activeSteps.count - 1)
+
+                Button("开始") {
+                    Task { await executeImport() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canStartImport)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - 文件选择、多格式解析与映射构建
+
+    private func pickSourceFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = sourceFormat.allowedTypes
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        fileURL = url
+        selectedSheetIndex = 0
+        workbookSheets = []
+        reparseCurrentSource()
+    }
+
+    private func reparseCurrentSource() {
+        parseError = nil
+        importError = nil
+        parsedColumns = []
+        parsedRows = []
+
+        guard let url = fileURL else { return }
+
+        do {
+            var rawTableRows: [[String?]] = []
+
+            switch sourceFormat {
+            case .excel:
+                if workbookSheets.isEmpty {
+                    workbookSheets = try XLSXCodec.readWorkbook(from: url)
+                }
+                let safeIdx = min(max(0, selectedSheetIndex), max(0, workbookSheets.count - 1))
+                if safeIdx < workbookSheets.count {
+                    rawTableRows = workbookSheets[safeIdx].rows
+                }
+
+            case .json:
+                let data = try Data(contentsOf: url)
+                guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], !array.isEmpty else {
+                    parseError = "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）"
+                    return
+                }
+                var orderedKeys: [String] = []
+                var seenKeys = Set<String>()
+                for item in array {
+                    for k in item.keys.sorted() where seenKeys.insert(k).inserted {
+                        orderedKeys.append(k)
+                    }
+                }
+                parsedColumns = orderedKeys
+                let startOffset = max(0, (Int(dataStartRowText) ?? 2) - 2)
+                let endOffset = Int(dataEndRowText).map { max(startOffset, $0 - 1) } ?? array.count
+                let slice = array[min(startOffset, array.count)..<min(endOffset, array.count)]
+                parsedRows = slice.map { dict in
+                    orderedKeys.map { key -> String? in
+                        guard let v = dict[key], !(v is NSNull) else { return nil }
+                        return "\(v)"
+                    }
+                }
+                rebuildMappings()
+                return
+
+            case .csv, .txt:
+                let data = try Data(contentsOf: url)
+                guard let content = String(data: data, encoding: textEncoding.encoding)
+                    ?? String(data: data, encoding: .utf8) else {
+                    parseError = "无法使用所选编码读取文本文件。"
+                    return
+                }
+                rawTableRows = parseDelimitedText(content)
+            }
+
+            guard !rawTableRows.isEmpty else {
+                parseError = "文件中没有数据行。"
+                return
+            }
+
+            let headerIndex = max(0, (Int(headerRowText) ?? 1) - 1)
+            let maxWidth = rawTableRows.map(\.count).max() ?? 0
+            guard maxWidth > 0 else {
+                parseError = "未识别到有效列。"
+                return
+            }
+
+            if hasHeaderRow, headerIndex < rawTableRows.count {
+                let headerRow = rawTableRows[headerIndex]
+                parsedColumns = (0..<maxWidth).map { i in
+                    let raw = (i < headerRow.count ? headerRow[i] : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return raw.isEmpty ? "column_\(i + 1)" : raw
+                }
+            } else {
+                parsedColumns = (0..<maxWidth).map { "column_\($0 + 1)" }
+            }
+
+            let defaultStart = hasHeaderRow ? (headerIndex + 2) : 1
+            let startRow1Based = Int(dataStartRowText) ?? defaultStart
+            let startIdx = max(0, startRow1Based - 1)
+            let endIdx = Int(dataEndRowText).map { min(rawTableRows.count, max(startIdx, $0)) } ?? rawTableRows.count
+
+            if startIdx < endIdx {
+                parsedRows = rawTableRows[startIdx..<endIdx].filter { row in
+                    row.contains { ($0?.isEmpty == false) }
+                }
+            } else {
+                parsedRows = []
+            }
+
+            rebuildMappings()
+        } catch {
+            parseError = "解析文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func addVirtualGeneratedColumn(_ col: ColumnMetadata) {
+        let strategy: FieldValueStrategy = if col.isAutoIncrement {
+            .autoIncrement
+        } else if col.isDateTimeType {
+            .currentTimestamp
+        } else {
+            col.preferredUUIDCompact ? .uuid32 : .uuid36
+        }
+        let row = FieldMappingRow(
+            id: "gen:\(col.name)",
+            sourceIndex: nil,
+            sourceName: "<自动生成>",
+            targetColumn: col.name,
+            isPrimaryKey: col.isPrimaryKey,
+            valueStrategy: strategy
+        )
+        mappings.insert(row, at: 0)
+    }
+
+    private func rebuildMappings() {
+        var usedTargets = Set<String>()
+        var result: [FieldMappingRow] = parsedColumns.enumerated().map { idx, srcName in
+            let matched = targetColumns.first { $0.name.caseInsensitiveCompare(srcName) == .orderedSame }
+            let targetName: String
+            let isPK: Bool
+            let strategy: FieldValueStrategy
+            if let matched, usedTargets.insert(matched.name).inserted {
+                targetName = matched.name
+                isPK = matched.isPrimaryKey
+                strategy = matched.isAutoIncrement ? .autoIncrement : .sourceValue
+            } else {
+                targetName = ""
+                isPK = false
+                strategy = .sourceValue
+            }
+            return FieldMappingRow(
+                id: "src:\(idx)",
+                sourceIndex: idx,
+                sourceName: srcName,
+                targetColumn: targetName,
+                isPrimaryKey: isPK,
+                valueStrategy: strategy
+            )
+        }
+
+        // 若目标表存在字符/UUID 主键且源文件中无此列，自动补充虚拟生成列（默认生成 UUID）
+        var virtualPKRows: [FieldMappingRow] = []
+        for col in targetColumns where col.isPrimaryKey && !col.isAutoIncrement && col.isStringOrUUIDType && !usedTargets.contains(col.name) {
+            usedTargets.insert(col.name)
+            virtualPKRows.append(
+                FieldMappingRow(
+                    id: "gen:\(col.name)",
+                    sourceIndex: nil,
+                    sourceName: "<自动生成>",
+                    targetColumn: col.name,
+                    isPrimaryKey: true,
+                    valueStrategy: col.preferredUUIDCompact ? .uuid32 : .uuid36
+                )
+            )
+        }
+        result.insert(contentsOf: virtualPKRows, at: 0)
+        mappings = result
+    }
+
+    private func parseDelimitedText(_ content: String) -> [[String?]] {
+        let normalizedContent: String
+        switch recordDelimiter {
+        case .auto:
+            normalizedContent = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        case .crlf:
+            normalizedContent = content.replacingOccurrences(of: "\r\n", with: "\n")
+        case .cr:
+            normalizedContent = content.replacingOccurrences(of: "\r", with: "\n")
+        case .lf:
+            normalizedContent = content
+        }
+
+        let delimiterChar: Character = switch fieldDelimiter {
+        case .comma: ","
+        case .tab: "\t"
+        case .semicolon: ";"
+        case .pipe: "|"
+        case .space: " "
+        case .custom: customDelimiter.first ?? ","
+        }
+
+        let quoteChar: Character? = switch textQualifier {
+        case .doubleQuote: "\""
+        case .singleQuote: "'"
+        case .none: nil
+        }
+
+        var rows: [[String?]] = []
+        var currentRow: [String?] = []
+        var currentField = ""
+        var inQuotes = false
+        let chars = Array(normalizedContent)
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = quoteChar, ch == q {
+                if inQuotes && i + 1 < chars.count && chars[i + 1] == q {
+                    currentField.append(q)
+                    i += 1
+                } else {
+                    inQuotes.toggle()
+                }
+            } else if ch == delimiterChar && !inQuotes {
+                currentRow.append(currentField.isEmpty ? nil : currentField)
+                currentField = ""
+            } else if ch == "\n" && !inQuotes {
+                currentRow.append(currentField.isEmpty ? nil : currentField)
+                if currentRow.contains(where: { $0 != nil }) {
+                    rows.append(currentRow)
+                }
+                currentRow = []
+                currentField = ""
+            } else {
+                currentField.append(ch)
+            }
+            i += 1
+        }
+
+        if !currentField.isEmpty || !currentRow.isEmpty {
+            currentRow.append(currentField.isEmpty ? nil : currentField)
+            if currentRow.contains(where: { $0 != nil }) {
+                rows.append(currentRow)
+            }
+        }
+        return rows
+    }
+
+    private func executeImport() async {
+        let activeMappings = mappings.filter { !$0.targetColumn.isEmpty && $0.valueStrategy != .autoIncrement }
+        guard !activeMappings.isEmpty else { return }
+
+        let logTimeFormatter = DateFormatter()
+        logTimeFormatter.locale = Locale(identifier: "en_US_POSIX")
+        logTimeFormatter.dateFormat = "HH:mm:ss"
+
+        func appendLog(_ message: String) {
+            importLogs.append("[\(logTimeFormatter.string(from: Date()))] \(message)")
+        }
+
+        step = .result
+        isImporting = true
+        importSucceeded = false
+        importedRowCount = 0
+        importDurationSeconds = 0
+        importError = nil
+        importLogs = []
+
+        let startTime = Date()
+        appendLog("开始导入：源文件 \(fileURL?.lastPathComponent ?? "") -> 目标表 \(target.tableName)")
+        appendLog("导入模式：\(importMode.title)，待处理 \(parsedRows.count) 行，写入 \(activeMappings.count) 列")
+        if !activeSpecialStrategySummaries.isEmpty {
+            appendLog("值策略：\(activeSpecialStrategySummaries.joined(separator: "；"))")
+        }
+
+        let now = Date()
+        let dateTimeFormatter = DateFormatter()
+        dateTimeFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateTimeFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        let dateOnlyFormatter = DateFormatter()
+        dateOnlyFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateOnlyFormatter.dateFormat = "yyyy-MM-dd"
+
+        let nowDateTime = dateTimeFormatter.string(from: now)
+        let nowDateOnly = dateOnlyFormatter.string(from: now)
+        let targetColLookup = Dictionary(targetColumns.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let targetCols = activeMappings.map(\.targetColumn)
+        let projectedRows: [[String?]] = parsedRows.map { srcRow in
+            activeMappings.map { mapRow in
+                let srcVal: String? = if let idx = mapRow.sourceIndex, idx < srcRow.count {
+                    srcRow[idx]
+                } else {
+                    nil
+                }
+                let isEmptySource = srcVal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+                let targetMeta = targetColLookup[mapRow.targetColumn]
+                let nowFormatted = (targetMeta?.isDateOnlyType == true) ? nowDateOnly : nowDateTime
+
+                switch mapRow.valueStrategy {
+                case .sourceValue:
+                    return srcVal
+                case .autoIncrement:
+                    return nil
+                case .uuid32:
+                    return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                case .uuid36:
+                    return UUID().uuidString.lowercased()
+                case .uuid32IfEmpty:
+                    return isEmptySource ? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() : srcVal
+                case .uuid36IfEmpty:
+                    return isEmptySource ? UUID().uuidString.lowercased() : srcVal
+                case .currentTimestamp:
+                    return nowFormatted
+                case .currentTimestampIfEmpty:
+                    return isEmptySource ? nowFormatted : srcVal
+                }
+            }
+        }
+
+        defer {
+            isImporting = false
+            importDurationSeconds = Date().timeIntervalSince(startTime)
+        }
+
+        do {
+            let count = try await appState.importRowsIntoTable(
+                connectionID: target.connectionID,
+                database: target.database,
+                schema: target.schema,
+                tableName: target.tableName,
+                columns: targetCols,
+                rows: projectedRows,
+                mode: importMode,
+                primaryKeyColumns: selectedPKColumns
+            )
+            importedRowCount = count
+            importSucceeded = true
+            let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
+            appendLog("导入成功：共处理 \(count) 行，事务已提交，耗时 \(elapsed) 秒。")
+        } catch {
+            let errText = appState.formatError(error)
+            importError = errText
+            importSucceeded = false
+            let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
+            appendLog("导入失败（事务已回滚，耗时 \(elapsed) 秒）：\(errText)")
+        }
+    }
+}
+
+private struct FieldMappingRowView: View {
+    @Binding var row: FieldMappingRow
+    let targetColumns: [ColumnMetadata]
+    let onRemoveVirtual: () -> Void
+
+    private var targetMetadata: ColumnMetadata? {
+        targetColumns.first { $0.name == row.targetColumn }
+    }
+
+    private var strategyOptions: [FieldValueStrategy] {
+        FieldValueStrategy.options(for: targetMetadata, hasSourceColumn: row.sourceIndex != nil)
+    }
+
+    private var targetMenuItems: [(value: String, title: String)] {
+        [("", "<忽略此列>")] + targetColumns.map { ($0.name, "\($0.name) (\($0.dataType))") }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Group {
+                if row.sourceIndex == nil {
+                    Text(row.sourceName)
+                        .font(.callout.monospaced().italic())
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text(row.sourceName)
+                        .font(.callout.monospaced())
+                }
+            }
+            .lineLimit(1)
+            .frame(width: 165, alignment: .leading)
+
+            Divider().frame(height: 16).opacity(0.4)
+
+            FixedWidthPopUpButton(items: targetMenuItems, selection: $row.targetColumn)
+                .frame(width: 201, height: 24)
+                .padding(.leading, 10)
+                .padding(.trailing, 4)
+                .onChange(of: row.targetColumn) { _, newTarget in
+                    if let matched = targetColumns.first(where: { $0.name == newTarget }) {
+                        row.isPrimaryKey = matched.isPrimaryKey
+                        if matched.isAutoIncrement {
+                            row.valueStrategy = .autoIncrement
+                        } else if row.sourceIndex == nil {
+                            if matched.isDateTimeType {
+                                row.valueStrategy = .currentTimestamp
+                            } else {
+                                row.valueStrategy = matched.preferredUUIDCompact ? .uuid32 : .uuid36
+                            }
+                        } else {
+                            row.valueStrategy = .sourceValue
+                        }
+                    } else {
+                        row.isPrimaryKey = false
+                        row.valueStrategy = .sourceValue
+                    }
+                }
+
+            Divider().frame(height: 16).opacity(0.4)
+
+            Group {
+                if strategyOptions.count > 1 || row.valueStrategy != .sourceValue {
+                    FixedWidthPopUpButton(
+                        items: strategyOptions.map { ($0, $0.rawValue) },
+                        selection: $row.valueStrategy,
+                        isEnabled: !row.targetColumn.isEmpty
+                    )
+                    .frame(width: 191, height: 24)
+                } else {
+                    Text(FieldValueStrategy.sourceValue.rawValue)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 8)
+                        .frame(width: 191, alignment: .leading)
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+
+            Divider().frame(height: 16).opacity(0.4)
+
+            Toggle("", isOn: $row.isPrimaryKey)
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .disabled(row.targetColumn.isEmpty || row.valueStrategy == .autoIncrement)
+                .frame(width: 52, alignment: .center)
+
+            if row.sourceIndex == nil {
+                Button(action: onRemoveVirtual) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("移除此生成列")
+                .padding(.trailing, 4)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+    }
+}
+
+private struct FixedWidthPopUpButton<Value: Hashable>: NSViewRepresentable {
+    let items: [(value: Value, title: String)]
+    @Binding var selection: Value
+    var isEnabled: Bool = true
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(items: items, selection: $selection)
+    }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.controlSize = .regular
+        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .regular))
+        button.lineBreakMode = .byTruncatingTail
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.selectionChanged(_:))
+        return button
+    }
+
+    func updateNSView(_ nsView: NSPopUpButton, context: Context) {
+        context.coordinator.items = items
+        context.coordinator.selection = $selection
+
+        let titles = items.map(\.title)
+        if nsView.itemTitles != titles {
+            nsView.removeAllItems()
+            nsView.addItems(withTitles: titles)
+        }
+
+        if let idx = items.firstIndex(where: { $0.value == selection }),
+           nsView.indexOfSelectedItem != idx {
+            nsView.selectItem(at: idx)
+        }
+        nsView.isEnabled = isEnabled
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var items: [(value: Value, title: String)]
+        var selection: Binding<Value>
+
+        init(items: [(value: Value, title: String)], selection: Binding<Value>) {
+            self.items = items
+            self.selection = selection
+        }
+
+        @objc func selectionChanged(_ sender: NSPopUpButton) {
+            let idx = sender.indexOfSelectedItem
+            guard idx >= 0, idx < items.count else { return }
+            selection.wrappedValue = items[idx].value
+        }
+    }
+}
+
+private struct WizardRadioRow: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.45), lineWidth: 1.5)
+                        .frame(width: 15, height: 15)
+                    if isSelected {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 15, height: 15)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                }
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
