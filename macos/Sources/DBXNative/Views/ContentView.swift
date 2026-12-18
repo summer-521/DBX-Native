@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum InspectorTab: String, CaseIterable, Identifiable {
@@ -302,16 +303,21 @@ struct ContentView: View {
             .padding(.top, 8)
             .padding(.bottom, 4)
 
-            List {
-                ForEach(appState.connectionGroups) { group in
-                    groupTreeNode(group)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(appState.connectionGroups) { group in
+                        groupTreeNode(group, depth: 0)
+                    }
+                    ForEach(appState.ungroupedProfiles) { profile in
+                        connectionTreeNode(profile, depth: 0)
+                    }
                 }
-                ForEach(appState.ungroupedProfiles) { profile in
-                    connectionTreeNode(profile)
-                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .contentShape(Rectangle())
             .contextMenu {
                 Button("新建连接") {
                     appState.beginCreateConnection()
@@ -338,48 +344,41 @@ struct ContentView: View {
         }
     }
 
-    private func groupTreeNode(_ group: ConnectionGroup) -> some View {
-        let isExpandedBinding = Binding<Bool>(
-            get: { appState.expandedGroupIDs.contains(group.id) },
-            set: { newValue in
-                if newValue {
-                    appState.expandedGroupIDs.insert(group.id)
-                } else {
-                    appState.expandedGroupIDs.remove(group.id)
-                }
-            }
-        )
+    private func groupTreeNode(_ group: ConnectionGroup, depth: Int) -> AnyView {
+        let isExpanded = appState.expandedGroupIDs.contains(group.id)
         let members = appState.profiles(inGroup: group.id)
         let hasConnectedMember = members.contains { appState.connectedIDs.contains($0.id) }
-
-        return DisclosureGroup(isExpanded: isExpandedBinding) {
-            if members.isEmpty {
-                Text("暂无连接（右键可在此新建或从下方移入）")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 4)
+        let toggleGroup = {
+            if appState.expandedGroupIDs.contains(group.id) {
+                appState.expandedGroupIDs.remove(group.id)
             } else {
-                ForEach(members) { profile in
-                    connectionTreeNode(profile)
+                appState.expandedGroupIDs.insert(group.id)
+            }
+        }
+
+        return AnyView(VStack(alignment: .leading, spacing: 1) {
+            SidebarRowView(
+                depth: depth,
+                hasChevron: true,
+                isExpanded: isExpanded,
+                isSelected: false,
+                onToggleExpand: toggleGroup,
+                onSingleClick: toggleGroup
+            ) { _ in
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(group.name)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(members.count)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
             }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "folder.fill")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 16)
-                Text(group.name)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                Text("\(members.count)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
             .contextMenu {
                 Button("新建连接…") {
                     appState.beginCreateConnection(inGroupID: group.id)
@@ -398,67 +397,66 @@ struct ContentView: View {
                     appState.deleteGroup(id: group.id)
                 }
             }
-        }
+
+            if isExpanded {
+                if members.isEmpty {
+                    emptyCategoryLeaf("暂无连接（右键新建或移入）", depth: depth + 1)
+                } else {
+                    ForEach(members) { profile in
+                        connectionTreeNode(profile, depth: depth + 1)
+                    }
+                }
+            }
+        })
     }
 
-    private func connectionTreeNode(_ profile: ConnectionProfile) -> some View {
-        let isExpandedBinding = Binding<Bool>(
-            get: { appState.expandedConnectionIDs.contains(profile.id) },
-            set: { newValue in
-                if newValue {
-                    appState.expandedConnectionIDs.insert(profile.id)
-                    Task { await appState.selectAndConnect(profile: profile) }
-                } else {
-                    appState.expandedConnectionIDs.remove(profile.id)
-                }
-            }
-        )
-
+    private func connectionTreeNode(_ profile: ConnectionProfile, depth: Int) -> some View {
+        let isExpanded = appState.expandedConnectionIDs.contains(profile.id)
         let isConnected = appState.connectedIDs.contains(profile.id)
-
-        return DisclosureGroup(isExpanded: isExpandedBinding) {
-            let dbs = appState.databases(for: profile.id)
-            if dbs.isEmpty {
-                Text(isConnected ? "暂无匹配数据库" : "点击展开以连接…")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 4)
+        let isSelected = appState.selectedProfileID == profile.id && appState.selectedDatabase == nil
+        let toggleExpand = {
+            if appState.expandedConnectionIDs.contains(profile.id) {
+                appState.expandedConnectionIDs.remove(profile.id)
             } else {
-                ForEach(dbs) { db in
-                    databaseTreeNode(profile: profile, db: db)
+                appState.expandedConnectionIDs.insert(profile.id)
+                Task { await appState.selectAndConnect(profile: profile) }
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 1) {
+            SidebarRowView(
+                depth: depth,
+                hasChevron: true,
+                isExpanded: isExpanded,
+                isSelected: isSelected,
+                onToggleExpand: toggleExpand,
+                onSingleClick: {
+                    appState.selectedProfileID = profile.id
+                    appState.selectedDatabase = nil
+                    appState.selectedSchema = nil
+                    appState.selectedTable = nil
+                    appState.showingObjectBrowser = false
+                },
+                onDoubleClick: toggleExpand
+            ) { selected in
+                HStack(spacing: 6) {
+                    Image(systemName: profile.engine.systemImage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? .white : (isConnected ? profile.engine.accentColor : .secondary))
+                        .frame(width: 14)
+                    Text(profile.name)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? .white : .primary)
+                        .lineLimit(1)
+                    Spacer()
+                    if isConnected {
+                        Circle()
+                            .fill(selected ? Color.white : Color.green)
+                            .frame(width: 5.5, height: 5.5)
+                    }
                 }
             }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: profile.engine.systemImage)
-                    .font(.callout)
-                    .foregroundStyle(isConnected ? profile.engine.accentColor : .secondary)
-                    .frame(width: 16)
-                Text(profile.name)
-                    .font(.callout.weight(appState.selectedProfileID == profile.id ? .semibold : .regular))
-                    .lineLimit(1)
-                Spacer()
-                if isConnected {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 6, height: 6)
-                }
-            }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
             .help("\(profile.engine.displayName) · \(profile.host):\(profile.port)")
-            .onTapGesture(count: 2) {
-                if appState.expandedConnectionIDs.contains(profile.id) {
-                    appState.expandedConnectionIDs.remove(profile.id)
-                } else {
-                    appState.expandedConnectionIDs.insert(profile.id)
-                    Task { await appState.selectAndConnect(profile: profile) }
-                }
-            }
-            .onTapGesture {
-                appState.selectedProfileID = profile.id
-            }
             .contextMenu {
                 Button("刷新数据库") {
                     Task { await appState.selectAndConnect(profile: profile) }
@@ -502,88 +500,86 @@ struct ContentView: View {
                     Task { await appState.deleteConnection(profile) }
                 }
             }
+
+            if isExpanded {
+                let dbs = appState.databases(for: profile.id)
+                if dbs.isEmpty {
+                    emptyCategoryLeaf(isConnected ? "暂无匹配数据库" : "正在连接…", depth: depth + 1)
+                } else {
+                    ForEach(dbs) { db in
+                        databaseTreeNode(profile: profile, db: db, depth: depth + 1)
+                    }
+                }
+            }
         }
     }
 
     @ViewBuilder
-    private func databaseTreeNode(profile: ConnectionProfile, db: DatabaseNode) -> some View {
+    private func databaseTreeNode(profile: ConnectionProfile, db: DatabaseNode, depth: Int) -> some View {
         if profile.engine.isSQL {
             let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
             let isExpanded = appState.expandedDatabaseKeys.contains(dbKey)
             let isOpened = appState.openedDatabaseKeys.contains(dbKey) || isExpanded
-            let isCurrentDB = appState.selectedProfileID == profile.id && appState.selectedDatabase == db.name
-
-            let isExpandedBinding = Binding<Bool>(
-                get: { appState.expandedDatabaseKeys.contains(dbKey) },
-                set: { newValue in
-                    if newValue {
-                        appState.expandedDatabaseKeys.insert(dbKey)
-                        Task { await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name) }
-                    } else {
-                        appState.expandedDatabaseKeys.remove(dbKey)
-                    }
-                }
-            )
-
-            DisclosureGroup(isExpanded: isExpandedBinding) {
-                if profile.engine == .postgresql {
-                    let schemas = appState.schemas(for: profile.id, database: db.name)
-                    if schemas.isEmpty {
-                        emptyCategoryLeaf("正在加载 Schema…")
-                    } else {
-                        ForEach(schemas, id: \.self) { schemaName in
-                            schemaTreeNode(profile: profile, db: db, schema: schemaName)
-                        }
-                    }
+            let isSelected = appState.selectedProfileID == profile.id
+                && appState.selectedDatabase == db.name
+                && (
+                    (profile.engine != .postgresql && appState.showingObjectBrowser && appState.objectBrowserFilter == .all)
+                    || (!appState.showingObjectBrowser && appState.selectedTable == nil && appState.selectedSchema == nil)
+                )
+            let toggleExpand = {
+                if appState.expandedDatabaseKeys.contains(dbKey) {
+                    appState.expandedDatabaseKeys.remove(dbKey)
                 } else {
-                    objectCategoriesTree(profile: profile, db: db, schema: nil)
+                    appState.expandedDatabaseKeys.insert(dbKey)
+                    Task { await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name) }
                 }
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "cylinder.split.1x2")
-                        .font(.callout)
-                        .foregroundStyle(isOpened || isCurrentDB ? .orange : .secondary)
-                        .frame(width: 16)
-                    Text(db.name)
-                        .font(.callout.weight(isCurrentDB ? .semibold : .regular))
-                        .lineLimit(1)
-                    if isOpened {
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 6, height: 6)
-                    }
-                    Spacer()
-                }
-                .padding(.leading, 4)
-                .padding(.vertical, 1)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    if appState.expandedDatabaseKeys.contains(dbKey) {
-                        appState.expandedDatabaseKeys.remove(dbKey)
-                    } else {
-                        appState.expandedDatabaseKeys.insert(dbKey)
-                        Task { await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name) }
-                    }
-                }
-                .onTapGesture {
-                    if profile.engine == .postgresql {
-                        Task {
-                            await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name)
-                            await appState.showObjectBrowser(
-                                connectionID: profile.id,
-                                database: db.name,
-                                schema: appState.selectedSchema ?? "public",
-                                filter: .all
-                            )
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                SidebarRowView(
+                    depth: depth,
+                    hasChevron: true,
+                    isExpanded: isExpanded,
+                    isSelected: isSelected,
+                    onToggleExpand: toggleExpand,
+                    onSingleClick: {
+                        if profile.engine == .postgresql {
+                            Task {
+                                await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name)
+                                await appState.showObjectBrowser(
+                                    connectionID: profile.id,
+                                    database: db.name,
+                                    schema: appState.selectedSchema ?? "public",
+                                    filter: .all
+                                )
+                            }
+                        } else {
+                            Task {
+                                await appState.showObjectBrowser(
+                                    connectionID: profile.id,
+                                    database: db.name,
+                                    schema: nil,
+                                    filter: .all
+                                )
+                            }
                         }
-                    } else {
-                        Task {
-                            await appState.showObjectBrowser(
-                                connectionID: profile.id,
-                                database: db.name,
-                                schema: nil,
-                                filter: .all
-                            )
+                    },
+                    onDoubleClick: toggleExpand
+                ) { selected in
+                    HStack(spacing: 6) {
+                        Image(systemName: "cylinder.split.1x2")
+                            .font(.system(size: 12))
+                            .foregroundStyle(selected ? .white : ((isOpened || appState.selectedDatabase == db.name && appState.selectedProfileID == profile.id) ? .orange : .secondary))
+                            .frame(width: 14)
+                        Text(db.name)
+                            .font(.system(size: 12.5, weight: (selected || (appState.selectedProfileID == profile.id && appState.selectedDatabase == db.name)) ? .semibold : .regular))
+                            .foregroundStyle(selected ? .white : .primary)
+                            .lineLimit(1)
+                        Spacer()
+                        if isOpened {
+                            Circle()
+                                .fill(selected ? Color.white : Color.green)
+                                .frame(width: 5.5, height: 5.5)
                         }
                     }
                 }
@@ -632,40 +628,60 @@ struct ContentView: View {
                         appState.requestDropDatabase(connection: profile, database: db.name)
                     }
                 }
+
+                if isExpanded {
+                    if profile.engine == .postgresql {
+                        let schemas = appState.schemas(for: profile.id, database: db.name)
+                        if schemas.isEmpty {
+                            emptyCategoryLeaf("正在加载 Schema…", depth: depth + 1)
+                        } else {
+                            ForEach(schemas, id: \.self) { schemaName in
+                                schemaTreeNode(profile: profile, db: db, schema: schemaName, depth: depth + 1)
+                            }
+                        }
+                    } else {
+                        objectCategoriesTree(profile: profile, db: db, schema: nil, depth: depth + 1)
+                    }
+                }
             }
         } else {
             let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
             let isOpened = appState.openedDatabaseKeys.contains(dbKey)
             let isCurrentDB = appState.selectedProfileID == profile.id && appState.selectedDatabase == db.name
-            HStack(spacing: 7) {
-                Image(systemName: "cylinder")
-                    .font(.callout)
-                    .foregroundStyle(isCurrentDB ? .red : (isOpened ? .green : .secondary))
-                    .frame(width: 16)
-                Text(db.name)
-                    .font(.callout.weight(isCurrentDB ? .semibold : .regular))
-                Spacer()
-                if isOpened {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 5, height: 5)
-                }
-                if let count = db.sizeBytes {
-                    Text("\(count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name) }
-            }
-            .onTapGesture {
-                appState.selectedProfileID = profile.id
-                if isOpened {
+            SidebarRowView(
+                depth: depth,
+                hasChevron: false,
+                isExpanded: false,
+                isSelected: isCurrentDB,
+                onSingleClick: {
+                    appState.selectedProfileID = profile.id
+                    if isOpened {
+                        Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name) }
+                    }
+                },
+                onDoubleClick: {
                     Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name) }
+                }
+            ) { selected in
+                HStack(spacing: 6) {
+                    Image(systemName: "cylinder")
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? .white : (isOpened ? .green : .secondary))
+                        .frame(width: 14)
+                    Text(db.name)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? .white : .primary)
+                    Spacer()
+                    if isOpened {
+                        Circle()
+                            .fill(selected ? Color.white : Color.green)
+                            .frame(width: 5, height: 5)
+                    }
+                    if let count = db.sizeBytes {
+                        Text("\(count)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                    }
                 }
             }
             .contextMenu {
@@ -679,7 +695,7 @@ struct ContentView: View {
                     }
                 }
                 Button("刷新键列表") {
-                    Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name) }
+                    Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name, forceReload: true) }
                 }
                 Divider()
                 Button("清空库 (FLUSHDB)", role: .destructive) {
@@ -693,56 +709,54 @@ struct ContentView: View {
         }
     }
 
-    private func schemaTreeNode(profile: ConnectionProfile, db: DatabaseNode, schema: String) -> some View {
+    private func schemaTreeNode(profile: ConnectionProfile, db: DatabaseNode, schema: String, depth: Int) -> some View {
         let sKey = appState.schemaKey(connectionID: profile.id, database: db.name, schema: schema)
-        let isCurrentSchema = appState.selectedProfileID == profile.id
+        let isExpanded = appState.expandedSchemaKeys.contains(sKey)
+        let isSelected = appState.selectedProfileID == profile.id
             && appState.selectedDatabase == db.name
             && appState.selectedSchema == schema
+            && (
+                (appState.showingObjectBrowser && appState.objectBrowserFilter == .all)
+                || (!appState.showingObjectBrowser && appState.selectedTable == nil)
+            )
+        let toggleExpand = {
+            if appState.expandedSchemaKeys.contains(sKey) {
+                appState.expandedSchemaKeys.remove(sKey)
+            } else {
+                appState.expandedSchemaKeys.insert(sKey)
+                Task { await appState.expandAndLoadSchema(connectionID: profile.id, database: db.name, schema: schema) }
+            }
+        }
 
-        let isExpandedBinding = Binding<Bool>(
-            get: { appState.expandedSchemaKeys.contains(sKey) },
-            set: { newValue in
-                if newValue {
-                    appState.expandedSchemaKeys.insert(sKey)
-                    Task { await appState.expandAndLoadSchema(connectionID: profile.id, database: db.name, schema: schema) }
-                } else {
-                    appState.expandedSchemaKeys.remove(sKey)
-                }
-            }
-        )
-
-        return DisclosureGroup(isExpanded: isExpandedBinding) {
-            objectCategoriesTree(profile: profile, db: db, schema: schema)
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "square.stack.3d.up")
-                    .font(.caption)
-                    .foregroundStyle(isCurrentSchema ? Color.indigo : .secondary)
-                    .frame(width: 16)
-                Text(schema)
-                    .font(.callout.weight(isCurrentSchema ? .semibold : .regular))
-                    .lineLimit(1)
-                Spacer()
-            }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                if appState.expandedSchemaKeys.contains(sKey) {
-                    appState.expandedSchemaKeys.remove(sKey)
-                } else {
-                    appState.expandedSchemaKeys.insert(sKey)
-                    Task { await appState.expandAndLoadSchema(connectionID: profile.id, database: db.name, schema: schema) }
-                }
-            }
-            .onTapGesture {
-                Task {
-                    await appState.showObjectBrowser(
-                        connectionID: profile.id,
-                        database: db.name,
-                        schema: schema,
-                        filter: .all
-                    )
+        return VStack(alignment: .leading, spacing: 1) {
+            SidebarRowView(
+                depth: depth,
+                hasChevron: true,
+                isExpanded: isExpanded,
+                isSelected: isSelected,
+                onToggleExpand: toggleExpand,
+                onSingleClick: {
+                    Task {
+                        await appState.showObjectBrowser(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: schema,
+                            filter: .all
+                        )
+                    }
+                },
+                onDoubleClick: toggleExpand
+            ) { selected in
+                HStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(selected ? .white : (appState.selectedSchema == schema && appState.selectedDatabase == db.name ? Color.indigo : .secondary))
+                        .frame(width: 14)
+                    Text(schema)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? .white : .primary)
+                        .lineLimit(1)
+                    Spacer()
                 }
             }
             .contextMenu {
@@ -769,11 +783,15 @@ struct ContentView: View {
                     Task { await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: schema, forceRefresh: true) }
                 }
             }
+
+            if isExpanded {
+                objectCategoriesTree(profile: profile, db: db, schema: schema, depth: depth + 1)
+            }
         }
     }
 
     @ViewBuilder
-    private func objectCategoriesTree(profile: ConnectionProfile, db: DatabaseNode, schema: String?) -> some View {
+    private func objectCategoriesTree(profile: ConnectionProfile, db: DatabaseNode, schema: String?, depth: Int) -> some View {
         let scopePrefix = appState.objectCacheKey(connectionID: profile.id, database: db.name, schema: schema)
         let tableItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .table)
         let viewItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .view)
@@ -785,6 +803,7 @@ struct ContentView: View {
 
         objectCategoryNode(
             key: "\(scopePrefix)::tables",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -795,16 +814,17 @@ struct ContentView: View {
             color: .green
         ) {
             if tableItems.isEmpty {
-                emptyCategoryLeaf("暂无数据表")
+                emptyCategoryLeaf("暂无数据表", depth: depth + 1)
             } else {
                 ForEach(tableItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                 }
             }
         }
 
         objectCategoryNode(
             key: "\(scopePrefix)::views",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -815,16 +835,17 @@ struct ContentView: View {
             color: .purple
         ) {
             if viewItems.isEmpty {
-                emptyCategoryLeaf("暂无视图")
+                emptyCategoryLeaf("暂无视图", depth: depth + 1)
             } else {
                 ForEach(viewItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                 }
             }
         }
 
         objectCategoryNode(
             key: "\(scopePrefix)::procedures",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -835,16 +856,17 @@ struct ContentView: View {
             color: .blue
         ) {
             if procItems.isEmpty {
-                emptyCategoryLeaf("暂无存储过程")
+                emptyCategoryLeaf("暂无存储过程", depth: depth + 1)
             } else {
                 ForEach(procItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                 }
             }
         }
 
         objectCategoryNode(
             key: "\(scopePrefix)::functions",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -855,16 +877,17 @@ struct ContentView: View {
             color: .orange
         ) {
             if funcItems.isEmpty {
-                emptyCategoryLeaf("暂无函数")
+                emptyCategoryLeaf("暂无函数", depth: depth + 1)
             } else {
                 ForEach(funcItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                 }
             }
         }
 
         objectCategoryNode(
             key: "\(scopePrefix)::triggers",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -875,10 +898,10 @@ struct ContentView: View {
             color: .yellow
         ) {
             if triggerItems.isEmpty {
-                emptyCategoryLeaf("暂无触发器")
+                emptyCategoryLeaf("暂无触发器", depth: depth + 1)
             } else {
                 ForEach(triggerItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                 }
             }
         }
@@ -886,6 +909,7 @@ struct ContentView: View {
         if profile.engine == .mysql || profile.engine == .mariadb {
             objectCategoryNode(
                 key: "\(scopePrefix)::events",
+                depth: depth,
                 connectionID: profile.id,
                 database: db.name,
                 schema: schema,
@@ -896,10 +920,10 @@ struct ContentView: View {
                 color: .orange
             ) {
                 if eventItems.isEmpty {
-                    emptyCategoryLeaf("暂无事件")
+                    emptyCategoryLeaf("暂无事件", depth: depth + 1)
                 } else {
                     ForEach(eventItems) { item in
-                        objectLeafNode(profile: profile, db: db, schema: schema, item: item)
+                        objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
                     }
                 }
             }
@@ -907,6 +931,7 @@ struct ContentView: View {
 
         objectCategoryNode(
             key: "\(scopePrefix)::queries",
+            depth: depth,
             connectionID: profile.id,
             database: db.name,
             schema: schema,
@@ -916,42 +941,46 @@ struct ContentView: View {
             systemImage: "folder",
             color: .blue
         ) {
-            Button {
-                appState.openNewQuery(connectionID: profile.id, database: db.name, schema: schema)
-            } label: {
+            SidebarRowView(
+                depth: depth + 1,
+                hasChevron: false,
+                isSelected: false,
+                onSingleClick: {
+                    appState.openNewQuery(connectionID: profile.id, database: db.name, schema: schema)
+                }
+            ) { _ in
                 HStack(spacing: 6) {
                     Image(systemName: "plus.circle")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.blue)
                         .frame(width: 14)
                     Text("新建 SQL 查询")
-                        .font(.callout)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(.leading, 4)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
             ForEach(savedList) { saved in
-                Button {
-                    appState.openSavedQuery(saved)
-                } label: {
+                SidebarRowView(
+                    depth: depth + 1,
+                    hasChevron: false,
+                    isSelected: false,
+                    onSingleClick: {
+                        appState.openSavedQuery(saved)
+                    }
+                ) { _ in
                     HStack(spacing: 6) {
                         Image(systemName: "doc.text")
-                            .font(.caption)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.blue)
                             .frame(width: 14)
                         Text(saved.name)
-                            .font(.callout)
+                            .font(.system(size: 12.5))
                             .lineLimit(1)
                         Spacer()
                     }
-                    .padding(.leading, 4)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .contextMenu {
                     Button("打开查询") {
                         appState.openSavedQuery(saved)
@@ -967,6 +996,7 @@ struct ContentView: View {
 
     private func objectCategoryNode<Content: View>(
         key: String,
+        depth: Int,
         connectionID: String,
         database: String,
         schema: String?,
@@ -977,62 +1007,59 @@ struct ContentView: View {
         color: Color,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        let isExpandedBinding = Binding<Bool>(
-            get: { appState.expandedCategoryKeys.contains(key) },
-            set: { newValue in
-                if newValue {
-                    appState.expandedCategoryKeys.insert(key)
-                } else {
-                    appState.expandedCategoryKeys.remove(key)
-                }
-            }
-        )
-
-        let isHighlighted = appState.showingObjectBrowser
+        let isExpanded = appState.expandedCategoryKeys.contains(key)
+        let isSelected = appState.showingObjectBrowser
             && appState.selectedProfileID == connectionID
             && appState.selectedDatabase == database
             && appState.selectedSchema == schema
             && filter != nil
             && appState.objectBrowserFilter == filter
 
-        return DisclosureGroup(isExpanded: isExpandedBinding) {
-            content()
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: systemImage)
-                    .font(.callout)
-                    .foregroundStyle(color)
-                    .frame(width: 16)
-                Text(title)
-                    .font(.callout.weight(isHighlighted ? .semibold : .regular))
-                    .foregroundStyle(isHighlighted ? Color.accentColor : .primary)
-                if let count {
-                    Text("\(count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        let toggleExpand = {
+            if appState.expandedCategoryKeys.contains(key) {
+                appState.expandedCategoryKeys.remove(key)
+            } else {
+                appState.expandedCategoryKeys.insert(key)
             }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                if appState.expandedCategoryKeys.contains(key) {
-                    appState.expandedCategoryKeys.remove(key)
-                } else {
-                    appState.expandedCategoryKeys.insert(key)
-                }
-            }
-            .onTapGesture {
-                if let filter {
-                    Task {
-                        await appState.showObjectBrowser(
-                            connectionID: connectionID,
-                            database: database,
-                            schema: schema,
-                            filter: filter
-                        )
+        }
+
+        return VStack(alignment: .leading, spacing: 1) {
+            SidebarRowView(
+                depth: depth,
+                hasChevron: true,
+                isExpanded: isExpanded,
+                isSelected: isSelected,
+                onToggleExpand: toggleExpand,
+                onSingleClick: {
+                    if let filter {
+                        Task {
+                            await appState.showObjectBrowser(
+                                connectionID: connectionID,
+                                database: database,
+                                schema: schema,
+                                filter: filter
+                            )
+                        }
+                    } else {
+                        toggleExpand()
                     }
+                },
+                onDoubleClick: toggleExpand
+            ) { selected in
+                HStack(spacing: 6) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? .white : color)
+                        .frame(width: 14)
+                    Text(title)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? .white : .primary)
+                    if let count {
+                        Text("\(count)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                    }
+                    Spacer()
                 }
             }
             .contextMenu {
@@ -1054,59 +1081,64 @@ struct ContentView: View {
                     }
                 }
             }
+
+            if isExpanded {
+                content()
+            }
         }
     }
 
-    private func emptyCategoryLeaf(_ text: String) -> some View {
+    private func emptyCategoryLeaf(_ text: String, depth: Int) -> some View {
         Text(text)
-            .font(.caption)
+            .font(.system(size: 11.5))
             .foregroundStyle(.tertiary)
-            .padding(.leading, 4)
+            .padding(.leading, CGFloat(depth) * 14 + 22)
+            .frame(height: 20, alignment: .leading)
     }
 
-    private func objectLeafNode(profile: ConnectionProfile, db: DatabaseNode, schema: String?, item: DatabaseObjectItem) -> some View {
+    private func objectLeafNode(profile: ConnectionProfile, db: DatabaseNode, schema: String?, item: DatabaseObjectItem, depth: Int) -> some View {
         let isSelected = !appState.showingObjectBrowser
             && appState.selectedProfileID == profile.id
             && appState.selectedDatabase == db.name
             && appState.selectedSchema == schema
             && appState.selectedTable == item.name
 
-        return Button {
-            Task {
-                if item.kind == .table || item.kind == .view {
-                    await appState.selectTable(
-                        connectionID: profile.id,
-                        database: db.name,
-                        schema: schema,
-                        tableName: item.name
-                    )
-                } else {
-                    await appState.openObjectDDL(
-                        connectionID: profile.id,
-                        database: db.name,
-                        schema: schema,
-                        object: item
-                    )
+        return SidebarRowView(
+            depth: depth,
+            hasChevron: false,
+            isSelected: isSelected,
+            onSingleClick: {
+                Task {
+                    if item.kind == .table || item.kind == .view {
+                        await appState.selectTable(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: schema,
+                            tableName: item.name
+                        )
+                    } else {
+                        await appState.openObjectDDL(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: schema,
+                            object: item
+                        )
+                    }
                 }
             }
-        } label: {
+        ) { selected in
             HStack(spacing: 6) {
                 Image(systemName: item.kind.systemImage)
-                    .font(.caption)
-                    .foregroundStyle(isSelected ? Color.accentColor : item.kind.tintColor)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(selected ? .white : item.kind.tintColor)
                     .frame(width: 14)
                 Text(item.name)
-                    .font(.callout)
-                    .fontWeight(isSelected ? .semibold : .regular)
-                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .white : .primary)
                     .lineLimit(1)
                 Spacer()
             }
-            .padding(.leading, 4)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .contextMenu {
             if item.kind == .table || item.kind == .view {
                 Button("打开数据") {
@@ -1986,6 +2018,65 @@ struct ContentView: View {
                 description: Text("执行 SQL 后会记录在这里，点击即可回填到编辑器。")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct SidebarRowView<Label: View>: View {
+    let depth: Int
+    let hasChevron: Bool
+    var isExpanded: Bool = false
+    let isSelected: Bool
+    var onToggleExpand: (() -> Void)? = nil
+    let onSingleClick: () -> Void
+    var onDoubleClick: (() -> Void)? = nil
+    @ViewBuilder let label: (Bool) -> Label
+
+    @State private var isHovered: Bool = false
+    @State private var lastClickTime: Date? = nil
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if hasChevron {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
+                    .frame(width: 14, height: 22)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onToggleExpand?()
+                    }
+            } else {
+                Spacer()
+                    .frame(width: 14)
+            }
+
+            label(isSelected)
+        }
+        .padding(.leading, CGFloat(depth) * 14 + 4)
+        .padding(.trailing, 8)
+        .frame(height: 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isSelected
+                ? Color.accentColor
+                : (isHovered ? Color.primary.opacity(0.06) : Color.clear),
+            in: RoundedRectangle(cornerRadius: 5)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture {
+            let clickCount = NSApp.currentEvent?.clickCount ?? 1
+            let now = Date()
+            let isDouble = clickCount >= 2 || (lastClickTime.map { now.timeIntervalSince($0) < 0.28 } ?? false)
+            lastClickTime = isDouble ? nil : now
+            if isDouble, let onDoubleClick {
+                onDoubleClick()
+            } else {
+                onSingleClick()
+            }
         }
     }
 }

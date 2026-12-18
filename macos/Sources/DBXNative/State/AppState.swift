@@ -3,6 +3,17 @@ import DBXFFI
 import Foundation
 import Observation
 
+struct RedisDBSnapshot {
+    var keys: [RedisKeyItem]
+    var nextCursor: UInt64
+    var pattern: String
+    var selectedKey: RedisKeyItem?
+    var valueDetail: RedisValueDetail?
+    var valueText: String
+    var ttlInput: String
+    var slowlogText: String
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -69,6 +80,7 @@ final class AppState {
     var redisCLIHistory: [String] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
+    var redisDBSnapshots: [String: RedisDBSnapshot] = [:]
     var redisSlowlogText: String = ""
 
     // 全局 UI 状态
@@ -634,6 +646,7 @@ final class AppState {
         expandedConnectionIDs.remove(profile.id)
         openedDatabaseKeys = openedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         openedRedisDatabases.removeValue(forKey: profile.id)
+        redisDBSnapshots = redisDBSnapshots.filter { !$0.key.hasPrefix("\(profile.id)::") }
         expandedDatabaseKeys = expandedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         expandedSchemaKeys = expandedSchemaKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         expandedCategoryKeys = expandedCategoryKeys.filter { !$0.hasPrefix("\(profile.id)::") }

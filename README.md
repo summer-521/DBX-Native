@@ -7,10 +7,10 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
 - 支持 **MySQL、MariaDB、PostgreSQL 和 Redis** 连接。
 - 保存连接配置和分组；密码及 SSH 凭据存入 macOS Keychain。
 - 支持 TLS / SSL 与 SSH 跳板机隧道。
-- SQL 工作区：SQL 编辑器、语句拆分与执行、事务执行、风险检查、格式化、查询历史与已保存查询。
-- 数据浏览与编辑：虚拟化结果表格、行详情、条件筛选与排序、插入/更新/删除行、生成 SQL、CSV/JSON 导出及数据导入向导。
-- 对象管理：数据库与 Schema 浏览、表结构、索引、DDL 查看与表设计器。
-- Redis 工作区：Keyspace 浏览、String/Hash/List/Set/ZSet 查看与编辑、TTL、重命名、删除及命令终端。
+- SQL 工作区：SQL 编辑器（语法高亮与上下文智能补全）、语句拆分与执行、事务执行、风险检查、格式化、查询历史与已保存查询。
+- 数据浏览与编辑：带序号列与多选的虚拟化结果表格、行详情/结构/DDL 检查器、条件筛选与排序、插入/更新/批量删除行、DBeaver 风格生成 SQL、`CSV / Excel (.xlsx) / JSON / SQL INSERT` 导出及 6 步向导式导入（支持主键 UUID 生成、自增列跳过与当前时间策略）。
+- 对象管理：紧凑树形目录浏览、数据库与 Schema 浏览、表结构、索引、DDL 查看与表设计器。
+- Redis 工作区：多库页签与快照秒切、冒号层级树形浏览与搜索、TTL 格式化与临期提醒、String/Hash/List/Set/ZSet 编辑、常用解码器（GZip / Zlib / Deflate / Base64 / URL / Unicode / Protobuf / Msgpack / PHP Serialize）、命令行与慢日志。
 
 > 本项目在 Rust 驱动层复用了 [t8y2/dbx](https://github.com/t8y2/dbx) 的代码，并为其实现了独立的 SwiftUI 原生界面，并非上游官方仓库。上游项目及其贡献者的署名与许可信息见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 

@@ -7,7 +7,44 @@ extension AppState {
         UInt32(selectedDatabase?.replacingOccurrences(of: "db", with: "") ?? "0") ?? 0
     }
 
-    func openRedisDatabase(connectionID: String, database: String) async {
+    func saveCurrentRedisSnapshot() {
+        guard let connID = selectedProfileID,
+              let db = selectedDatabase,
+              engine(for: connID) == .redis
+        else { return }
+        let key = databaseKey(connectionID: connID, database: db)
+        redisDBSnapshots[key] = RedisDBSnapshot(
+            keys: redisKeys,
+            nextCursor: redisNextCursor,
+            pattern: redisPattern,
+            selectedKey: selectedRedisKey,
+            valueDetail: redisValueDetail,
+            valueText: redisValueText,
+            ttlInput: redisTTLInput,
+            slowlogText: redisSlowlogText
+        )
+    }
+
+    private func restoreRedisSnapshot(_ snap: RedisDBSnapshot, database: String) {
+        redisKeys = snap.keys
+        redisNextCursor = snap.nextCursor
+        redisPattern = snap.pattern
+        selectedRedisKey = snap.selectedKey
+        redisValueDetail = snap.valueDetail
+        redisValueText = snap.valueText
+        redisTTLInput = snap.ttlInput
+        redisSlowlogText = snap.slowlogText
+        statusMessage = "\(database)：共 \(snap.keys.count) 个键"
+    }
+
+    func openRedisDatabase(connectionID: String, database: String, forceReload: Bool = false) async {
+        let targetKey = databaseKey(connectionID: connectionID, database: database)
+        if let currentConn = selectedProfileID,
+           let currentDB = selectedDatabase,
+           (currentConn != connectionID || currentDB != database) {
+            saveCurrentRedisSnapshot()
+        }
+
         selectedProfileID = connectionID
         selectedDatabase = database
         selectedSchema = nil
@@ -16,21 +53,40 @@ extension AppState {
             list.append(database)
             openedRedisDatabases[connectionID] = list
         }
-        openedDatabaseKeys.insert(databaseKey(connectionID: connectionID, database: database))
+        openedDatabaseKeys.insert(targetKey)
+
+        if !forceReload, let snap = redisDBSnapshots[targetKey] {
+            restoreRedisSnapshot(snap, database: database)
+            return
+        }
+
+        redisKeys = []
+        redisNextCursor = 0
+        selectedRedisKey = nil
+        redisValueDetail = nil
+        redisValueText = ""
+        redisTTLInput = "-1"
+        redisSlowlogText = ""
         await loadRedisKeys(reset: true)
     }
 
     func closeRedisDatabase(connectionID: String, database: String) {
         let dbKey = databaseKey(connectionID: connectionID, database: database)
         openedDatabaseKeys.remove(dbKey)
+        redisDBSnapshots.removeValue(forKey: dbKey)
         var list = openedRedisDatabases[connectionID] ?? []
         list.removeAll { $0 == database }
         openedRedisDatabases[connectionID] = list
 
         if selectedProfileID == connectionID && selectedDatabase == database {
             if let nextDB = list.last {
+                let nextKey = databaseKey(connectionID: connectionID, database: nextDB)
                 selectedDatabase = nextDB
-                Task { await openRedisDatabase(connectionID: connectionID, database: nextDB) }
+                if let snap = redisDBSnapshots[nextKey] {
+                    restoreRedisSnapshot(snap, database: nextDB)
+                } else {
+                    Task { await openRedisDatabase(connectionID: connectionID, database: nextDB) }
+                }
             } else {
                 selectedDatabase = nil
                 redisKeys = []
@@ -91,6 +147,7 @@ extension AppState {
             statusMessage = redisNextCursor == 0
                 ? "共扫描到 \(redisKeys.count) 个键"
                 : "已加载 \(redisKeys.count) 个键（还有更多）"
+            saveCurrentRedisSnapshot()
         } catch {
             errorMessage = formatError(error)
         }
@@ -117,6 +174,7 @@ extension AppState {
                 redisKeys[idx].valuePreview = detail.valueText
                 selectedRedisKey = redisKeys[idx]
             }
+            saveCurrentRedisSnapshot()
         } catch {
             errorMessage = formatError(error)
         }
