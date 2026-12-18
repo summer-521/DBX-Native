@@ -8,9 +8,13 @@ import SwiftUI
 /// - Execute selected SQL only when text is selected (`⌘↩`)
 struct SQLTextEditor: NSViewRepresentable {
     @Binding var text: String
+    var controller: SQLEditorController? = nil
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
     var onRequestTableColumns: ((String) -> Void)? = nil
+    var onSelectionChange: ((String) -> Void)? = nil
+    var onExecuteAll: (() -> Void)? = nil
+    var onExplain: ((String?) -> Void)? = nil
     var onExecute: (String?) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -33,30 +37,13 @@ struct SQLTextEditor: NSViewRepresentable {
 
         let textView = ExecutableSQLTextView(frame: .zero)
         textView.delegate = context.coordinator
-        textView.onExecute = makeExecuteClosure(for: textView)
-        textView.isCompletionVisible = { [weak coordinator = context.coordinator] in
-            coordinator?.isCompletionVisible ?? false
-        }
-        textView.onMoveCompletion = { [weak coordinator = context.coordinator] delta in
-            coordinator?.moveCompletionSelection(delta: delta)
-        }
-        textView.onAcceptCompletion = { [weak coordinator = context.coordinator, weak textView] in
-            guard let coordinator, let textView else { return false }
-            return coordinator.acceptCurrentCompletion(in: textView)
-        }
-        textView.onDismissCompletion = { [weak coordinator = context.coordinator] in
-            coordinator?.dismissCompletion()
-        }
-        textView.onTriggerCompletion = { [weak coordinator = context.coordinator, weak textView] in
-            guard let coordinator, let textView else { return }
-            coordinator.updateCompletion(for: textView, force: true)
-        }
+        wireCallbacks(for: textView, coordinator: context.coordinator)
 
         textView.isEditable = true
         textView.isSelectable = true
         textView.allowsUndo = true
         textView.isRichText = false
-        textView.usesFindBar = true
+        textView.usesFindBar = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -102,6 +89,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         context.coordinator.textView = textView
         context.coordinator.gutterView = gutterView
+        controller?.textView = textView
 
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
@@ -123,7 +111,8 @@ struct SQLTextEditor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
         context.coordinator.parent = self
-        textView.onExecute = makeExecuteClosure(for: textView)
+        controller?.textView = textView
+        wireCallbacks(for: textView, coordinator: context.coordinator)
 
         if textView.string != text {
             let selected = textView.selectedRange()
@@ -135,13 +124,17 @@ struct SQLTextEditor: NSViewRepresentable {
             )
             textView.setSelectedRange(clamped)
             context.coordinator.gutterView?.needsDisplay = true
+            controller?.updateSelection(from: textView)
+            if controller?.isFindBarVisible == true {
+                controller?.recomputeMatches(selectNearest: false)
+            }
         }
 
         context.coordinator.refreshCompletionIfPending(for: textView)
     }
 
-    private func makeExecuteClosure(for textView: ExecutableSQLTextView) -> () -> Void {
-        { [weak textView] in
+    private func wireCallbacks(for textView: ExecutableSQLTextView, coordinator: Coordinator) {
+        textView.onExecuteSelectedOrAll = { [weak textView] in
             guard let tv = textView else { return }
             let range = tv.selectedRange()
             if range.length > 0 {
@@ -154,27 +147,209 @@ struct SQLTextEditor: NSViewRepresentable {
             }
             onExecute(nil)
         }
+        textView.onExecuteCurrentStatement = { [weak textView] in
+            guard let tv = textView else { return }
+            let range = tv.selectedRange()
+            if range.length > 0 {
+                let selected = (tv.string as NSString).substring(with: range)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !selected.isEmpty {
+                    onExecute(selected)
+                    return
+                }
+            }
+            if let stmt = controller?.currentStatementAtCursor() {
+                onExecute(stmt)
+            } else {
+                onExecute(nil)
+            }
+        }
+        textView.onExecuteAll = {
+            if let onExecuteAll {
+                onExecuteAll()
+            } else {
+                onExecute(nil)
+            }
+        }
+        textView.onExplain = { [weak textView] in
+            guard let tv = textView else { return }
+            let range = tv.selectedRange()
+            if range.length > 0 {
+                let selected = (tv.string as NSString).substring(with: range)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !selected.isEmpty {
+                    onExplain?(selected)
+                    return
+                }
+            }
+            let stmt = controller?.currentStatementAtCursor()
+            onExplain?(stmt)
+        }
+        textView.onFormatSQL = { [weak controller] in
+            controller?.formatSelectionOrAll()
+        }
+        textView.onToggleComment = { [weak controller] in
+            controller?.toggleLineComment()
+        }
+        textView.onTransformCase = { [weak controller] upper in
+            controller?.transformCase(uppercase: upper)
+        }
+        textView.onOpenFind = { [weak controller] showReplace in
+            controller?.openFind(showReplace: showReplace)
+        }
+        textView.onFindNext = { [weak controller] in
+            controller?.findNext()
+        }
+        textView.onFindPrevious = { [weak controller] in
+            controller?.findPrevious()
+        }
+        textView.isCompletionVisible = { [weak coordinator] in
+            coordinator?.isCompletionVisible ?? false
+        }
+        textView.onMoveCompletion = { [weak coordinator] delta in
+            coordinator?.moveCompletionSelection(delta: delta)
+        }
+        textView.onAcceptCompletion = { [weak coordinator, weak textView] in
+            guard let coordinator, let textView else { return false }
+            return coordinator.acceptCurrentCompletion(in: textView)
+        }
+        textView.onDismissCompletion = { [weak coordinator] in
+            coordinator?.dismissCompletion()
+        }
+        textView.onTriggerCompletion = { [weak coordinator, weak textView] in
+            guard let coordinator, let textView else { return }
+            coordinator.updateCompletion(for: textView, force: true)
+        }
     }
 
     final class ExecutableSQLTextView: NSTextView {
-        var onExecute: (() -> Void)?
+        var onExecuteSelectedOrAll: (() -> Void)?
+        var onExecuteCurrentStatement: (() -> Void)?
+        var onExecuteAll: (() -> Void)?
+        var onExplain: (() -> Void)?
+        var onFormatSQL: (() -> Void)?
+        var onToggleComment: (() -> Void)?
+        var onTransformCase: ((Bool) -> Void)?
+        var onOpenFind: ((Bool) -> Void)?
+        var onFindNext: (() -> Void)?
+        var onFindPrevious: (() -> Void)?
         var isCompletionVisible: (() -> Bool)?
         var onMoveCompletion: ((Int) -> Void)?
         var onAcceptCompletion: (() -> Bool)?
         var onDismissCompletion: (() -> Void)?
         var onTriggerCompletion: (() -> Void)?
 
-        override func keyDown(with event: NSEvent) {
-            // Cmd + Return -> Execute SQL (or selected SQL)
-            if event.modifierFlags.contains(.command), event.keyCode == 36 {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+            // Cmd + F -> Inline Find
+            if flags == .command && chars == "f" {
                 onDismissCompletion?()
-                onExecute?()
+                onOpenFind?(false)
+                return true
+            }
+            // Option + Cmd + F -> Inline Find & Replace
+            if flags == [.option, .command] && chars == "f" {
+                onDismissCompletion?()
+                onOpenFind?(true)
+                return true
+            }
+            // Shift + Cmd + F -> Format SQL
+            if flags == [.shift, .command] && chars == "f" {
+                onDismissCompletion?()
+                onFormatSQL?()
+                return true
+            }
+            // Cmd + G / Shift + Cmd + G -> Find Next / Previous
+            if flags == .command && chars == "g" {
+                onFindNext?()
+                return true
+            }
+            if flags == [.shift, .command] && chars == "g" {
+                onFindPrevious?()
+                return true
+            }
+            // Cmd + / -> Toggle SQL line comment
+            if flags == .command && chars == "/" {
+                onDismissCompletion?()
+                onToggleComment?()
+                return true
+            }
+            // Cmd + E -> Explain
+            if flags == .command && chars == "e" {
+                onDismissCompletion?()
+                onExplain?()
+                return true
+            }
+            // Shift + Cmd + Return -> Execute ALL SQL
+            if flags == [.shift, .command] && event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteAll?()
+                return true
+            }
+            // Option + Cmd + Return -> Execute current statement at cursor
+            if flags == [.option, .command] && event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteCurrentStatement?()
+                return true
+            }
+            // Cmd + Return -> Execute selected SQL (or all if no selection)
+            if flags == .command && event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteSelectedOrAll?()
+                return true
+            }
+
+            return super.performKeyEquivalent(with: event)
+        }
+
+        override func performFindPanelAction(_ sender: Any?) {
+            onDismissCompletion?()
+            if let item = sender as? NSMenuItem,
+               let action = NSTextFinder.Action(rawValue: item.tag) {
+                switch action {
+                case .showReplaceInterface:
+                    onOpenFind?(true)
+                    return
+                case .nextMatch:
+                    onFindNext?()
+                    return
+                case .previousMatch:
+                    onFindPrevious?()
+                    return
+                default:
+                    break
+                }
+            }
+            onOpenFind?(false)
+        }
+
+        override func keyDown(with event: NSEvent) {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            // Shift + Cmd + Return -> Execute ALL
+            if flags == [.shift, .command], event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteAll?()
+                return
+            }
+            // Option + Cmd + Return -> Execute current statement
+            if flags == [.option, .command], event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteCurrentStatement?()
+                return
+            }
+            // Cmd + Return -> Execute SQL (or selected SQL)
+            if flags.contains(.command), event.keyCode == 36 {
+                onDismissCompletion?()
+                onExecuteSelectedOrAll?()
                 return
             }
 
             // Ctrl + Space / Option + Space / Option + Esc -> Force trigger completion popup
-            if (event.modifierFlags.contains(.control) && event.keyCode == 49)
-                || (event.modifierFlags.contains(.option) && (event.keyCode == 49 || event.keyCode == 53)) {
+            if (flags.contains(.control) && event.keyCode == 49)
+                || (flags.contains(.option) && (event.keyCode == 49 || event.keyCode == 53)) {
                 onTriggerCompletion?()
                 return
             }
@@ -200,6 +375,223 @@ struct SQLTextEditor: NSViewRepresentable {
             }
 
             super.keyDown(with: event)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            onDismissCompletion?()
+
+            let menu = NSMenu(title: "SQL 编辑器")
+            menu.autoenablesItems = false
+
+            let hasSelection = selectedRange().length > 0
+            let hasContent = !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let canUndo = undoManager?.canUndo ?? false
+            let canRedo = undoManager?.canRedo ?? false
+            let canPaste = NSPasteboard.general.string(forType: .string)?.isEmpty == false
+
+            func makeItem(
+                title: String,
+                symbol: String,
+                action: Selector,
+                target: AnyObject? = self,
+                keyEquivalent: String = "",
+                modifiers: NSEvent.ModifierFlags = [],
+                enabled: Bool = true
+            ) -> NSMenuItem {
+                let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+                item.target = target
+                item.keyEquivalentModifierMask = modifiers
+                item.isEnabled = enabled
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+                return item
+            }
+
+            // 1. Execution actions
+            if hasSelection {
+                menu.addItem(makeItem(
+                    title: "执行选中 SQL",
+                    symbol: "play.fill",
+                    action: #selector(contextExecuteSelectedOrCurrent),
+                    keyEquivalent: "\r",
+                    modifiers: .command,
+                    enabled: true
+                ))
+            } else {
+                menu.addItem(makeItem(
+                    title: "执行当前语句",
+                    symbol: "play.fill",
+                    action: #selector(contextExecuteSelectedOrCurrent),
+                    keyEquivalent: "\r",
+                    modifiers: [.option, .command],
+                    enabled: hasContent
+                ))
+            }
+
+            menu.addItem(makeItem(
+                title: "执行全部 SQL",
+                symbol: "forward.end.fill",
+                action: #selector(contextExecuteAll),
+                keyEquivalent: "\r",
+                modifiers: [.shift, .command],
+                enabled: hasContent
+            ))
+
+            menu.addItem(makeItem(
+                title: "执行计划 (EXPLAIN)",
+                symbol: "bolt.horizontal",
+                action: #selector(contextExplain),
+                keyEquivalent: "e",
+                modifiers: .command,
+                enabled: hasContent
+            ))
+
+            menu.addItem(.separator())
+
+            // 2. SQL formatting & editing helpers
+            menu.addItem(makeItem(
+                title: hasSelection ? "格式化选中 SQL" : "格式化 SQL",
+                symbol: "text.alignleft",
+                action: #selector(contextFormatSQL),
+                keyEquivalent: "f",
+                modifiers: [.shift, .command],
+                enabled: hasContent
+            ))
+
+            menu.addItem(makeItem(
+                title: "注释 / 取消注释",
+                symbol: "text.bubble",
+                action: #selector(contextToggleComment),
+                keyEquivalent: "/",
+                modifiers: .command,
+                enabled: hasContent
+            ))
+
+            menu.addItem(makeItem(
+                title: "转为大写",
+                symbol: "textformat.size.larger",
+                action: #selector(contextToUppercase),
+                enabled: hasContent
+            ))
+
+            menu.addItem(makeItem(
+                title: "转为小写",
+                symbol: "textformat.size.smaller",
+                action: #selector(contextToLowercase),
+                enabled: hasContent
+            ))
+
+            menu.addItem(.separator())
+
+            // 3. Standard clipboard & undo/redo
+            menu.addItem(makeItem(
+                title: "撤销",
+                symbol: "arrow.uturn.backward",
+                action: #selector(contextUndo),
+                keyEquivalent: "z",
+                modifiers: .command,
+                enabled: canUndo
+            ))
+
+            menu.addItem(makeItem(
+                title: "重做",
+                symbol: "arrow.uturn.forward",
+                action: #selector(contextRedo),
+                keyEquivalent: "z",
+                modifiers: [.shift, .command],
+                enabled: canRedo
+            ))
+
+            menu.addItem(.separator())
+
+            menu.addItem(makeItem(
+                title: "剪切",
+                symbol: "scissors",
+                action: #selector(NSText.cut(_:)),
+                keyEquivalent: "x",
+                modifiers: .command,
+                enabled: hasSelection
+            ))
+
+            menu.addItem(makeItem(
+                title: "复制",
+                symbol: "doc.on.doc",
+                action: #selector(NSText.copy(_:)),
+                keyEquivalent: "c",
+                modifiers: .command,
+                enabled: hasSelection
+            ))
+
+            menu.addItem(makeItem(
+                title: "粘贴",
+                symbol: "doc.on.clipboard",
+                action: #selector(NSText.paste(_:)),
+                keyEquivalent: "v",
+                modifiers: .command,
+                enabled: canPaste
+            ))
+
+            menu.addItem(makeItem(
+                title: "全选",
+                symbol: "selection.pin.in.out",
+                action: #selector(NSText.selectAll(_:)),
+                keyEquivalent: "a",
+                modifiers: .command,
+                enabled: hasContent
+            ))
+
+            menu.addItem(.separator())
+
+            // 4. Find / Replace
+            menu.addItem(makeItem(
+                title: "查找 / 替换",
+                symbol: "magnifyingglass",
+                action: #selector(contextOpenFindReplace),
+                keyEquivalent: "f",
+                modifiers: .command,
+                enabled: true
+            ))
+
+            return menu
+        }
+
+        @objc private func contextExecuteSelectedOrCurrent() {
+            onExecuteCurrentStatement?()
+        }
+
+        @objc private func contextExecuteAll() {
+            onExecuteAll?()
+        }
+
+        @objc private func contextExplain() {
+            onExplain?()
+        }
+
+        @objc private func contextFormatSQL() {
+            onFormatSQL?()
+        }
+
+        @objc private func contextToggleComment() {
+            onToggleComment?()
+        }
+
+        @objc private func contextToUppercase() {
+            onTransformCase?(true)
+        }
+
+        @objc private func contextToLowercase() {
+            onTransformCase?(false)
+        }
+
+        @objc private func contextUndo() {
+            undoManager?.undo()
+        }
+
+        @objc private func contextRedo() {
+            undoManager?.redo()
+        }
+
+        @objc private func contextOpenFindReplace() {
+            onOpenFind?(true)
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -318,13 +710,26 @@ struct SQLTextEditor: NSViewRepresentable {
         private let panel: NSPanel
         private let tableView: NSTableView
         private let scrollView: NSScrollView
+        private let tableColumn: NSTableColumn
         private var items: [SQLCompletionItem] = []
+        private var currentQuery: String = ""
         var onAccept: ((SQLCompletionItem) -> Void)?
 
         private static let rowID = NSUserInterfaceItemIdentifier("SQLCompletionRow")
-        private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        private static let badgeFont = NSFont.systemFont(ofSize: 9.5, weight: .bold)
-        private static let detailFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        private static let monoBoldFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .bold)
+        private static let detailFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+        private static let rowHeight: CGFloat = 28
+        private static let cornerRadius: CGFloat = 11
+
+        private static let popupBgColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 0.14, green: 0.15, blue: 0.17, alpha: 1.0)
+                : NSColor.white
+        }
+
+        private let cardView = NSView()
 
         var isVisible: Bool {
             panel.isVisible && !items.isEmpty
@@ -338,7 +743,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         override init() {
             panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: 180),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: true
@@ -350,14 +755,17 @@ struct SQLTextEditor: NSViewRepresentable {
             panel.collectionBehavior = [.transient, .ignoresCycle]
             panel.hidesOnDeactivate = true
 
-            let effect = NSVisualEffectView()
-            effect.material = .popover
-            effect.state = .active
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = 8
-            effect.layer?.masksToBounds = true
-            effect.layer?.borderWidth = 1
-            effect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
+            let container = NSView()
+            container.wantsLayer = true
+            container.layer?.backgroundColor = NSColor.clear.cgColor
+
+            cardView.wantsLayer = true
+            cardView.layer?.cornerRadius = Self.cornerRadius
+            cardView.layer?.cornerCurve = .continuous
+            cardView.layer?.masksToBounds = true
+            cardView.layer?.borderWidth = 0
+            cardView.layer?.backgroundColor = Self.popupBgColor.cgColor
+            cardView.translatesAutoresizingMaskIntoConstraints = false
 
             scrollView = NSScrollView()
             scrollView.hasVerticalScroller = true
@@ -370,26 +778,34 @@ struct SQLTextEditor: NSViewRepresentable {
             tableView = NSTableView()
             tableView.style = .plain
             tableView.headerView = nil
-            tableView.rowHeight = 26
+            tableView.rowHeight = Self.rowHeight
             tableView.intercellSpacing = NSSize(width: 0, height: 0)
             tableView.backgroundColor = .clear
             tableView.selectionHighlightStyle = .regular
             tableView.allowsMultipleSelection = false
             tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("col"))
-            col.width = 330
+            col.width = 380
             col.resizingMask = .autoresizingMask
             tableView.addTableColumn(col)
+            tableColumn = col
 
             scrollView.documentView = tableView
-            effect.addSubview(scrollView)
+            cardView.addSubview(scrollView)
+            container.addSubview(cardView)
+
             NSLayoutConstraint.activate([
-                scrollView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                scrollView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                scrollView.topAnchor.constraint(equalTo: effect.topAnchor, constant: 6),
-                scrollView.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -6),
+                cardView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                cardView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                cardView.topAnchor.constraint(equalTo: container.topAnchor),
+                cardView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+                scrollView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+                scrollView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+                scrollView.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 6),
+                scrollView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -6),
             ])
-            panel.contentView = effect
+            panel.contentView = container
 
             super.init()
 
@@ -399,18 +815,31 @@ struct SQLTextEditor: NSViewRepresentable {
             tableView.doubleAction = #selector(handleDoubleClick(_:))
         }
 
-        func show(items: [SQLCompletionItem], near caretScreenRect: NSRect, parentWindow: NSWindow?) {
+        func show(items: [SQLCompletionItem], query: String, near caretScreenRect: NSRect, parentWindow: NSWindow?) {
             self.items = items
+            self.currentQuery = query
             guard !items.isEmpty else {
                 hide()
                 return
             }
+
+            if let appearance = parentWindow?.effectiveAppearance {
+                panel.appearance = appearance
+                appearance.performAsCurrentDrawingAppearance {
+                    cardView.layer?.backgroundColor = Self.popupBgColor.cgColor
+                }
+            }
+
+            let maxTextLen = items.prefix(12).map(\.text.count).max() ?? 16
+            let width = max(360, min(480, CGFloat(maxTextLen) * 7.8 + 190))
+            tableColumn.width = width
+
             tableView.reloadData()
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             tableView.scrollRowToVisible(0)
 
-            let width: CGFloat = 330
-            let height = min(CGFloat(items.count) * 26 + 12, 246)
+            let visibleRows = min(CGFloat(items.count), 9)
+            let height = visibleRows * Self.rowHeight + 12
             let screenFrame = parentWindow?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
             var originX = caretScreenRect.minX
@@ -418,12 +847,13 @@ struct SQLTextEditor: NSViewRepresentable {
                 originX = max(screenFrame.minX + 8, screenFrame.maxX - width - 8)
             }
 
-            var originY = caretScreenRect.minY - height - 4
+            var originY = caretScreenRect.minY - height - 5
             if originY < screenFrame.minY + 8 {
-                originY = min(screenFrame.maxY - height - 8, caretScreenRect.maxY + 4)
+                originY = min(screenFrame.maxY - height - 8, caretScreenRect.maxY + 5)
             }
 
             panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
+            panel.invalidateShadow()
             if let parentWindow, panel.parent !== parentWindow {
                 parentWindow.addChildWindow(panel, ordered: .above)
             }
@@ -432,6 +862,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         func hide() {
             items = []
+            currentQuery = ""
             if let parent = panel.parent {
                 parent.removeChildWindow(panel)
             }
@@ -456,6 +887,10 @@ struct SQLTextEditor: NSViewRepresentable {
             items.count
         }
 
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            CompletionRowView()
+        }
+
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard row < items.count else { return nil }
             let item = items[row]
@@ -467,15 +902,41 @@ struct SQLTextEditor: NSViewRepresentable {
                 cell = CompletionCellView()
                 cell.identifier = Self.rowID
             }
-            cell.configure(with: item, monoFont: Self.monoFont, badgeFont: Self.badgeFont, detailFont: Self.detailFont)
+            cell.configure(
+                with: item,
+                query: currentQuery,
+                monoFont: Self.monoFont,
+                monoBoldFont: Self.monoBoldFont,
+                detailFont: Self.detailFont
+            )
             return cell
         }
 
+        private final class CompletionRowView: NSTableRowView {
+            override var interiorBackgroundStyle: NSView.BackgroundStyle {
+                isSelected ? .emphasized : .normal
+            }
+
+            override func drawSelection(in dirtyRect: NSRect) {
+                guard selectionHighlightStyle != .none else { return }
+                let pillRect = bounds.insetBy(dx: 5, dy: 1.5)
+                let path = NSBezierPath(roundedRect: pillRect, xRadius: 7, yRadius: 7)
+                NSColor.controlAccentColor.setFill()
+                path.fill()
+            }
+        }
+
         private final class CompletionCellView: NSTableCellView {
-            private let badgeLabel = NSTextField(labelWithString: "")
+            private let iconContainer = NSView()
+            private let iconView = NSImageView()
             private let titleLabel = NSTextField(labelWithString: "")
             private let detailLabel = NSTextField(labelWithString: "")
-            private var badgeTint: NSColor = .systemBlue
+
+            private var currentText: String = ""
+            private var currentQuery: String = ""
+            private var currentTint: NSColor = .systemBlue
+            private var currentMonoFont: NSFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+            private var currentMonoBoldFont: NSFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .bold)
 
             override var backgroundStyle: NSView.BackgroundStyle {
                 didSet {
@@ -485,36 +946,46 @@ struct SQLTextEditor: NSViewRepresentable {
 
             override init(frame frameRect: NSRect) {
                 super.init(frame: frameRect)
-                badgeLabel.alignment = .center
-                badgeLabel.wantsLayer = true
-                badgeLabel.layer?.cornerRadius = 4
-                badgeLabel.layer?.masksToBounds = true
-                badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+                iconContainer.wantsLayer = true
+                iconContainer.layer?.cornerRadius = 5
+                iconContainer.layer?.masksToBounds = true
+                iconContainer.translatesAutoresizingMaskIntoConstraints = false
+
+                iconView.imageScaling = .scaleProportionallyDown
+                iconView.translatesAutoresizingMaskIntoConstraints = false
+                iconContainer.addSubview(iconView)
 
                 titleLabel.lineBreakMode = .byTruncatingTail
-                titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
                 titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
                 detailLabel.alignment = .right
                 detailLabel.lineBreakMode = .byTruncatingTail
-                detailLabel.setContentHuggingPriority(.required, for: .horizontal)
+                detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                detailLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
                 detailLabel.translatesAutoresizingMaskIntoConstraints = false
 
-                addSubview(badgeLabel)
+                addSubview(iconContainer)
                 addSubview(titleLabel)
                 addSubview(detailLabel)
 
                 NSLayoutConstraint.activate([
-                    badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-                    badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-                    badgeLabel.widthAnchor.constraint(equalToConstant: 18),
-                    badgeLabel.heightAnchor.constraint(equalToConstant: 16),
+                    iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+                    iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    iconContainer.widthAnchor.constraint(equalToConstant: 20),
+                    iconContainer.heightAnchor.constraint(equalToConstant: 20),
 
-                    titleLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 7),
+                    iconView.centerXAnchor.constraint(equalTo: iconContainer.centerXAnchor),
+                    iconView.centerYAnchor.constraint(equalTo: iconContainer.centerYAnchor),
+                    iconView.widthAnchor.constraint(equalToConstant: 12.5),
+                    iconView.heightAnchor.constraint(equalToConstant: 12.5),
+
+                    titleLabel.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 8),
                     titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-                    detailLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 8),
-                    detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+                    detailLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 10),
+                    detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+                    detailLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 210),
                     detailLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
                 ])
             }
@@ -524,20 +995,31 @@ struct SQLTextEditor: NSViewRepresentable {
                 fatalError("init(coder:) has not been implemented")
             }
 
-            func configure(with item: SQLCompletionItem, monoFont: NSFont, badgeFont: NSFont, detailFont: NSFont) {
-                badgeLabel.stringValue = item.kind.badgeText
-                badgeLabel.font = badgeFont
-                badgeTint = switch item.kind {
-                case .keyword: .systemBlue
-                case .function: .systemPurple
-                case .table: .systemGreen
-                case .view: .systemTeal
-                case .column: .systemOrange
-                case .database: .systemIndigo
+            func configure(
+                with item: SQLCompletionItem,
+                query: String,
+                monoFont: NSFont,
+                monoBoldFont: NSFont,
+                detailFont: NSFont
+            ) {
+                let (symbolName, tint): (String, NSColor) = switch item.kind {
+                case .keyword: ("textformat", .systemBlue)
+                case .function: ("function", .systemPurple)
+                case .table: ("tablecells", .systemGreen)
+                case .view: ("eye", .systemTeal)
+                case .column: ("list.bullet", .systemOrange)
+                case .database: ("cylinder", .systemIndigo)
                 }
 
-                titleLabel.stringValue = item.text
-                titleLabel.font = monoFont
+                currentText = item.text
+                currentQuery = query
+                currentTint = tint
+                currentMonoFont = monoFont
+                currentMonoBoldFont = monoBoldFont
+
+                let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(config)
 
                 detailLabel.stringValue = item.detail ?? item.kind.defaultDetail
                 detailLabel.font = detailFont
@@ -546,17 +1028,48 @@ struct SQLTextEditor: NSViewRepresentable {
             }
 
             private func applyHighlightStyle() {
-                if backgroundStyle == .emphasized {
-                    badgeLabel.textColor = .white
-                    badgeLabel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
-                    titleLabel.textColor = .white
-                    detailLabel.textColor = NSColor.white.withAlphaComponent(0.85)
+                let isEmphasized = (backgroundStyle == .emphasized)
+
+                if isEmphasized {
+                    iconContainer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                    iconView.contentTintColor = .white
+                    detailLabel.textColor = NSColor.white.withAlphaComponent(0.84)
                 } else {
-                    badgeLabel.textColor = badgeTint
-                    badgeLabel.layer?.backgroundColor = badgeTint.withAlphaComponent(0.16).cgColor
-                    titleLabel.textColor = .labelColor
+                    iconContainer.layer?.backgroundColor = currentTint.withAlphaComponent(0.14).cgColor
+                    iconView.contentTintColor = currentTint
                     detailLabel.textColor = .secondaryLabelColor
                 }
+
+                let baseColor: NSColor = isEmphasized ? .white : .labelColor
+                let attr = NSMutableAttributedString(
+                    string: currentText,
+                    attributes: [
+                        .font: currentMonoFont,
+                        .foregroundColor: baseColor,
+                    ]
+                )
+
+                let trimmedQuery = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedQuery.isEmpty {
+                    let nsText = currentText as NSString
+                    let matchRange = nsText.range(of: trimmedQuery, options: [.caseInsensitive])
+                    if matchRange.location != NSNotFound {
+                        if isEmphasized {
+                            attr.addAttributes([
+                                .font: currentMonoBoldFont,
+                                .foregroundColor: NSColor.white,
+                                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                .underlineColor: NSColor.white.withAlphaComponent(0.6),
+                            ], range: matchRange)
+                        } else {
+                            attr.addAttributes([
+                                .font: currentMonoBoldFont,
+                                .foregroundColor: NSColor.controlAccentColor,
+                            ], range: matchRange)
+                        }
+                    }
+                }
+                titleLabel.attributedStringValue = attr
             }
         }
     }
@@ -572,6 +1085,7 @@ struct SQLTextEditor: NSViewRepresentable {
         private let popup = SQLCompletionPopupController()
         private var currentReplacementRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private var pendingDotQualifier: String?
+        private var pendingReferencedTables: Set<String> = []
         private var isProgrammaticEdit = false
 
         var isCompletionVisible: Bool {
@@ -606,15 +1120,46 @@ struct SQLTextEditor: NSViewRepresentable {
             "DATABASE", "SCHEMA", "COMMENT", "WITH", "RETURNING", "ON CONFLICT",
         ]
 
-        private static let sqlFunctions: [String] = [
-            "COUNT()", "SUM()", "AVG()", "MIN()", "MAX()", "COALESCE()", "NOW()",
-            "CURRENT_TIMESTAMP", "CONCAT()", "SUBSTRING()", "TRIM()", "LOWER()",
-            "UPPER()", "LENGTH()", "DATE_FORMAT()", "CAST()", "ROUND()", "IFNULL()",
+        private static let sqlFunctions: [(name: String, desc: String)] = [
+            ("ABS()", "返回绝对值"),
+            ("AVG()", "聚合平均值"),
+            ("CAST()", "类型转换"),
+            ("CEIL()", "向上取整"),
+            ("COALESCE()", "返回首个非空值"),
+            ("CONCAT()", "拼接字符串"),
+            ("CONCAT_WS()", "带分隔符拼接"),
+            ("COUNT()", "统计行数"),
+            ("CURDATE()", "当前日期"),
+            ("CURRENT_TIMESTAMP", "当前时间戳"),
+            ("DATE()", "提取日期"),
+            ("DATE_ADD()", "日期加法"),
+            ("DATE_FORMAT()", "格式化日期"),
+            ("DATE_SUB()", "日期减法"),
+            ("DATEDIFF()", "日期差值"),
+            ("FLOOR()", "向下取整"),
+            ("GROUP_CONCAT()", "分组拼接字符串"),
+            ("IF()", "条件表达式"),
+            ("IFNULL()", "空值替换"),
+            ("JSON_EXTRACT()", "提取 JSON 字段"),
+            ("LEFT()", "左侧截取"),
+            ("LENGTH()", "字符串长度"),
+            ("LOWER()", "转小写"),
+            ("MAX()", "最大值"),
+            ("MD5()", "MD5 哈希"),
+            ("MIN()", "最小值"),
+            ("NOW()", "当前日期时间"),
+            ("REPLACE()", "字符串替换"),
+            ("RIGHT()", "右侧截取"),
+            ("ROUND()", "四舍五入"),
+            ("SUBSTRING()", "截取子串"),
+            ("SUM()", "求和"),
+            ("TRIM()", "去除首尾空格"),
+            ("UPPER()", "转大写"),
         ]
 
         private static let builtInCompletionItems: [SQLCompletionItem] = {
             let kws = sqlKeywords.map { SQLCompletionItem(text: $0, kind: .keyword, detail: "关键字") }
-            let fns = sqlFunctions.map { SQLCompletionItem(text: $0, kind: .function, detail: "函数") }
+            let fns = sqlFunctions.map { SQLCompletionItem(text: $0.name, kind: .function, detail: $0.desc) }
             return kws + fns
         }()
 
@@ -630,6 +1175,15 @@ struct SQLTextEditor: NSViewRepresentable {
         private static let blockCommentRegex = try? NSRegularExpression(pattern: "/\\*[\\s\\S]*?\\*/", options: [])
         private static let dotRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_`\"]+)\\.([A-Za-z0-9_]*)$", options: [])
         private static let wordRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_]+)$", options: [])
+        private static let tableRefRegex = try? NSRegularExpression(
+            pattern: #"\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?"#,
+            options: [.caseInsensitive]
+        )
+        private static let aliasStopWords: Set<String> = [
+            "WHERE", "ON", "SET", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
+            "JOIN", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "VALUES",
+            "SELECT", "AND", "OR", "AS", "INTO", "FROM", "USING", "FORCE", "USE", "IGNORE"
+        ]
 
         init(_ parent: SQLTextEditor) {
             self.parent = parent
@@ -696,17 +1250,167 @@ struct SQLTextEditor: NSViewRepresentable {
             parent.text = textView.string
             applySQLHighlighting(to: textView)
             gutterView?.needsDisplay = true
+            parent.controller?.updateSelection(from: textView)
+            parent.onSelectionChange?(parent.controller?.selectedText ?? "")
+            if parent.controller?.isFindBarVisible == true {
+                parent.controller?.recomputeMatches(selectNearest: false)
+            }
 
             if !isProgrammaticEdit {
                 updateCompletion(for: textView, force: false)
             }
         }
 
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            parent.controller?.updateSelection(from: textView)
+            parent.onSelectionChange?(parent.controller?.selectedText ?? "")
+        }
+
+        private enum PositionalTriggerKind {
+            case table
+            case columnAndFunction
+        }
+
+        private static let tableTriggerKeywords: Set<String> = [
+            "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE", "DESC", "TRUNCATE"
+        ]
+        private static let columnTriggerKeywords: Set<String> = [
+            "SELECT", "DISTINCT", "WHERE", "AND", "OR", "ON", "SET", "BY", "HAVING"
+        ]
+
         func refreshCompletionIfPending(for textView: NSTextView) {
-            guard let qualifier = pendingDotQualifier else { return }
-            if parent.columnsByTable[qualifier.lowercased()] != nil {
+            if let qualifier = pendingDotQualifier,
+               parent.columnsByTable[qualifier.lowercased()] != nil {
                 updateCompletion(for: textView, force: true)
+                return
             }
+            if !pendingReferencedTables.isEmpty {
+                let loaded = pendingReferencedTables.filter { parent.columnsByTable[$0] != nil }
+                if !loaded.isEmpty {
+                    pendingReferencedTables.subtract(loaded)
+                    updateCompletion(for: textView, force: false)
+                }
+            }
+        }
+
+        private func isSuppressedContext(prefix: String) -> Bool {
+            var inSingleQuote = false
+            var inBlockComment = false
+            var inLineComment = false
+            let chars = Array(prefix)
+            var i = 0
+            while i < chars.count {
+                let ch = chars[i]
+                let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+                if inLineComment {
+                    if ch == "\n" { inLineComment = false }
+                } else if inBlockComment {
+                    if ch == "*" && next == "/" {
+                        inBlockComment = false
+                        i += 1
+                    }
+                } else if inSingleQuote {
+                    if ch == "'" {
+                        if next == "'" {
+                            i += 1
+                        } else {
+                            inSingleQuote = false
+                        }
+                    }
+                } else {
+                    if ch == "'" {
+                        inSingleQuote = true
+                    } else if ch == "-" && next == "-" {
+                        inLineComment = true
+                        i += 1
+                    } else if ch == "/" && next == "*" {
+                        inBlockComment = true
+                        i += 1
+                    }
+                }
+                i += 1
+            }
+            return inSingleQuote || inBlockComment || inLineComment
+        }
+
+        private func detectPositionalTrigger(
+            fullSQL: NSString,
+            cursor: Int,
+            prefix: String,
+            referencedTables: [String]
+        ) -> PositionalTriggerKind? {
+            guard let prevChar = prefix.last, prevChar.isWhitespace else { return nil }
+            // DBX 规则：光标紧邻下一个标识符字符前插入空格（排版缩进），不弹出联想
+            if cursor < fullSQL.length {
+                let nextUnit = fullSQL.character(at: cursor)
+                if let scalar = UnicodeScalar(nextUnit) {
+                    let nextChar = Character(scalar)
+                    if nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "`" || nextChar == "\"" {
+                        return nil
+                    }
+                }
+            }
+
+            let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+
+            let words = trimmed
+                .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "();")))
+                .filter { !$0.isEmpty }
+            let lastToken = words.last?.uppercased() ?? ""
+
+            if Self.tableTriggerKeywords.contains(lastToken) {
+                return .table
+            }
+            if Self.columnTriggerKeywords.contains(lastToken) {
+                if lastToken == "SELECT" || lastToken == "DISTINCT" {
+                    return referencedTables.isEmpty ? nil : .columnAndFunction
+                }
+                return .columnAndFunction
+            }
+            if trimmed.hasSuffix(","), !referencedTables.isEmpty {
+                return .columnAndFunction
+            }
+            return nil
+        }
+
+        private func columnDetail(table: String, col: ColumnMetadata) -> String {
+            if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+                return comment
+            }
+            return table
+        }
+
+        private func parseTableReferences(in sql: String) -> (aliasToTable: [String: String], tables: [String]) {
+            guard let regex = Self.tableRefRegex else { return ([:], []) }
+            let nsSQL = sql as NSString
+            let fullRange = NSRange(location: 0, length: nsSQL.length)
+            var aliasToTable: [String: String] = [:]
+            var tables: [String] = []
+            var seenTables = Set<String>()
+
+            for match in regex.matches(in: sql, range: fullRange) {
+                guard match.numberOfRanges >= 2, match.range(at: 1).location != NSNotFound else { continue }
+                let rawTable = nsSQL.substring(with: match.range(at: 1))
+                let table = rawTable.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                let tableKey = table.lowercased()
+                guard !tableKey.isEmpty, !Self.aliasStopWords.contains(table.uppercased()) else { continue }
+
+                if seenTables.insert(tableKey).inserted {
+                    tables.append(table)
+                }
+                aliasToTable[tableKey] = table
+
+                if match.numberOfRanges >= 3, match.range(at: 2).location != NSNotFound {
+                    let rawAlias = nsSQL.substring(with: match.range(at: 2))
+                    let alias = rawAlias.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                    if !alias.isEmpty && !Self.aliasStopWords.contains(alias.uppercased()) {
+                        aliasToTable[alias.lowercased()] = table
+                    }
+                }
+            }
+            return (aliasToTable, tables)
         }
 
         func updateCompletion(for textView: NSTextView, force: Bool) {
@@ -721,39 +1425,68 @@ struct SQLTextEditor: NSViewRepresentable {
                 return
             }
 
-            let nsString = textView.string as NSString
+            let fullSQL = textView.string
+            let nsString = fullSQL as NSString
             let cursor = min(selected.location, nsString.length)
             let prefix = nsString.substring(to: cursor)
+
+            if isSuppressedContext(prefix: prefix) {
+                dismissCompletion()
+                return
+            }
+
+            let (aliasToTable, referencedTables) = parseTableReferences(in: fullSQL)
+
+            // 主动预加载当前 SQL 中引用到的表字段，保证 WHERE / SELECT / 别名点号补全立即可用
+            for tbl in referencedTables {
+                let key = tbl.lowercased()
+                if parent.columnsByTable[key] == nil && !pendingReferencedTables.contains(key) {
+                    pendingReferencedTables.insert(key)
+                    parent.onRequestTableColumns?(tbl)
+                }
+            }
+
             let prefixNS = prefix as NSString
             let prefixRange = NSRange(location: 0, length: prefixNS.length)
 
             var candidates: [SQLCompletionItem] = []
             var partial = ""
             var replaceRange = NSRange(location: cursor, length: 0)
+            var allowEmptyQuery = force
 
-            // 1. Dot-triggered completion (`table.` or `db.`)
+            // 1. Dot-triggered completion (`t.`, `table.` or `db.`)
             if let dotRegex = Self.dotRegex,
                let match = dotRegex.firstMatch(in: prefix, range: prefixRange),
                match.numberOfRanges >= 3 {
+                allowEmptyQuery = true
                 let rawQualifier = prefixNS.substring(with: match.range(at: 1))
                 let qualifier = rawQualifier.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                let qualifierKey = qualifier.lowercased()
                 let partialRange = match.range(at: 2)
                 partial = prefixNS.substring(with: partialRange)
                 replaceRange = partialRange
 
-                if let cols = parent.columnsByTable[qualifier.lowercased()] {
+                let resolvedTable = aliasToTable[qualifierKey] ?? qualifier
+                let isKnownTableOrAlias = aliasToTable[qualifierKey] != nil
+                    || parent.completionItems.contains { ($0.kind == .table || $0.kind == .view) && $0.text.caseInsensitiveCompare(resolvedTable) == .orderedSame }
+                let isKnownDatabase = parent.completionItems.contains { $0.kind == .database && $0.text.caseInsensitiveCompare(qualifier) == .orderedSame }
+                    || qualifierKey == "public"
+
+                if let cols = parent.columnsByTable[resolvedTable.lowercased()], !cols.isEmpty {
                     pendingDotQualifier = nil
-                    candidates = cols.map {
-                        SQLCompletionItem(text: $0.name, kind: .column, detail: $0.dataType)
+                    candidates = cols.map { col in
+                        SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: resolvedTable, col: col))
                     }
-                } else {
-                    pendingDotQualifier = qualifier
-                    parent.onRequestTableColumns?(qualifier)
+                } else if isKnownTableOrAlias || !isKnownDatabase {
+                    pendingDotQualifier = resolvedTable
+                    parent.onRequestTableColumns?(resolvedTable)
                 }
 
-                // Also offer tables/views if qualifier looks like database/schema
-                let tableMatches = parent.completionItems.filter { $0.kind == .table || $0.kind == .view }
-                candidates.append(contentsOf: tableMatches)
+                // 仅当限定符像库名/Schema（而非已知表别名）时才补充表/视图候选
+                if isKnownDatabase && !isKnownTableOrAlias {
+                    let tableMatches = parent.completionItems.filter { $0.kind == .table || $0.kind == .view }
+                    candidates.append(contentsOf: tableMatches)
+                }
             } else if let wordRegex = Self.wordRegex,
                       let match = wordRegex.firstMatch(in: prefix, range: prefixRange),
                       match.numberOfRanges >= 2 {
@@ -761,23 +1494,69 @@ struct SQLTextEditor: NSViewRepresentable {
                 let wordRange = match.range(at: 1)
                 partial = prefixNS.substring(with: wordRange)
                 replaceRange = wordRange
-                candidates = rankedContextCandidates(beforeTokenOffset: wordRange.location, in: prefix)
-            } else if force {
+                candidates = rankedContextCandidates(
+                    beforeTokenOffset: wordRange.location,
+                    in: prefix,
+                    referencedTables: referencedTables
+                )
+            } else if let positional = detectPositionalTrigger(
+                fullSQL: nsString,
+                cursor: cursor,
+                prefix: prefix,
+                referencedTables: referencedTables
+            ) {
+                // 2. DBX 风格：关键字后打空格自动触发（FROM -> 表名，WHERE/AND/OR/ON/SET/BY -> 字段 + 函数）
                 pendingDotQualifier = nil
+                allowEmptyQuery = true
                 partial = ""
                 replaceRange = NSRange(location: cursor, length: 0)
-                candidates = rankedContextCandidates(beforeTokenOffset: cursor, in: prefix)
+                switch positional {
+                case .table:
+                    let tables = parent.completionItems
+                        .filter { $0.kind == .table || $0.kind == .view }
+                        .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
+                    let dbs = parent.completionItems
+                        .filter { $0.kind == .database }
+                        .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
+                    candidates = tables + dbs
+
+                case .columnAndFunction:
+                    var refCols: [SQLCompletionItem] = []
+                    for tbl in referencedTables {
+                        if let cols = parent.columnsByTable[tbl.lowercased()] {
+                            for col in cols {
+                                refCols.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
+                            }
+                        }
+                    }
+                    let functions = Self.builtInCompletionItems.filter { $0.kind == .function }
+                    candidates = refCols + functions
+                }
+            } else if force {
+                pendingDotQualifier = nil
+                allowEmptyQuery = true
+                partial = ""
+                replaceRange = NSRange(location: cursor, length: 0)
+                candidates = rankedContextCandidates(
+                    beforeTokenOffset: cursor,
+                    in: prefix,
+                    referencedTables: referencedTables
+                )
             } else {
                 dismissCompletion()
                 return
             }
 
-            let filtered = filterAndDeduplicate(candidates: candidates, partial: partial, force: force)
+            let filtered = filterAndDeduplicate(
+                candidates: candidates,
+                partial: partial,
+                allowEmptyQuery: allowEmptyQuery
+            )
             if filtered.isEmpty {
                 popup.hide()
                 return
             }
-            if !force && filtered.count == 1 && filtered[0].text.caseInsensitiveCompare(partial) == .orderedSame {
+            if !allowEmptyQuery && filtered.count == 1 && filtered[0].text.caseInsensitiveCompare(partial) == .orderedSame {
                 popup.hide()
                 return
             }
@@ -785,10 +1564,14 @@ struct SQLTextEditor: NSViewRepresentable {
             currentReplacementRange = replaceRange
             let anchorLoc = replaceRange.location
             let caretScreenRect = textView.firstRect(forCharacterRange: NSRange(location: anchorLoc, length: 0), actualRange: nil)
-            popup.show(items: filtered, near: caretScreenRect, parentWindow: textView.window)
+            popup.show(items: filtered, query: partial, near: caretScreenRect, parentWindow: textView.window)
         }
 
-        private func rankedContextCandidates(beforeTokenOffset offset: Int, in prefix: String) -> [SQLCompletionItem] {
+        private func rankedContextCandidates(
+            beforeTokenOffset offset: Int,
+            in prefix: String,
+            referencedTables: [String]
+        ) -> [SQLCompletionItem] {
             let before = (prefix as NSString).substring(to: max(0, offset))
             let prevWord = before
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -796,30 +1579,49 @@ struct SQLTextEditor: NSViewRepresentable {
                 .last?
                 .uppercased() ?? ""
 
-            let tableContextKeywords: Set<String> = ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE", "DESC", "TRUNCATE"]
-            let columnContextKeywords: Set<String> = ["SELECT", "WHERE", "AND", "OR", "ON", "SET", "BY", "HAVING", "ORDER", "GROUP"]
+            let isTableContext = Self.tableTriggerKeywords.contains(prevWord)
+            let isColumnContext = Self.columnTriggerKeywords.contains(prevWord)
 
             let priorityOrder: [SQLCompletionKind]
-            if tableContextKeywords.contains(prevWord) {
+            if isTableContext {
                 priorityOrder = [.table, .view, .database, .keyword, .column, .function]
-            } else if columnContextKeywords.contains(prevWord) {
+            } else if isColumnContext {
                 priorityOrder = [.column, .function, .table, .view, .keyword, .database]
             } else {
-                priorityOrder = [.keyword, .table, .view, .column, .function, .database]
+                priorityOrder = [.column, .keyword, .table, .view, .function, .database]
+            }
+
+            // 当前 SQL 中引用的表字段优先排在最前
+            var referencedColumnItems: [SQLCompletionItem] = []
+            for tbl in referencedTables {
+                if let cols = parent.columnsByTable[tbl.lowercased()] {
+                    for col in cols {
+                        referencedColumnItems.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
+                    }
+                }
             }
 
             let all = parent.completionItems + Self.builtInCompletionItems
-            return all.sorted { lhs, rhs in
+            let sortedRest = all.sorted { lhs, rhs in
                 let lRank = priorityOrder.firstIndex(of: lhs.kind) ?? 99
                 let rRank = priorityOrder.firstIndex(of: rhs.kind) ?? 99
                 if lRank != rRank { return lRank < rRank }
                 return lhs.text.localizedCaseInsensitiveCompare(rhs.text) == .orderedAscending
             }
+
+            if isTableContext {
+                return sortedRest + referencedColumnItems
+            }
+            return referencedColumnItems + sortedRest
         }
 
-        private func filterAndDeduplicate(candidates: [SQLCompletionItem], partial: String, force: Bool) -> [SQLCompletionItem] {
+        private func filterAndDeduplicate(
+            candidates: [SQLCompletionItem],
+            partial: String,
+            allowEmptyQuery: Bool
+        ) -> [SQLCompletionItem] {
             let query = partial.lowercased()
-            if query.isEmpty && !force && pendingDotQualifier == nil {
+            if query.isEmpty && !allowEmptyQuery && pendingDotQualifier == nil {
                 return []
             }
 
@@ -841,7 +1643,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
 
-            return Array((prefixMatches + containsMatches).prefix(30))
+            return Array((prefixMatches + containsMatches).prefix(60))
         }
 
         func applySQLHighlighting(to textView: NSTextView) {

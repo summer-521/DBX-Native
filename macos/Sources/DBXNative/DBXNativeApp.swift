@@ -50,16 +50,41 @@ struct DBXNativeApp: App {
                 .disabled(appState.activeProfile?.engine.isSQL != true)
             }
             CommandMenu("查询") {
-                Button("执行 SQL") {
-                    Task { await appState.runCurrentSQL() }
+                Button("执行选中 / 当前 SQL") {
+                    let sel = appState.activeEditorSelectedSQL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await appState.runCurrentSQL(overrideSQL: sel.isEmpty ? nil : sel) }
                 }
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(appState.activeProfile?.engine.isSQL != true)
 
-                Button("执行 EXPLAIN 计划") {
-                    Task { await appState.runExplainSQL() }
+                Button("执行全部 SQL") {
+                    Task { await appState.runCurrentSQL(overrideSQL: nil) }
                 }
+                .keyboardShortcut(.return, modifiers: [.shift, .command])
                 .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil)
+
+                Button("执行 EXPLAIN 计划") {
+                    let sel = appState.activeEditorSelectedSQL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await appState.runExplainSQL(overrideSQL: sel.isEmpty ? nil : sel) }
+                }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil)
+
+                Divider()
+
+                Button("查找…") {
+                    appState.requestOpenFindBar(showReplace: false)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+
+                Button("查找并替换…") {
+                    appState.requestOpenFindBar(showReplace: true)
+                }
+                .keyboardShortcut("f", modifiers: [.option, .command])
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+
+                Divider()
 
                 Button("保存 SQL 到文件…") {
                     appState.saveCurrentSQLToFile()

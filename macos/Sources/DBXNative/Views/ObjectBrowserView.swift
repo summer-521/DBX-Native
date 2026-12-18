@@ -191,36 +191,37 @@ struct ObjectBrowserView: View {
     }
 
     private var toolbarBar: some View {
-        HStack(spacing: 8) {
+        let barFont = Font.system(size: 11.5, weight: .medium)
+        return HStack(spacing: 8) {
             if let db = appState.selectedDatabase {
                 let scopeText = appState.selectedSchema.map { "\(db).\($0)" } ?? db
                 Text(scopeText)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .frame(height: 25)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
             }
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                 TextField("搜索表、视图、函数、触发器或存储过程…", text: $appState.objectSearchText)
                     .textFieldStyle(.plain)
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                 if !appState.objectSearchText.isEmpty {
                     Button {
                         appState.objectSearchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: 420, minHeight: 24, maxHeight: 24)
+            .frame(maxWidth: 420, minHeight: 25, maxHeight: 25)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
 
@@ -234,10 +235,11 @@ struct ObjectBrowserView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .font(barFont)
             }
 
             Text("\(appState.objectBrowserFilter.title) \(filteredObjects.count)")
-                .font(.caption.monospacedDigit())
+                .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(.secondary)
 
             Button {
@@ -256,6 +258,7 @@ struct ObjectBrowserView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .font(barFont)
             .help("刷新对象列表")
 
             Button {
@@ -268,10 +271,11 @@ struct ObjectBrowserView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .font(barFont)
             .disabled(appState.selectedObjectID == nil)
         }
         .padding(.horizontal, 12)
-        .frame(height: 38)
+        .padding(.vertical, 6)
         .background(.bar)
     }
 

@@ -43,6 +43,7 @@ extension AppState {
         activeTabID = tabID
         activeDesignerID = nil
         showingObjectBrowser = false
+        activeEditorSelectedSQL = ""
         guard let tab = activeTab else { return }
         selectedProfileID = tab.connectionID
         selectedDatabase = tab.database
@@ -293,6 +294,123 @@ extension AppState {
         statusMessage = "已刷新表结构与索引"
     }
 
+    // MARK: - 编辑器连接 / 数据库 / Schema 切换 & 多结果集切换
+
+    func switchTabConnection(tabID: UUID, toConnectionID: String) async {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }),
+              let targetProfile = profile(for: toConnectionID),
+              targetProfile.engine.isSQL
+        else { return }
+
+        sqlTabs[idx].connectionID = toConnectionID
+        sqlTabs[idx].database = nil
+        sqlTabs[idx].schema = nil
+
+        if activeTabID == tabID {
+            selectedProfileID = toConnectionID
+            selectedDatabase = nil
+            selectedSchema = nil
+        }
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            if !connectedIDs.contains(toConnectionID) {
+                let password = KeychainService.loadPassword(account: targetProfile.id)
+                let sshPass = KeychainService.loadPassword(account: "\(targetProfile.id)::ssh")
+                let sshPhrase = KeychainService.loadPassword(account: "\(targetProfile.id)::ssh_passphrase")
+                _ = try await backend.connect(
+                    profile: targetProfile,
+                    password: password,
+                    sshPassword: sshPass.isEmpty ? nil : sshPass,
+                    sshPassphrase: sshPhrase.isEmpty ? nil : sshPhrase
+                )
+                connectedIDs.insert(toConnectionID)
+            }
+
+            if (databasesByConnection[toConnectionID] ?? []).isEmpty {
+                let dbs = try await backend.listDatabases(connectionId: toConnectionID)
+                databasesByConnection[toConnectionID] = dbs
+            }
+
+            let dbs = databasesByConnection[toConnectionID] ?? []
+            let defDB = targetProfile.database.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !defDB.isEmpty, dbs.contains(where: { $0.name == defDB }) {
+                await switchTabDatabase(tabID: tabID, toDatabase: defDB)
+            } else {
+                statusMessage = "已切换连接至「\(targetProfile.name)」，请选择数据库"
+            }
+        } catch {
+            let formatted = formatError(error)
+            errorMessage = formatted
+            statusMessage = "切换连接失败"
+        }
+    }
+
+    func switchTabDatabase(tabID: UUID, toDatabase: String) async {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let connID = sqlTabs[idx].connectionID
+        sqlTabs[idx].database = toDatabase
+
+        if isPostgreSQL(connectionID: connID) {
+            await loadDatabaseSchemas(connectionID: connID, database: toDatabase)
+            let schs = schemasByDatabase[databaseKey(connectionID: connID, database: toDatabase)] ?? []
+            let nextSchema = schs.contains("public") ? "public" : (schs.first ?? "public")
+            if let currentIdx = sqlTabs.firstIndex(where: { $0.id == tabID }) {
+                sqlTabs[currentIdx].schema = nextSchema
+            }
+            await loadDatabaseObjects(connectionID: connID, database: toDatabase, schema: nextSchema)
+            if activeTabID == tabID {
+                selectedProfileID = connID
+                selectedDatabase = toDatabase
+                selectedSchema = nextSchema
+            }
+            statusMessage = "已切换上下文至 \(toDatabase).\(nextSchema)"
+        } else {
+            sqlTabs[idx].schema = nil
+            await loadDatabaseObjects(connectionID: connID, database: toDatabase, schema: nil)
+            if activeTabID == tabID {
+                selectedProfileID = connID
+                selectedDatabase = toDatabase
+                selectedSchema = nil
+            }
+            statusMessage = "已切换数据库至 \(toDatabase)"
+        }
+    }
+
+    func switchTabSchema(tabID: UUID, toSchema: String) async {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }),
+              let db = sqlTabs[idx].database
+        else { return }
+        let connID = sqlTabs[idx].connectionID
+        sqlTabs[idx].schema = toSchema
+        await loadDatabaseObjects(connectionID: connID, database: db, schema: toSchema)
+        if activeTabID == tabID {
+            selectedProfileID = connID
+            selectedDatabase = db
+            selectedSchema = toSchema
+        }
+        statusMessage = "已切换 Schema 至 \(db).\(toSchema)"
+    }
+
+    func selectResultSet(index: Int) {
+        guard let idx = activeTabIndex,
+              index >= 0,
+              index < sqlTabs[idx].resultSets.count
+        else { return }
+        sqlTabs[idx].activeResultIndex = index
+        sqlTabs[idx].result = sqlTabs[idx].resultSets[index].result
+        sqlTabs[idx].selectedRowIndex = sqlTabs[idx].result?.rows.isEmpty == false ? 0 : nil
+        sqlTabs[idx].pendingEdits = [:]
+    }
+
+    func requestOpenFindBar(showReplace: Bool) {
+        findBarShowReplace = showReplace
+        findBarTriggerToken &+= 1
+    }
+
     // MARK: - SQL 格式化、文件读写、EXPLAIN、执行与高危拦截
 
     func formatCurrentSQL() {
@@ -346,10 +464,13 @@ extension AppState {
         }
     }
 
-    func runExplainSQL() async {
+    func runExplainSQL(overrideSQL: String? = nil) async {
         guard let idx = activeTabIndex else { return }
         let tab = sqlTabs[idx]
-        let trimmed = tab.sqlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = (overrideSQL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? overrideSQL!
+            : tab.sqlText
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let stmts = backend.splitSQLStatements(engine: engine(for: tab.connectionID), sql: trimmed)
         let firstStmt = stmts.first ?? trimmed
@@ -395,11 +516,12 @@ extension AppState {
         let execList = statements.isEmpty ? [trimmed] : statements
 
         do {
+            var collectedResults: [NamedQueryResult] = []
             var lastResult: QueryResultSet?
             var totalAffected: UInt64 = 0
             var totalTimeMs: UInt64 = 0
 
-            for stmt in execList {
+            for (stmtIdx, stmt) in execList.enumerated() {
                 let res = try await backend.executeSQL(
                     connectionId: connID,
                     sql: stmt,
@@ -409,6 +531,13 @@ extension AppState {
                 totalAffected += res.affectedRows
                 totalTimeMs += res.executionTimeMs
                 lastResult = res
+                collectedResults.append(
+                    NamedQueryResult(
+                        title: "结果 \(stmtIdx + 1)",
+                        sql: stmt,
+                        result: res
+                    )
+                )
             }
 
             if let finalRes = lastResult {
@@ -426,18 +555,23 @@ extension AppState {
                 }
 
                 if let idx = targetIdx, idx < sqlTabs.count {
-                    sqlTabs[idx].result = combinedResult
+                    // 多条语句时，优先展示第一条带结果集的查询（或最后一条）
+                    let preferredIndex = collectedResults.firstIndex(where: { !$0.result.columns.isEmpty }) ?? max(0, collectedResults.count - 1)
+                    let displayResult = execList.count > 1
+                        ? (collectedResults.indices.contains(preferredIndex) ? collectedResults[preferredIndex].result : combinedResult)
+                        : combinedResult
+                    sqlTabs[idx].resultSets = execList.count > 1 ? collectedResults : []
+                    sqlTabs[idx].activeResultIndex = execList.count > 1 ? preferredIndex : 0
+                    sqlTabs[idx].result = displayResult
                     sqlTabs[idx].pendingEdits = [:]
-                    sqlTabs[idx].selectedRowIndex = combinedResult.rows.isEmpty ? nil : 0
+                    sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
                     let msg: String
                     if execList.count > 1 {
-                        msg = combinedResult.columns.isEmpty
-                            ? "已执行 \(execList.count) 条语句 · 影响 \(totalAffected) 行 · \(totalTimeMs) ms"
-                            : "已执行 \(execList.count) 条语句 · 最后结果 \(combinedResult.rows.count) 行 · \(totalTimeMs) ms"
+                        msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms"
                     } else {
-                        msg = combinedResult.columns.isEmpty
-                            ? "执行成功 · 影响 \(combinedResult.affectedRows) 行 · \(combinedResult.executionTimeMs) ms"
-                            : "共 \(combinedResult.rows.count) 行 · 耗时 \(combinedResult.executionTimeMs) ms"
+                        msg = displayResult.columns.isEmpty
+                            ? "执行成功 · 影响 \(displayResult.affectedRows) 行 · \(displayResult.executionTimeMs) ms"
+                            : "共 \(displayResult.rows.count) 行 · 耗时 \(displayResult.executionTimeMs) ms"
                     }
                     sqlTabs[idx].statusMessage = msg
                     statusMessage = msg
@@ -473,6 +607,8 @@ extension AppState {
             if let idx = targetIdx, idx < sqlTabs.count {
                 if sqlTabs[idx].tableName == nil {
                     sqlTabs[idx].result = nil
+                    sqlTabs[idx].resultSets = []
+                    sqlTabs[idx].activeResultIndex = 0
                     sqlTabs[idx].pendingEdits = [:]
                     sqlTabs[idx].selectedRowIndex = nil
                 }

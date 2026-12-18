@@ -287,6 +287,13 @@ struct QueryResultSet: Sendable {
     let executionTimeMs: UInt64
 }
 
+struct NamedQueryResult: Identifiable, Sendable {
+    let id: UUID = UUID()
+    let title: String
+    let sql: String
+    var result: QueryResultSet
+}
+
 struct CellCoordinate: Hashable, Sendable {
     let row: Int
     let col: Int
@@ -301,6 +308,8 @@ struct SQLWorkspaceTab: Identifiable {
     var tableName: String?
     var sqlText: String
     var result: QueryResultSet?
+    var resultSets: [NamedQueryResult] = []
+    var activeResultIndex: Int = 0
     var columns: [ColumnMetadata] = []
     var selectedRowIndex: Int?
     var pendingEdits: [CellCoordinate: String?] = [:]

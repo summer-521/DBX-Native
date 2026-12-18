@@ -20,6 +20,9 @@ struct ContentView: View {
     @State private var showCreateGroupSheet: Bool = false
     @State private var renamingGroup: ConnectionGroup? = nil
     @State private var groupNameInput: String = ""
+    @State private var editorController = SQLEditorController()
+    @State private var dropTargetConnectionID: String? = nil
+    @State private var dropTargetGroupID: String? = nil
 
     private var windowTitle: String {
         appState.activeProfile?.name ?? "DBX Native"
@@ -64,13 +67,14 @@ struct ContentView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 if appState.activeProfile?.engine.isSQL == true {
                     Button {
-                        Task { await appState.runCurrentSQL() }
+                        let override = editorController.hasSelection ? editorController.selectedText : nil
+                        Task { await appState.runCurrentSQL(overrideSQL: override) }
                     } label: {
-                        Label("执行", systemImage: "play.fill")
+                        Label(editorController.hasSelection ? "执行选中" : "执行", systemImage: "play.fill")
                     }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(appState.isBusy || appState.activeTab == nil)
-                    .help("执行当前 SQL (⌘↩)")
+                    .help(editorController.hasSelection ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
 
                     Button {
                         showExportPopover.toggle()
@@ -379,6 +383,32 @@ struct ContentView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.accentColor, lineWidth: dropTargetGroupID == group.id ? 1.5 : 0)
+            )
+            .draggable("dbx-group::\(group.id)")
+            .dropDestination(for: String.self) { items, _ in
+                guard let payload = items.first else { return false }
+                if payload.hasPrefix("dbx-conn::") {
+                    let connID = String(payload.dropFirst("dbx-conn::".count))
+                    if let profile = appState.profile(for: connID) {
+                        appState.moveConnection(profile, toGroupID: group.id)
+                        return true
+                    }
+                } else if payload.hasPrefix("dbx-group::") {
+                    let srcGroupID = String(payload.dropFirst("dbx-group::".count))
+                    appState.reorderGroup(sourceID: srcGroupID, targetID: group.id)
+                    return true
+                }
+                return false
+            } isTargeted: { targeted in
+                if targeted {
+                    dropTargetGroupID = group.id
+                } else if dropTargetGroupID == group.id {
+                    dropTargetGroupID = nil
+                }
+            }
             .contextMenu {
                 Button("新建连接…") {
                     appState.beginCreateConnection(inGroupID: group.id)
@@ -454,6 +484,27 @@ struct ContentView: View {
                             .fill(selected ? Color.white : Color.green)
                             .frame(width: 5.5, height: 5.5)
                     }
+                }
+            }
+            .overlay(alignment: .top) {
+                if dropTargetConnectionID == profile.id {
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(height: 2)
+                        .padding(.horizontal, 6)
+                }
+            }
+            .draggable("dbx-conn::\(profile.id)")
+            .dropDestination(for: String.self) { items, _ in
+                guard let payload = items.first, payload.hasPrefix("dbx-conn::") else { return false }
+                let sourceID = String(payload.dropFirst("dbx-conn::".count))
+                appState.reorderConnection(sourceID: sourceID, targetID: profile.id)
+                return true
+            } isTargeted: { targeted in
+                if targeted {
+                    dropTargetConnectionID = profile.id
+                } else if dropTargetConnectionID == profile.id {
+                    dropTargetConnectionID = nil
                 }
             }
             .help("\(profile.engine.displayName) · \(profile.host):\(profile.port)")
@@ -1276,86 +1327,49 @@ struct ContentView: View {
                 } else {
                     VSplitView {
                         VStack(spacing: 0) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "terminal")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("SQL 编辑器")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if let db = tab.database ?? appState.selectedDatabase {
-                                    let ctx = (tab.schema != nil && appState.isPostgreSQL(connectionID: tab.connectionID))
-                                        ? "\(db).\(tab.schema!)"
-                                        : db
-                                    Text("上下文：\(ctx)")
-                                        .font(.caption)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(.quaternary.opacity(0.75), in: Capsule())
-                                }
-                                Spacer()
-
-                                Group {
-                                    Button {
-                                        appState.openSQLFileIntoEditor()
-                                    } label: {
-                                        Label("打开 .sql", systemImage: "folder")
-                                    }
-
-                                    Button {
-                                        saveQueryNameInput = tab.title
-                                        appState.showSaveQuerySheet = true
-                                    } label: {
-                                        Label("保存查询", systemImage: "bookmark")
-                                    }
-
-                                    Button {
-                                        appState.saveCurrentSQLToFile()
-                                    } label: {
-                                        Label("导出 .sql", systemImage: "square.and.arrow.down")
-                                    }
-
-                                    Button {
-                                        Task { await appState.runExplainSQL() }
-                                    } label: {
-                                        Label("EXPLAIN", systemImage: "bolt.horizontal")
-                                    }
-
-                                    Button {
-                                        appState.formatCurrentSQL()
-                                    } label: {
-                                        Label("格式化", systemImage: "text.alignleft")
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .font(.caption)
-
-                                Text("⌘↩ 执行")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.leading, 2)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.bar)
+                            sqlEditorToolbar(tab: tab)
 
                             Divider()
 
+                            if editorController.isFindBarVisible {
+                                SQLFindReplaceBar(controller: editorController)
+                                Divider()
+                            }
+
                             SQLTextEditor(
                                 text: $appState.sqlText,
+                                controller: editorController,
                                 completionItems: appState.sqlCompletionItems,
                                 columnsByTable: appState.columnsByTableForCurrentContext,
                                 onRequestTableColumns: { tableName in
                                     Task { await appState.ensureColumnsLoadedForCompletion(tableName: tableName) }
+                                },
+                                onSelectionChange: { sel in
+                                    appState.activeEditorSelectedSQL = sel
+                                },
+                                onExecuteAll: {
+                                    Task { await appState.runCurrentSQL(overrideSQL: nil) }
+                                },
+                                onExplain: { sql in
+                                    Task { await appState.runExplainSQL(overrideSQL: sql) }
+                                },
+                                onExecute: { selectedSQL in
+                                    Task { await appState.runCurrentSQL(overrideSQL: selectedSQL) }
                                 }
-                            ) { selectedSQL in
-                                Task { await appState.runCurrentSQL(overrideSQL: selectedSQL) }
-                            }
+                            )
                             .clipped()
                             .frame(maxWidth: .infinity, minHeight: 110, idealHeight: 170)
                         }
                         .frame(maxWidth: .infinity, minHeight: 140, idealHeight: 200)
+                        .onChange(of: appState.findBarTriggerToken) { _, _ in
+                            editorController.openFind(showReplace: appState.findBarShowReplace)
+                        }
+                        .onChange(of: appState.activeTabID) { _, _ in
+                            editorController.selectedText = ""
+                            if editorController.isFindBarVisible {
+                                editorController.recomputeMatches(selectNearest: false)
+                            }
+                        }
 
                         resultGridArea(tab: tab, showExecuteButton: true)
                             .frame(maxWidth: .infinity, minHeight: 260, maxHeight: .infinity)
@@ -1371,6 +1385,252 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    @ViewBuilder
+    private func sqlEditorToolbar(tab: SQLWorkspaceTab) -> some View {
+        let sqlProfiles = appState.profiles.filter { $0.engine.isSQL }
+        let currentProfile = appState.profile(for: tab.connectionID)
+        let dbList = appState.databasesByConnection[tab.connectionID] ?? []
+        let isPG = appState.isPostgreSQL(connectionID: tab.connectionID)
+        let schemaList: [String] = {
+            guard isPG, let db = tab.database else { return [] }
+            let cached = appState.schemasByDatabase[appState.databaseKey(connectionID: tab.connectionID, database: db)] ?? []
+            return cached.isEmpty ? ["public"] : cached
+        }()
+        let hasContent = !tab.sqlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let barFont = Font.system(size: 11.5, weight: .medium)
+
+        HStack(spacing: 6) {
+            // 1. Connection Switcher
+            Menu {
+                ForEach(sqlProfiles) { profile in
+                    Button {
+                        Task { await appState.switchTabConnection(tabID: tab.id, toConnectionID: profile.id) }
+                    } label: {
+                        HStack {
+                            Text(profile.name)
+                            if profile.id == tab.connectionID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label {
+                    Text(currentProfile?.name ?? "选择连接")
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: currentProfile?.engine.systemImage ?? "server.rack")
+                        .foregroundStyle(currentProfile?.engine.accentColor ?? .secondary)
+                }
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .font(barFont)
+            .fixedSize()
+            .help("切换当前查询使用的数据库连接")
+
+            // 2. Database Switcher
+            Menu {
+                if dbList.isEmpty {
+                    Text("暂无可用数据库（请先连接）")
+                } else {
+                    ForEach(dbList) { db in
+                        Button {
+                            Task { await appState.switchTabDatabase(tabID: tab.id, toDatabase: db.name) }
+                        } label: {
+                            HStack {
+                                Text(db.name)
+                                if db.name == tab.database {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label {
+                    Text(tab.database ?? "选择数据库")
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: "cylinder.split.1x2")
+                        .foregroundStyle(tab.database != nil ? .green : .secondary)
+                }
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .font(barFont)
+            .fixedSize()
+            .help("切换当前查询使用的数据库")
+
+            // 3. Schema Switcher (PostgreSQL only)
+            if isPG, tab.database != nil {
+                Menu {
+                    ForEach(schemaList, id: \.self) { sch in
+                        Button {
+                            Task { await appState.switchTabSchema(tabID: tab.id, toSchema: sch) }
+                        } label: {
+                            HStack {
+                                Text(sch)
+                                if sch == (tab.schema ?? "public") {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label {
+                        Text(tab.schema ?? "public")
+                            .lineLimit(1)
+                    } icon: {
+                        Image(systemName: "square.stack.3d.up")
+                            .foregroundStyle(.indigo)
+                    }
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .font(barFont)
+                .fixedSize()
+                .help("切换 PostgreSQL Schema")
+            }
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 2)
+
+            // 4. Execution Controls: Native split Menu button (single chevron) + Run All when selecting
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        guard editorController.hasSelection else { return }
+                        Task { await appState.runCurrentSQL(overrideSQL: editorController.selectedText) }
+                    } label: {
+                        Label("运行已选中的 SQL (⌘↩)", systemImage: "play.fill")
+                    }
+                    .disabled(!editorController.hasSelection)
+
+                    Button {
+                        let stmt = editorController.currentStatementAtCursor()
+                        Task { await appState.runCurrentSQL(overrideSQL: stmt) }
+                    } label: {
+                        Label("运行当前光标语句 (⌥⌘↩)", systemImage: "text.cursor")
+                    }
+                    .disabled(!hasContent)
+
+                    Button {
+                        Task { await appState.runCurrentSQL(overrideSQL: nil) }
+                    } label: {
+                        Label("运行全部 SQL (⇧⌘↩)", systemImage: "forward.end.fill")
+                    }
+                    .disabled(!hasContent)
+
+                    Divider()
+
+                    Button {
+                        let target = editorController.hasSelection
+                            ? editorController.selectedText
+                            : editorController.currentStatementAtCursor()
+                        Task { await appState.runExplainSQL(overrideSQL: target) }
+                    } label: {
+                        Label("执行计划 EXPLAIN (⌘E)", systemImage: "bolt.horizontal")
+                    }
+                    .disabled(!hasContent)
+                } label: {
+                    Label(
+                        editorController.hasSelection ? "运行已选中" : "运行全部",
+                        systemImage: "play.fill"
+                    )
+                } primaryAction: {
+                    let override = editorController.hasSelection ? editorController.selectedText : nil
+                    Task { await appState.runCurrentSQL(overrideSQL: override) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .font(barFont)
+                .fixedSize()
+                .disabled(appState.isBusy || !hasContent)
+                .help(editorController.hasSelection ? "点击执行选中 SQL (⌘↩)，点击箭头展开更多执行选项" : "点击执行全部 SQL (⌘↩)，点击箭头展开更多执行选项")
+
+                if editorController.hasSelection {
+                    Button {
+                        Task { await appState.runCurrentSQL(overrideSQL: nil) }
+                    } label: {
+                        Label("运行全部", systemImage: "forward.end.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .fixedSize()
+                    .disabled(appState.isBusy || !hasContent)
+                    .help("执行编辑器中的全部 SQL (⇧⌘↩)")
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            // 5. Editor Utility Buttons (uniform font & height)
+            Group {
+                Button {
+                    if editorController.isFindBarVisible {
+                        editorController.closeFind()
+                    } else {
+                        editorController.openFind(showReplace: false)
+                    }
+                } label: {
+                    Label("查找", systemImage: "magnifyingglass")
+                }
+                .help("查找 / 替换 (⌘F / ⌥⌘F)")
+
+                Button {
+                    editorController.formatSelectionOrAll()
+                } label: {
+                    Label("格式化", systemImage: "text.alignleft")
+                }
+                .help("格式化 SQL (⇧⌘F)")
+
+                Button {
+                    let target = editorController.hasSelection
+                        ? editorController.selectedText
+                        : editorController.currentStatementAtCursor()
+                    Task { await appState.runExplainSQL(overrideSQL: target) }
+                } label: {
+                    Label("EXPLAIN", systemImage: "bolt.horizontal")
+                }
+                .disabled(appState.isBusy || !hasContent)
+                .help("查看执行计划 (⌘E)")
+
+                Button {
+                    saveQueryNameInput = tab.title
+                    appState.showSaveQuerySheet = true
+                } label: {
+                    Label("保存查询", systemImage: "bookmark")
+                }
+
+                Menu {
+                    Button {
+                        appState.openSQLFileIntoEditor()
+                    } label: {
+                        Label("打开 .sql 文件…", systemImage: "folder")
+                    }
+                    Button {
+                        appState.saveCurrentSQLToFile()
+                    } label: {
+                        Label("导出为 .sql 文件…", systemImage: "square.and.arrow.down")
+                    }
+                } label: {
+                    Label("文件", systemImage: "doc.text")
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(barFont)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -1421,49 +1681,92 @@ struct ContentView: View {
                     .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let result = appState.queryResult {
-                    VirtualizedDataGrid(
-                        result: result,
-                        pendingEdits: appState.pendingEdits,
-                        isEditable: appState.canEditCurrentGrid,
-                        tableName: tab.tableName,
-                        sortColumn: tab.sortColumn,
-                        sortAscending: tab.sortAscending,
-                        selectedRowIndex: $appState.selectedRowIndex,
-                        onCellEdited: { row, col, newValue in
-                            appState.recordCellEdit(row: row, col: col, newValue: newValue)
-                        },
-                        onDeleteRows: { rows in
-                            Task { await appState.deleteRows(at: rows) }
-                        },
-                        onGenerateSQL: { kind, rowIndices in
-                            let selectedRows: [[String?]] = rowIndices.compactMap { rowIdx in
-                                guard rowIdx >= 0, rowIdx < result.rows.count else { return nil }
-                                return (0..<result.columns.count).map { colIdx in
-                                    let coord = CellCoordinate(row: rowIdx, col: colIdx)
-                                    if appState.pendingEdits.keys.contains(coord) {
-                                        return appState.pendingEdits[coord] ?? nil
+                    VStack(spacing: 0) {
+                        if tab.resultSets.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(tab.resultSets.enumerated()), id: \.element.id) { idx, item in
+                                        let isActive = idx == tab.activeResultIndex
+                                        Button {
+                                            appState.selectResultSet(index: idx)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: item.result.columns.isEmpty ? "checkmark.circle" : "tablecells")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                                Text(item.title)
+                                                    .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                                                Text(
+                                                    item.result.columns.isEmpty
+                                                        ? "影响 \(item.result.affectedRows) 行"
+                                                        : "\(item.result.rows.count) 行"
+                                                )
+                                                .font(.system(size: 10.5).monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .frame(height: 24)
+                                            .background(
+                                                isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                                                in: RoundedRectangle(cornerRadius: 6)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(item.sql)
                                     }
-                                    return colIdx < result.rows[rowIdx].count ? result.rows[rowIdx][colIdx] : nil
                                 }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                             }
-                            let connProfile = appState.profiles.first(where: { $0.id == tab.connectionID })
-                            generatedSQLRequest = GeneratedSQLRequest(
-                                kind: kind,
-                                connectionTitle: connProfile?.name ?? tab.database ?? "SQL",
-                                isPostgreSQL: connProfile?.engine == .postgresql,
-                                database: tab.database,
-                                schema: tab.schema,
-                                tableName: tab.tableName ?? "table_name",
-                                columns: result.columns,
-                                columnTypes: result.columnTypes,
-                                primaryKeyColumns: tab.columns.filter(\.isPrimaryKey).map(\.name),
-                                rows: selectedRows
-                            )
-                        },
-                        onSortColumn: tab.tableName != nil ? { col in
-                            Task { await appState.toggleSort(column: col) }
-                        } : nil
-                    )
+                            .background(.bar)
+                            Divider()
+                        }
+
+                        VirtualizedDataGrid(
+                            result: result,
+                            pendingEdits: appState.pendingEdits,
+                            isEditable: appState.canEditCurrentGrid,
+                            tableName: tab.tableName,
+                            sortColumn: tab.sortColumn,
+                            sortAscending: tab.sortAscending,
+                            selectedRowIndex: $appState.selectedRowIndex,
+                            onCellEdited: { row, col, newValue in
+                                appState.recordCellEdit(row: row, col: col, newValue: newValue)
+                            },
+                            onDeleteRows: { rows in
+                                Task { await appState.deleteRows(at: rows) }
+                            },
+                            onGenerateSQL: { kind, rowIndices in
+                                let selectedRows: [[String?]] = rowIndices.compactMap { rowIdx in
+                                    guard rowIdx >= 0, rowIdx < result.rows.count else { return nil }
+                                    return (0..<result.columns.count).map { colIdx in
+                                        let coord = CellCoordinate(row: rowIdx, col: colIdx)
+                                        if appState.pendingEdits.keys.contains(coord) {
+                                            return appState.pendingEdits[coord] ?? nil
+                                        }
+                                        return colIdx < result.rows[rowIdx].count ? result.rows[rowIdx][colIdx] : nil
+                                    }
+                                }
+                                let connProfile = appState.profiles.first(where: { $0.id == tab.connectionID })
+                                generatedSQLRequest = GeneratedSQLRequest(
+                                    kind: kind,
+                                    connectionTitle: connProfile?.name ?? tab.database ?? "SQL",
+                                    isPostgreSQL: connProfile?.engine == .postgresql,
+                                    database: tab.database,
+                                    schema: tab.schema,
+                                    tableName: tab.tableName ?? "table_name",
+                                    columns: result.columns,
+                                    columnTypes: result.columnTypes,
+                                    primaryKeyColumns: tab.columns.filter(\.isPrimaryKey).map(\.name),
+                                    rows: selectedRows
+                                )
+                            },
+                            onSortColumn: tab.tableName != nil ? { col in
+                                Task { await appState.toggleSort(column: col) }
+                            } : nil
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView(
@@ -1513,10 +1816,14 @@ struct ContentView: View {
                             .frame(height: 14)
 
                         Button {
-                            Task { await appState.runCurrentSQL() }
+                            let override = editorController.hasSelection ? editorController.selectedText : nil
+                            Task { await appState.runCurrentSQL(overrideSQL: override) }
                         } label: {
-                            Label("执行 (⌘↩)", systemImage: "play.fill")
-                                .font(.caption.weight(.semibold))
+                            Label(
+                                editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
+                                systemImage: "play.fill"
+                            )
+                            .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1530,7 +1837,8 @@ struct ContentView: View {
     }
 
     private func tableModeStrip(tab: SQLWorkspaceTab) -> some View {
-        HStack(spacing: 8) {
+        let barFont = Font.system(size: 11.5, weight: .medium)
+        return HStack(spacing: 8) {
             Picker("", selection: Binding(
                 get: { tab.viewMode },
                 set: { newMode in
@@ -1543,12 +1851,13 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
+            .font(barFont)
             .fixedSize()
 
             if tab.viewMode == .data {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     TextField(
                         "快速 WHERE 筛选（例如 status = 1）",
@@ -1562,13 +1871,13 @@ struct ContentView: View {
                         )
                     )
                     .textFieldStyle(.plain)
-                    .font(.caption.monospaced())
+                    .font(.system(size: 11.5, design: .monospaced))
                     .onSubmit {
                         Task { await appState.applyTableFilter(appState.activeTab?.filterWhere ?? "") }
                     }
                 }
                 .padding(.horizontal, 8)
-                .frame(maxWidth: 300, minHeight: 24, maxHeight: 24)
+                .frame(maxWidth: 300, minHeight: 25, maxHeight: 25)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
 
@@ -1591,6 +1900,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .font(barFont)
                 }
 
                 Button {
@@ -1600,6 +1910,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .font(barFont)
 
                 Button {
                     Task { await appState.refreshCurrentTableData() }
@@ -1608,6 +1919,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .font(barFont)
                 .help("刷新当前表数据")
 
                 Divider()
@@ -1617,12 +1929,12 @@ struct ContentView: View {
                     if let total = tab.totalRowCount {
                         let totalPages = max(1, Int(ceil(Double(total) / Double(max(1, tab.pageSize)))))
                         Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
-                            .font(.caption.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .padding(.trailing, 4)
                     } else {
                         Text("第 \(tab.pageIndex + 1) 页")
-                            .font(.caption.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 48)
                     }
@@ -1634,6 +1946,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .font(barFont)
                     .disabled(tab.pageIndex == 0 || appState.isBusy)
 
                     Button {
@@ -1643,6 +1956,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .font(barFont)
                     .disabled(appState.isBusy || (tab.result?.rows.count ?? 0) < tab.pageSize)
 
                     Picker("", selection: Binding(
@@ -1656,30 +1970,31 @@ struct ContentView: View {
                         Text("1000条").tag(1000)
                         Text("2000条").tag(2000)
                     }
-                    .frame(width: 78)
+                    .frame(width: 82)
                     .controlSize(.small)
+                    .font(barFont)
                 }
             } else {
                 Spacer()
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 38)
+        .padding(.vertical, 6)
         .background(.bar)
     }
 
     private var sqlTabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 HStack(spacing: 6) {
                     Image(systemName: "square.grid.2x2")
-                        .font(.caption2)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(appState.showingObjectBrowser ? Color.accentColor : .secondary)
                     Text("对象")
-                        .font(.caption.weight(appState.showingObjectBrowser ? .semibold : .regular))
+                        .font(.system(size: 11.5, weight: appState.showingObjectBrowser ? .semibold : .medium))
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 24)
+                .frame(height: 26)
                 .background(
                     appState.showingObjectBrowser ? Color.accentColor.opacity(0.14) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6)
@@ -1703,22 +2018,22 @@ struct ContentView: View {
                     let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == draft.id
                     HStack(spacing: 6) {
                         Image(systemName: "pencil.and.list.clipboard")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(isActive ? Color.accentColor : .orange)
                         Text(draft.tabTitle)
-                            .font(.caption.weight(isActive ? .semibold : .regular))
+                            .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                             .lineLimit(1)
                         Button {
                             appState.closeDesignerTab(draft.id)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 24)
+                    .frame(height: 26)
                     .background(
                         isActive ? Color.accentColor.opacity(0.14) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6)
@@ -1734,10 +2049,10 @@ struct ContentView: View {
                     let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == nil && appState.activeTabID == tab.id
                     HStack(spacing: 6) {
                         Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(isActive ? Color.accentColor : .secondary)
                         Text(tab.title)
-                            .font(.caption.weight(isActive ? .semibold : .regular))
+                            .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                             .lineLimit(1)
                         if !tab.pendingEdits.isEmpty {
                             Circle()
@@ -1748,13 +2063,13 @@ struct ContentView: View {
                             appState.closeTab(tab.id)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 24)
+                    .frame(height: 26)
                     .background(
                         isActive ? Color.accentColor.opacity(0.14) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6)
@@ -1770,16 +2085,16 @@ struct ContentView: View {
                         appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
                     } label: {
                         Image(systemName: "plus")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                     }
                     .buttonStyle(.plain)
                     .help("新建查询标签页 (⌘T)")
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 34)
+            .frame(height: 36)
         }
         .background(.bar)
     }
@@ -1799,7 +2114,7 @@ struct ContentView: View {
                 .controlSize(.small)
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
             .background(.bar)
 
             Divider()

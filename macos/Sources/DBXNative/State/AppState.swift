@@ -56,6 +56,9 @@ final class AppState {
     // 多标签页 SQL 工作区 & 表设计器标签页
     var sqlTabs: [SQLWorkspaceTab] = []
     var activeTabID: UUID?
+    var activeEditorSelectedSQL: String = ""
+    var findBarTriggerToken: Int = 0
+    var findBarShowReplace: Bool = false
     var designerTabs: [TableDesignerDraft] = []
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
@@ -310,14 +313,19 @@ final class AppState {
 
             // 当前已打开表的字段
             for col in columns {
-                items.append(SQLCompletionItem(text: col.name, kind: .column, detail: col.dataType))
+                let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = (comment?.isEmpty == false) ? comment! : (activeTab?.tableName ?? "字段")
+                items.append(SQLCompletionItem(text: col.name, kind: .column, detail: detail))
             }
 
             // 当前库中已缓存字段的表列（去重由 SQLTextEditor 负责，优先保留当前表）
             let cachePrefix = "\(scopePrefix)::"
             for (key, cols) in columnsByTable where key.hasPrefix(cachePrefix) {
+                let tblName = String(key.dropFirst(cachePrefix.count))
                 for col in cols {
-                    items.append(SQLCompletionItem(text: col.name, kind: .column, detail: col.dataType))
+                    let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let detail = (comment?.isEmpty == false) ? comment! : tblName
+                    items.append(SQLCompletionItem(text: col.name, kind: .column, detail: detail))
                 }
             }
         }
@@ -439,6 +447,38 @@ final class AppState {
         } else {
             statusMessage = "已将「\(profile.name)」移出分组"
         }
+    }
+
+    func reorderConnection(sourceID: String, targetID: String) {
+        guard sourceID != targetID,
+              let sourceIdx = profiles.firstIndex(where: { $0.id == sourceID }),
+              let targetIdx = profiles.firstIndex(where: { $0.id == targetID })
+        else { return }
+
+        var moving = profiles.remove(at: sourceIdx)
+        let targetGroupID = profiles[targetIdx > sourceIdx ? targetIdx - 1 : targetIdx].groupID
+        moving.groupID = targetGroupID
+
+        let insertIdx = (sourceIdx < targetIdx) ? targetIdx : targetIdx
+        let clampedIdx = min(insertIdx, profiles.count)
+        profiles.insert(moving, at: clampedIdx)
+
+        if let gid = targetGroupID {
+            expandedGroupIDs.insert(gid)
+        }
+        persistProfiles()
+    }
+
+    func reorderGroup(sourceID: String, targetID: String) {
+        guard sourceID != targetID,
+              let sourceIdx = connectionGroups.firstIndex(where: { $0.id == sourceID }),
+              let targetIdx = connectionGroups.firstIndex(where: { $0.id == targetID })
+        else { return }
+
+        let moving = connectionGroups.remove(at: sourceIdx)
+        let clampedIdx = min(targetIdx, connectionGroups.count)
+        connectionGroups.insert(moving, at: clampedIdx)
+        persistConnectionGroups()
     }
 
     func disconnectAllConnections() async {
