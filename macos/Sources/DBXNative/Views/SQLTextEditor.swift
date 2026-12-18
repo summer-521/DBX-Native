@@ -35,6 +35,8 @@ struct SQLTextEditor: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         scrollView.backgroundColor = .textBackgroundColor
+        scrollView.contentView.drawsBackground = true
+        scrollView.contentView.backgroundColor = .textBackgroundColor
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         let textView = ExecutableSQLTextView(frame: .zero)
@@ -56,13 +58,14 @@ struct SQLTextEditor: NSViewRepresentable {
             .font: Coordinator.baseFont,
             .foregroundColor: NSColor.labelColor,
         ]
+        textView.drawsBackground = true
         textView.backgroundColor = .textBackgroundColor
         textView.textContainerInset = NSSize(width: 8, height: 8)
-        textView.minSize = NSSize(width: 0, height: 0)
+        textView.minSize = NSSize(width: 0, height: 120)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
+        textView.autoresizingMask = [.width, .height]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
         textView.postsFrameChangedNotifications = true
@@ -1217,6 +1220,15 @@ struct SQLTextEditor: NSViewRepresentable {
         }
 
         @objc func syncGutter(_ notification: Notification) {
+            if let tv = textView, let sv = tv.enclosingScrollView {
+                let minH = max(0, sv.contentSize.height)
+                if abs(tv.minSize.height - minH) > 0.5 {
+                    tv.minSize = NSSize(width: 0, height: minH)
+                    if tv.frame.height < minH {
+                        tv.setFrameSize(NSSize(width: tv.frame.width, height: minH))
+                    }
+                }
+            }
             gutterView?.needsDisplay = true
         }
 
@@ -1267,6 +1279,17 @@ struct SQLTextEditor: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
             applySQLHighlighting(to: textView)
+            if let sv = textView.enclosingScrollView {
+                let minH = max(0, sv.contentSize.height)
+                if abs(textView.minSize.height - minH) > 0.5 || textView.frame.height < minH {
+                    textView.minSize = NSSize(width: 0, height: minH)
+                    if textView.frame.height < minH {
+                        textView.setFrameSize(NSSize(width: textView.frame.width, height: minH))
+                    }
+                }
+                sv.contentView.needsDisplay = true
+            }
+            textView.needsDisplay = true
             gutterView?.needsDisplay = true
             parent.controller?.updateSelection(from: textView)
             parent.onSelectionChange?(parent.controller?.selectedText ?? "")
