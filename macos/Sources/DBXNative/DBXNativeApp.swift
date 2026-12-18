@@ -3,6 +3,7 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var mainWindow: NSWindow?
+    private var didApplyInitialMaximize = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -14,25 +15,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            if let win = mainWindow ?? sender.windows.first(where: { $0.canBecomeMain }) {
-                win.makeKeyAndOrderFront(nil)
+        sender.unhide(nil)
+        if let win = mainWindow ?? sender.windows.first(where: { $0.canBecomeMain }) {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
             }
-            sender.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
         }
-        return true
+        sender.activate(ignoringOtherApps: true)
+        return false
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === mainWindow {
-            sender.orderOut(nil)
+            // 使用 NSApp.hide 完整保留全屏 / 最大化状态，不会退回小窗
+            NSApp.hide(nil)
             return false
         }
         return true
     }
+
+    func attachMainWindowIfNeeded(_ window: NSWindow) {
+        if mainWindow !== window {
+            mainWindow = window
+            window.delegate = self
+        }
+        if !didApplyInitialMaximize {
+            didApplyInitialMaximize = true
+            if let screen = window.screen ?? NSScreen.main {
+                window.setFrame(screen.visibleFrame, display: true)
+            }
+        }
+    }
 }
 
-/// Captures the main NSWindow so clicking the red close button (×) hides it instead of terminating.
+/// Captures the main NSWindow so clicking the red close button (×) hides the app cleanly
+/// while preserving maximized/full-screen state, and maximizes on first launch.
 private struct MainWindowCloseHider: NSViewRepresentable {
     let delegate: AppDelegate
 
@@ -40,8 +58,7 @@ private struct MainWindowCloseHider: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async {
             if let window = view.window {
-                delegate.mainWindow = window
-                window.delegate = delegate
+                delegate.attachMainWindowIfNeeded(window)
             }
         }
         return view
@@ -49,9 +66,8 @@ private struct MainWindowCloseHider: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            if let window = nsView.window, delegate.mainWindow !== window {
-                delegate.mainWindow = window
-                window.delegate = delegate
+            if let window = nsView.window {
+                delegate.attachMainWindowIfNeeded(window)
             }
         }
     }
@@ -63,14 +79,15 @@ struct DBXNativeApp: App {
     @State private var appState = AppState()
 
     var body: some Scene {
-        WindowGroup("DBX Native") {
+        Window("DBX Native", id: "main") {
             ContentView(appState: appState)
-                .frame(minWidth: 1020, minHeight: 660)
+                .frame(minWidth: 1160, minHeight: 700)
                 .background(MainWindowCloseHider(delegate: appDelegate))
                 .onAppear {
                     appState.applyAppearance()
                 }
         }
+        .defaultSize(width: 1400, height: 860)
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified)
         .commands {
