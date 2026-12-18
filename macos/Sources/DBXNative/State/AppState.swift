@@ -22,6 +22,9 @@ final class AppState {
     private static let savedGroupsKey = "com.dbx.native.savedGroups.v1"
     private static let queryHistoryKey = "com.dbx.native.queryHistory.v1"
     private static let savedQueriesKey = "com.dbx.native.savedQueries.v1"
+    private static let savedSessionTabsKey = "com.dbx.native.savedSessionTabs.v1"
+    private static let preferencesKey = "com.dbx.native.preferences.v1"
+    private static let sqlSnippetsKey = "com.dbx.native.sqlSnippets.v1"
 
     var connectionGroups: [ConnectionGroup] = []
     var expandedGroupIDs: Set<String> = []
@@ -85,13 +88,22 @@ final class AppState {
     var openedRedisDatabases: [String: [String]] = [:]
     var redisDBSnapshots: [String: RedisDBSnapshot] = [:]
     var redisSlowlogText: String = ""
+    var redisServerInfoRaw: String = ""
+
+    // 偏好设置与 SQL 代码片段
+    var preferences: AppPreferences = AppPreferences()
+    var sqlSnippets: [SQLSnippet] = SQLSnippet.defaults
 
     // 全局 UI 状态
     var isBusy: Bool = false
+    var isQueryRunning: Bool = false
+    var activeQueryTask: Task<Void, Never>?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
     var errorMessage: String?
 
     var showInspector: Bool = false
+    var showQuickSwitcher: Bool = false
+    var processMonitorConnection: ConnectionProfile?
     var showConnectionSheet: Bool = false
     var showInsertRowSheet: Bool = false
     var showSaveQuerySheet: Bool = false
@@ -108,6 +120,9 @@ final class AppState {
         self.profiles = Self.loadSavedProfiles()
         self.queryHistory = Self.loadQueryHistory()
         self.savedQueries = Self.loadSavedQueries()
+        self.preferences = Self.loadPreferences()
+        self.sqlSnippets = Self.loadSQLSnippets()
+        self.restoreSessionTabs()
     }
 
     var activeProfile: ConnectionProfile? {
@@ -133,6 +148,9 @@ final class AppState {
         set {
             if let idx = activeTabIndex {
                 sqlTabs[idx].sqlText = newValue
+                if sqlTabs[idx].tableName == nil {
+                    persistSessionTabs()
+                }
             }
         }
     }
@@ -161,7 +179,202 @@ final class AppState {
 
     var canEditCurrentGrid: Bool {
         guard let tab = activeTab, tab.tableName != nil, tab.result != nil else { return false }
+        if isReadOnlyConnection(tab.connectionID) { return false }
         return tab.columns.contains { $0.isPrimaryKey }
+    }
+
+    func isReadOnlyConnection(_ connectionID: String) -> Bool {
+        profile(for: connectionID)?.isReadOnly == true
+    }
+
+    func cloneConnection(_ source: ConnectionProfile) {
+        let newID = UUID().uuidString
+        let copy = ConnectionProfile(
+            id: newID,
+            name: "\(source.name) 副本",
+            engine: source.engine,
+            host: source.host,
+            port: source.port,
+            username: source.username,
+            database: source.database,
+            useTLS: source.useTLS,
+            sshTunnel: source.sshTunnel,
+            groupID: source.groupID,
+            environment: source.environment,
+            isReadOnly: source.isReadOnly
+        )
+        let pwd = KeychainService.loadPassword(account: source.id)
+        if !pwd.isEmpty {
+            KeychainService.savePassword(pwd, account: newID)
+        }
+        let sshPwd = KeychainService.loadPassword(account: "\(source.id)::ssh")
+        if !sshPwd.isEmpty {
+            KeychainService.savePassword(sshPwd, account: "\(newID)::ssh")
+        }
+        let sshPhrase = KeychainService.loadPassword(account: "\(source.id)::ssh_passphrase")
+        if !sshPhrase.isEmpty {
+            KeychainService.savePassword(sshPhrase, account: "\(newID)::ssh_passphrase")
+        }
+
+        if let idx = profiles.firstIndex(where: { $0.id == source.id }) {
+            profiles.insert(copy, at: idx + 1)
+        } else {
+            profiles.append(copy)
+        }
+        persistProfiles()
+        statusMessage = "已克隆连接「\(copy.name)」"
+    }
+
+    // MARK: - 偏好设置、SQL 代码片段与连接配置备份
+
+    private static func loadPreferences() -> AppPreferences {
+        guard let data = UserDefaults.standard.data(forKey: preferencesKey),
+              let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data)
+        else { return AppPreferences() }
+        return decoded
+    }
+
+    func persistPreferences() {
+        if let data = try? JSONEncoder().encode(preferences) {
+            UserDefaults.standard.set(data, forKey: Self.preferencesKey)
+        }
+    }
+
+    private static func loadSQLSnippets() -> [SQLSnippet] {
+        guard let data = UserDefaults.standard.data(forKey: sqlSnippetsKey),
+              let decoded = try? JSONDecoder().decode([SQLSnippet].self, from: data)
+        else { return SQLSnippet.defaults }
+        return decoded
+    }
+
+    func persistSQLSnippets() {
+        if let data = try? JSONEncoder().encode(sqlSnippets) {
+            UserDefaults.standard.set(data, forKey: Self.sqlSnippetsKey)
+        }
+    }
+
+    func addSQLSnippet(trigger: String, title: String, body: String) {
+        let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !b.isEmpty else { return }
+        sqlSnippets.append(SQLSnippet(trigger: t, title: n.isEmpty ? t : n, body: b))
+        persistSQLSnippets()
+        statusMessage = "已添加代码片段「\(t)」"
+    }
+
+    func deleteSQLSnippet(_ id: UUID) {
+        sqlSnippets.removeAll { $0.id == id }
+        persistSQLSnippets()
+    }
+
+    func exportConnectionsBackup() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "dbx-native-connections.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let payload = ConnectionBackupPayload(
+            exportedAt: Date(),
+            groups: connectionGroups,
+            profiles: profiles
+        )
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(payload)
+            try data.write(to: url, options: .atomic)
+            statusMessage = "已导出 \(profiles.count) 个连接配置至 \(url.lastPathComponent)（不含钥匙串密码）"
+        } catch {
+            errorMessage = "导出连接配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    func importConnectionsBackup() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let payload = try decoder.decode(ConnectionBackupPayload.self, from: data)
+
+            let existingGroupIDs = Set(connectionGroups.map(\.id))
+            var addedGroups = 0
+            for g in payload.groups where !existingGroupIDs.contains(g.id) {
+                connectionGroups.append(g)
+                expandedGroupIDs.insert(g.id)
+                addedGroups += 1
+            }
+
+            let existingProfileIDs = Set(profiles.map(\.id))
+            var addedProfiles = 0
+            for p in payload.profiles where !existingProfileIDs.contains(p.id) {
+                profiles.append(p)
+                addedProfiles += 1
+            }
+
+            persistConnectionGroups()
+            persistProfiles()
+            statusMessage = "已导入 \(addedProfiles) 个连接、\(addedGroups) 个分组（密码需在连接编辑中补充）"
+        } catch {
+            errorMessage = "导入连接配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 会话与未保存 SQL 草稿恢复
+
+    func persistSessionTabs() {
+        let drafts: [SavedSessionTab] = sqlTabs
+            .filter { $0.tableName == nil }
+            .prefix(20)
+            .map { tab in
+                SavedSessionTab(
+                    title: tab.title,
+                    connectionID: tab.connectionID,
+                    database: tab.database,
+                    schema: tab.schema,
+                    sqlText: tab.sqlText
+                )
+            }
+        if let data = try? JSONEncoder().encode(drafts) {
+            UserDefaults.standard.set(data, forKey: Self.savedSessionTabsKey)
+        }
+    }
+
+    private func restoreSessionTabs() {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedSessionTabsKey),
+              let saved = try? JSONDecoder().decode([SavedSessionTab].self, from: data),
+              !saved.isEmpty
+        else { return }
+
+        let validProfileIDs = Set(profiles.map(\.id))
+        let restored: [SQLWorkspaceTab] = saved.compactMap { item in
+            guard validProfileIDs.contains(item.connectionID) else { return nil }
+            return SQLWorkspaceTab(
+                title: item.title,
+                connectionID: item.connectionID,
+                database: item.database,
+                schema: item.schema,
+                tableName: nil,
+                sqlText: item.sqlText,
+                statusMessage: "已自动恢复草稿"
+            )
+        }
+        if !restored.isEmpty {
+            sqlTabs = restored
+            if let first = restored.first {
+                selectedProfileID = first.connectionID
+                selectedDatabase = first.database
+                selectedSchema = first.schema
+                activeTabID = first.id
+            }
+        }
     }
 
     // MARK: - 引擎与作用域辅助

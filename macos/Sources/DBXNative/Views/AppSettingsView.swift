@@ -1,0 +1,180 @@
+import SwiftUI
+
+struct AppSettingsView: View {
+    @Bindable var appState: AppState
+    @State private var newTrigger: String = ""
+    @State private var newTitle: String = ""
+    @State private var newBody: String = ""
+
+    var body: some View {
+        TabView {
+            generalTab
+                .tabItem {
+                    Label("通用与外观", systemImage: "gearshape")
+                }
+
+            snippetsTab
+                .tabItem {
+                    Label("SQL 代码片段", systemImage: "curlybraces.square")
+                }
+
+            backupTab
+                .tabItem {
+                    Label("连接备份", systemImage: "externaldrive.badge.timemachine")
+                }
+        }
+        .frame(width: 560, height: 420)
+    }
+
+    private var generalTab: some View {
+        Form {
+            Section("外观主题") {
+                Picker("应用外观", selection: $appState.preferences.appearance) {
+                    ForEach(AppAppearanceMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section("SQL 编辑器") {
+                HStack {
+                    Text("编辑器字号")
+                    Spacer()
+                    Stepper(
+                        "\(Int(appState.preferences.editorFontSize)) pt",
+                        value: $appState.preferences.editorFontSize,
+                        in: 10...20,
+                        step: 1
+                    )
+                    .monospacedDigit()
+                }
+                Toggle("启用实时 SQL 自动补全联想", isOn: $appState.preferences.autoCompletionEnabled)
+            }
+
+            Section("数据浏览") {
+                Picker("打开表默认分页条数", selection: $appState.preferences.defaultPageSize) {
+                    Text("100 条 / 页").tag(100)
+                    Text("500 条 / 页").tag(500)
+                    Text("1000 条 / 页").tag(1000)
+                    Text("2000 条 / 页").tag(2000)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: appState.preferences) { _, _ in
+            appState.persistPreferences()
+        }
+    }
+
+    private var snippetsTab: some View {
+        VStack(spacing: 0) {
+            List {
+                ForEach(appState.sqlSnippets) { snippet in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(snippet.trigger)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                            .frame(minWidth: 54, alignment: .center)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(snippet.title)
+                                .font(.callout.weight(.medium))
+                            Text(snippet.body)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            appState.deleteSQLSnippet(snippet.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("新增自定义片段")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("触发词（如 top10）", text: $newTrigger)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 130)
+                    TextField("说明标题", text: $newTitle)
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack(spacing: 8) {
+                    TextField("SQL 模板内容（例如 SELECT * FROM ... LIMIT 10;）", text: $newBody)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    Button("添加") {
+                        appState.addSQLSnippet(trigger: newTrigger, title: newTitle, body: newBody)
+                        newTrigger = ""
+                        newTitle = ""
+                        newBody = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(newTrigger.trimmingCharacters(in: .whitespaces).isEmpty || newBody.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(12)
+            .background(.bar)
+        }
+    }
+
+    private var backupTab: some View {
+        Form {
+            Section("连接与分组配置备份") {
+                Text("导出所有数据库连接与分组配置为 JSON 文件，方便迁移或备份。出于安全考虑，钥匙串中保存的数据库密码与 SSH 密码不会被写入导出的明文 JSON 文件。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 12) {
+                    Button {
+                        appState.exportConnectionsBackup()
+                    } label: {
+                        Label("导出连接配置 (JSON)…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        appState.importConnectionsBackup()
+                    } label: {
+                        Label("导入连接配置 (JSON)…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("当前统计") {
+                LabeledContent("已保存连接数") {
+                    Text("\(appState.profiles.count)")
+                        .monospacedDigit()
+                }
+                LabeledContent("连接分组数") {
+                    Text("\(appState.connectionGroups.count)")
+                        .monospacedDigit()
+                }
+                LabeledContent("已保存查询数") {
+                    Text("\(appState.savedQueries.count)")
+                        .monospacedDigit()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}

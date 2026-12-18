@@ -15,6 +15,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var onDeleteRows: ([Int]) -> Void
     var onGenerateSQL: (GeneratedSQLKind, [Int]) -> Void
     var onSortColumn: ((String) -> Void)?
+    var onInspectCell: ((Int, Int, String, String, String?) -> Void)? = nil
+    var onSelectionChanged: (([Int], Int?) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -376,6 +378,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             if parent.selectedRowIndex != next {
                 parent.selectedRowIndex = next
             }
+            let selectedRows = tableView.selectedRowIndexes
+                .filter { $0 >= 0 && $0 < parent.result.rows.count }
+                .sorted()
+            let clickedCol = tableView.clickedColumn
+            let dataCol: Int? = (clickedCol >= 0 && clickedCol < tableView.tableColumns.count)
+                ? dataColIndex(for: tableView.tableColumns[clickedCol])
+                : nil
+            parent.onSelectionChanged?(selectedRows, dataCol)
         }
 
         // MARK: - 分离式右键菜单（行菜单 / 单元格菜单）
@@ -446,8 +456,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             } else if let dataCol = dataColIndex(for: clickedColumn) {
                 // 单元格右键菜单（点击数据列单元格）
+                let inspectTitle = parent.isEditable ? "查看 / 编辑单元格详情…" : "查看单元格详情 (JSON/文本)…"
+                let inspectItem = NSMenuItem(title: inspectTitle, action: #selector(inspectClickedCell(_:)), keyEquivalent: "")
+                inspectItem.target = self
+                inspectItem.representedObject = (clickedRow, dataCol)
+                menu.addItem(inspectItem)
+
                 if parent.isEditable {
-                    let editCell = NSMenuItem(title: "编辑单元格", action: #selector(editClickedCell(_:)), keyEquivalent: "")
+                    let editCell = NSMenuItem(title: "行内编辑单元格", action: #selector(editClickedCell(_:)), keyEquivalent: "")
                     editCell.target = self
                     editCell.representedObject = (clickedRow, dataCol)
                     menu.addItem(editCell)
@@ -456,19 +472,81 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     setNull.target = self
                     setNull.representedObject = (clickedRow, dataCol)
                     menu.addItem(setNull)
-                    menu.addItem(.separator())
                 }
+
+                menu.addItem(.separator())
 
                 let copyCell = NSMenuItem(title: "复制单元格内容", action: #selector(copyClickedCell(_:)), keyEquivalent: "")
                 copyCell.target = self
                 copyCell.representedObject = (clickedRow, dataCol)
                 menu.addItem(copyCell)
 
+                let targetRows: [Int]
+                if tableView.selectedRowIndexes.contains(clickedRow) {
+                    targetRows = tableView.selectedRowIndexes
+                        .filter { $0 >= 0 && $0 < parent.result.rows.count }
+                        .sorted()
+                } else {
+                    targetRows = [clickedRow]
+                }
+                let copyInTitle = targetRows.count > 1
+                    ? "复制选中 \(targetRows.count) 行该列为 SQL IN (…)"
+                    : "复制为 SQL IN (…)"
+                let copyInItem = NSMenuItem(title: copyInTitle, action: #selector(copyColumnValuesAsSQLIn(_:)), keyEquivalent: "")
+                copyInItem.target = self
+                copyInItem.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
+                menu.addItem(copyInItem)
+
                 let copyColName = NSMenuItem(title: "复制列名", action: #selector(copyClickedColumnName(_:)), keyEquivalent: "")
                 copyColName.target = self
                 copyColName.representedObject = dataCol
                 menu.addItem(copyColName)
             }
+        }
+
+        @objc private func inspectClickedCell(_ sender: NSMenuItem) {
+            guard let (row, dataCol) = sender.representedObject as? (Int, Int),
+                  row < parent.result.rows.count,
+                  dataCol >= 0, dataCol < parent.result.columns.count
+            else { return }
+            let colName = parent.result.columns[dataCol]
+            let colType = dataCol < parent.result.columnTypes.count ? parent.result.columnTypes[dataCol] : ""
+            let val = effectiveValue(row: row, col: dataCol)
+            parent.onInspectCell?(row, dataCol, colName, colType, val)
+        }
+
+        @objc private func copyColumnValuesAsSQLIn(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ColumnInPayload,
+                  payload.col >= 0, payload.col < parent.result.columns.count
+            else { return }
+            let colType = payload.col < parent.result.columnTypes.count
+                ? parent.result.columnTypes[payload.col].lowercased()
+                : ""
+            let isNumericCol = colType.contains("int")
+                || colType.contains("decimal")
+                || colType.contains("numeric")
+                || colType.contains("float")
+                || colType.contains("double")
+                || colType.contains("real")
+
+            var formatted: [String] = []
+            var seen = Set<String>()
+            for row in payload.rows where row >= 0 && row < parent.result.rows.count {
+                guard let val = effectiveValue(row: row, col: payload.col) else { continue }
+                let token: String
+                if isNumericCol && Double(val) != nil {
+                    token = val
+                } else {
+                    let escaped = val.replacingOccurrences(of: "'", with: "''")
+                    token = "'\(escaped)'"
+                }
+                if seen.insert(token).inserted {
+                    formatted.append(token)
+                }
+            }
+            let result = "IN (\(formatted.joined(separator: ", ")))"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(result, forType: .string)
         }
 
         @objc private func editClickedCell(_ sender: NSMenuItem) {
@@ -552,6 +630,17 @@ private final class SQLMenuPayload: NSObject {
 
     init(kind: GeneratedSQLKind, rows: [Int]) {
         self.kind = kind
+        self.rows = rows
+    }
+}
+
+@MainActor
+private final class ColumnInPayload: NSObject {
+    let col: Int
+    let rows: [Int]
+
+    init(col: Int, rows: [Int]) {
+        self.col = col
         self.rows = rows
     }
 }

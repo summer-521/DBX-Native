@@ -193,8 +193,16 @@ extension AppState {
         statusMessage = "已格式化 JSON"
     }
 
+    private func blockIfRedisReadOnly(_ connectionID: String) -> Bool {
+        guard isReadOnlyConnection(connectionID) else { return false }
+        errorMessage = "当前 Redis 连接已开启只读保护模式，已阻止写入/删除操作。"
+        statusMessage = "只读模式已拦截"
+        return true
+    }
+
     func saveCurrentRedisString() async {
         guard let id = selectedProfileID, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -219,6 +227,7 @@ extension AppState {
 
     func updateCurrentRedisTTL() async {
         guard let id = selectedProfileID, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         guard let ttl = Int64(redisTTLInput.trimmingCharacters(in: .whitespaces)) else {
             errorMessage = "TTL 必须为整数（-1 表示永不过期）"
             return
@@ -250,6 +259,7 @@ extension AppState {
         ttl: Int64?
     ) async {
         guard let id = selectedProfileID, !key.isEmpty else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -280,6 +290,7 @@ extension AppState {
 
     func renameSelectedRedisKey(to newKey: String) async {
         guard let id = selectedProfileID, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != item.key else { return }
 
@@ -301,6 +312,7 @@ extension AppState {
 
     func deleteSelectedRedisKey() async {
         guard let id = selectedProfileID, let keyItem = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -316,6 +328,7 @@ extension AppState {
 
     func deleteRedisKeys(_ keys: [String]) async {
         guard let id = selectedProfileID, !keys.isEmpty else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -330,6 +343,46 @@ extension AppState {
             await loadRedisKeys(reset: true)
         } catch {
             errorMessage = formatError(error)
+        }
+    }
+
+    func batchUpdateRedisTTL(keys: [String], ttl: Int64) async {
+        guard let id = selectedProfileID, !keys.isEmpty else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        var updated = 0
+        do {
+            for key in keys {
+                try await backend.setRedisTTL(connectionId: id, dbIndex: currentRedisDBIndex, key: key, ttl: ttl)
+                updated += 1
+            }
+            statusMessage = "已批量更新 \(updated) 个键的 TTL（\(ttl < 0 ? "永不过期" : "\(ttl) 秒")）"
+            await loadRedisKeys(reset: true)
+        } catch {
+            errorMessage = formatError(error)
+        }
+    }
+
+    func loadRedisServerInfo() async {
+        guard let id = selectedProfileID else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let output = try await backend.executeRedisCommand(
+                connectionId: id,
+                dbIndex: currentRedisDBIndex,
+                command: "INFO"
+            )
+            redisServerInfoRaw = output
+            statusMessage = "已刷新 Redis 服务器信息"
+        } catch {
+            errorMessage = formatError(error)
+            redisServerInfoRaw = "获取 INFO 失败：\(formatError(error))"
         }
     }
 
@@ -355,6 +408,7 @@ extension AppState {
 
     func flushCurrentRedisDB() async {
         guard let id = selectedProfileID else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }

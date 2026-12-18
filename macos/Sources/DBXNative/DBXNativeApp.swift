@@ -21,6 +21,7 @@ struct DBXNativeApp: App {
         WindowGroup("DBX Native") {
             ContentView(appState: appState)
                 .frame(minWidth: 1020, minHeight: 660)
+                .preferredColorScheme(appState.preferences.appearance.colorScheme)
         }
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified)
@@ -118,7 +119,26 @@ struct DBXNativeApp: App {
                     appState.showInspector.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.option, .command])
+
+                Divider()
+
+                Button("全局快速跳转…") {
+                    appState.showQuickSwitcher.toggle()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("活动进程与慢查询监控…") {
+                    if let active = appState.activeProfile {
+                        appState.processMonitorConnection = active
+                    }
+                }
+                .disabled(appState.activeProfile == nil)
             }
+        }
+
+        Settings {
+            AppSettingsView(appState: appState)
+                .preferredColorScheme(appState.preferences.appearance.colorScheme)
         }
     }
 }

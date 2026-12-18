@@ -9,6 +9,8 @@ import SwiftUI
 struct SQLTextEditor: NSViewRepresentable {
     @Binding var text: String
     var controller: SQLEditorController? = nil
+    var fontSize: CGFloat = 12
+    var autoCompletionEnabled: Bool = true
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
     var onRequestTableColumns: ((String) -> Void)? = nil
@@ -110,9 +112,25 @@ struct SQLTextEditor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
+        let fontChanged = context.coordinator.parent.fontSize != fontSize
         context.coordinator.parent = self
         controller?.textView = textView
         wireCallbacks(for: textView, coordinator: context.coordinator)
+
+        if fontChanged {
+            let newFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            textView.font = newFont
+            textView.typingAttributes = [
+                .font: newFont,
+                .foregroundColor: NSColor.labelColor,
+            ]
+            context.coordinator.applySQLHighlighting(to: textView)
+            context.coordinator.gutterView?.needsDisplay = true
+        }
+
+        if !autoCompletionEnabled {
+            context.coordinator.dismissCompletion()
+        }
 
         if textView.string != text {
             let selected = textView.selectedRange()
@@ -1414,6 +1432,10 @@ struct SQLTextEditor: NSViewRepresentable {
         }
 
         func updateCompletion(for textView: NSTextView, force: Bool) {
+            if !parent.autoCompletionEnabled && !force {
+                popup.hide()
+                return
+            }
             if textView.hasMarkedText() {
                 popup.hide()
                 return
@@ -1650,17 +1672,19 @@ struct SQLTextEditor: NSViewRepresentable {
             guard let storage = textView.textStorage else { return }
             let fullString = textView.string
             let fullRange = NSRange(location: 0, length: (fullString as NSString).length)
+            let activeBaseFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .regular)
+            let activeBoldFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .semibold)
 
             storage.beginEditing()
             storage.setAttributes([
-                .font: Self.baseFont,
+                .font: activeBaseFont,
                 .foregroundColor: NSColor.labelColor,
             ], range: fullRange)
 
             if let regex = Self.keywordRegex {
                 for match in regex.matches(in: fullString, range: fullRange) {
                     storage.addAttributes([
-                        .font: Self.boldFont,
+                        .font: activeBoldFont,
                         .foregroundColor: Self.keywordColor,
                     ], range: match.range)
                 }

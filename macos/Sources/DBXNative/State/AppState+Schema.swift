@@ -386,6 +386,52 @@ extension AppState {
         }
     }
 
+    func renameTable(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        oldName: String,
+        newName: String
+    ) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != oldName else { return }
+        if isReadOnlyConnection(connectionID) {
+            errorMessage = "当前连接已开启只读保护模式，无法重命名表。"
+            statusMessage = "只读模式已拦截"
+            return
+        }
+
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let oldTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: oldName)
+        let newTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: trimmed)
+        let sql = isPG
+            ? "ALTER TABLE \(oldTarget) RENAME TO \(quoteIdent(trimmed, isPG: true));"
+            : "RENAME TABLE \(oldTarget) TO \(newTarget);"
+
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
+            for idx in sqlTabs.indices where sqlTabs[idx].connectionID == connectionID
+                && sqlTabs[idx].database == database
+                && sqlTabs[idx].schema == schema
+                && sqlTabs[idx].tableName == oldName {
+                sqlTabs[idx].tableName = trimmed
+                sqlTabs[idx].title = trimmed
+            }
+            if selectedTable == oldName {
+                selectedTable = trimmed
+            }
+            statusMessage = "已将表「\(oldName)」重命名为「\(trimmed)」"
+            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "重命名表失败"
+        }
+    }
+
     func duplicateTable(
         connectionID: String,
         database: String,

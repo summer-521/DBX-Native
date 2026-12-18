@@ -4,10 +4,22 @@ import SwiftUI
 enum DesignerSubTab: String, CaseIterable, Identifiable {
     case fields = "字段"
     case indexes = "索引"
+    case foreignKeys = "外键"
     case options = "选项与注释"
     case sqlPreview = "SQL 预览"
 
     var id: String { rawValue }
+}
+
+struct DesignerForeignKeyRow: Identifiable, Hashable {
+    let id: UUID = UUID()
+    var originalName: String?
+    var name: String
+    var columnName: String
+    var referencedTable: String
+    var referencedColumn: String
+    var onDelete: String = "RESTRICT"
+    var onUpdate: String = "RESTRICT"
 }
 
 /// 字段类型与长度/小数点/无符号/自增的联动规则（对齐 DBX / Navicat）
@@ -189,8 +201,10 @@ struct TableDesignerDraft: Identifiable {
     var originalPrimaryKeyColumns: [String] = []
     var fields: [DesignerFieldRow]
     var indexes: [DesignerIndexRow] = []
+    var foreignKeys: [DesignerForeignKeyRow] = []
     var deletedFieldNames: [String] = []
     var deletedIndexNames: [String] = []
+    var deletedForeignKeyNames: [String] = []
 
     var tabTitle: String {
         if isNewTable {
@@ -228,6 +242,15 @@ struct TableDesignerDraft: Identifiable {
                     let prefix = idx.indexKind == "UNIQUE" ? "UNIQUE KEY" : (idx.indexKind == "FULLTEXT" ? "FULLTEXT KEY" : "KEY")
                     lines.append("  \(prefix) \(q(idx.name.trimmingCharacters(in: .whitespaces))) (\(cols)) USING \(idx.indexMethod)")
                 }
+            }
+            for fk in foreignKeys where !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
+                && !fk.referencedTable.trimmingCharacters(in: .whitespaces).isEmpty
+                && !fk.referencedColumn.trimmingCharacters(in: .whitespaces).isEmpty {
+                let fkName = fk.name.trimmingCharacters(in: .whitespaces).isEmpty
+                    ? "fk_\(tblName)_\(fk.columnName.trimmingCharacters(in: .whitespaces))"
+                    : fk.name.trimmingCharacters(in: .whitespaces)
+                let refTarget = "\(q(scopeName)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
+                lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(q(fk.columnName.trimmingCharacters(in: .whitespaces)))) REFERENCES \(refTarget) (\(q(fk.referencedColumn.trimmingCharacters(in: .whitespaces)))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate)")
             }
 
             var tail = ""
@@ -377,6 +400,25 @@ struct TableDesignerDraft: Identifiable {
                 }
             }
 
+            // 4.5 外键变更
+            for delFK in deletedForeignKeyNames {
+                if isPG {
+                    stmts.append("ALTER TABLE \(origTarget) DROP CONSTRAINT IF EXISTS \(q(delFK));")
+                } else {
+                    stmts.append("ALTER TABLE \(origTarget) DROP FOREIGN KEY \(q(delFK));")
+                }
+            }
+            for fk in foreignKeys where fk.originalName == nil
+                && !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
+                && !fk.referencedTable.trimmingCharacters(in: .whitespaces).isEmpty
+                && !fk.referencedColumn.trimmingCharacters(in: .whitespaces).isEmpty {
+                let fkName = fk.name.trimmingCharacters(in: .whitespaces).isEmpty
+                    ? "fk_\(origName)_\(fk.columnName.trimmingCharacters(in: .whitespaces))"
+                    : fk.name.trimmingCharacters(in: .whitespaces)
+                let refTarget = "\(q(scopeName)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
+                stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(q(fk.columnName.trimmingCharacters(in: .whitespaces)))) REFERENCES \(refTarget) (\(q(fk.referencedColumn.trimmingCharacters(in: .whitespaces)))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate);")
+            }
+
             // 5. 表选项与注释变更
             if isPG {
                 if tableComment != originalTableComment {
@@ -452,6 +494,7 @@ struct TableDesignerView: View {
     @State private var subTab: DesignerSubTab = .fields
     @State private var selectedFieldID: UUID?
     @State private var selectedIndexID: UUID?
+    @State private var selectedForeignKeyID: UUID?
 
     private var commonTypes: [String] {
         if draft.engine == .postgresql {
@@ -482,6 +525,8 @@ struct TableDesignerView: View {
                 fieldsEditorView
             case .indexes:
                 indexesEditorView
+            case .foreignKeys:
+                foreignKeysEditorView
             case .options:
                 optionsEditorView
             case .sqlPreview:
@@ -588,6 +633,39 @@ struct TableDesignerView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(selectedIndexID == nil)
+            } else if subTab == .foreignKeys {
+                Button {
+                    let firstCol = draft.fields.first(where: { !$0.name.isEmpty })?.name ?? ""
+                    let newFK = DesignerForeignKeyRow(
+                        originalName: nil,
+                        name: "fk_\(draft.tableName.isEmpty ? "tbl" : draft.tableName)_\(draft.foreignKeys.count + 1)",
+                        columnName: firstCol,
+                        referencedTable: "",
+                        referencedColumn: "id"
+                    )
+                    draft.foreignKeys.append(newFK)
+                    selectedForeignKeyID = newFK.id
+                } label: {
+                    Label("添加外键", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    if let id = selectedForeignKeyID,
+                       let idx = draft.foreignKeys.firstIndex(where: { $0.id == id }) {
+                        let removed = draft.foreignKeys.remove(at: idx)
+                        if let orig = removed.originalName {
+                            draft.deletedForeignKeyNames.append(orig)
+                        }
+                        selectedForeignKeyID = draft.foreignKeys.first?.id
+                    }
+                } label: {
+                    Label("删除外键", systemImage: "minus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedForeignKeyID == nil)
             }
 
             Divider()
@@ -998,6 +1076,143 @@ struct TableDesignerView: View {
     }
 
     // MARK: - 选项与注释页
+
+    // MARK: - 外键设计页
+
+    private var foreignKeysEditorView: some View {
+        let fkActions = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"]
+        let fieldNames = draft.fields.map(\.name).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let siblingTables = appState.objects(
+            for: draft.connectionID,
+            database: draft.database,
+            schema: draft.schema,
+            kind: .table
+        ).map(\.name)
+
+        return VStack(spacing: 0) {
+            if draft.foreignKeys.isEmpty {
+                ContentUnavailableView(
+                    "暂无外键约束",
+                    systemImage: "link",
+                    description: Text("点击左上角“添加外键”创建外键约束，并在“SQL 预览”中查看生成的 DDL。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    Text("约束名")
+                        .frame(width: 170, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    columnDivider
+                    Text("本表字段")
+                        .frame(width: 140, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    columnDivider
+                    Text("引用表")
+                        .frame(width: 150, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    columnDivider
+                    Text("引用字段")
+                        .frame(width: 130, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    columnDivider
+                    Text("ON DELETE")
+                        .frame(width: 110, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    columnDivider
+                    Text("ON UPDATE")
+                        .frame(width: 110, alignment: .leading)
+                        .padding(.horizontal, 8)
+                    Spacer()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(height: 26)
+                .background(Color(nsColor: .controlBackgroundColor))
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach($draft.foreignKeys) { $fk in
+                            let isSelected = selectedForeignKeyID == fk.id
+                            HStack(spacing: 0) {
+                                TextField("fk_name", text: $fk.name)
+                                    .textFieldStyle(.plain)
+                                    .font(.callout.monospaced())
+                                    .padding(.horizontal, 8)
+                                    .frame(width: 170)
+                                columnDivider
+                                Picker("", selection: $fk.columnName) {
+                                    Text("选择字段").tag("")
+                                    ForEach(fieldNames, id: \.self) { name in
+                                        Text(name).tag(name)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .padding(.horizontal, 6)
+                                .frame(width: 140)
+                                columnDivider
+                                if !siblingTables.isEmpty {
+                                    Picker("", selection: $fk.referencedTable) {
+                                        Text("选择引用表").tag("")
+                                        ForEach(siblingTables, id: \.self) { t in
+                                            Text(t).tag(t)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .padding(.horizontal, 6)
+                                    .frame(width: 150)
+                                } else {
+                                    TextField("引用表名", text: $fk.referencedTable)
+                                        .textFieldStyle(.plain)
+                                        .font(.callout.monospaced())
+                                        .padding(.horizontal, 8)
+                                        .frame(width: 150)
+                                }
+                                columnDivider
+                                TextField("id", text: $fk.referencedColumn)
+                                    .textFieldStyle(.plain)
+                                    .font(.callout.monospaced())
+                                    .padding(.horizontal, 8)
+                                    .frame(width: 130)
+                                columnDivider
+                                Picker("", selection: $fk.onDelete) {
+                                    ForEach(fkActions, id: \.self) { act in
+                                        Text(act).tag(act)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .padding(.horizontal, 6)
+                                .frame(width: 110)
+                                columnDivider
+                                Picker("", selection: $fk.onUpdate) {
+                                    ForEach(fkActions, id: \.self) { act in
+                                        Text(act).tag(act)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .padding(.horizontal, 6)
+                                .frame(width: 110)
+                                Spacer()
+                            }
+                            .frame(height: 28)
+                            .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                selectedForeignKeyID = fk.id
+                            }
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     private var optionsEditorView: some View {
         ScrollView {

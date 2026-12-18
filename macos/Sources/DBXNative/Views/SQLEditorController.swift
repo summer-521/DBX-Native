@@ -437,6 +437,18 @@ final class SQLEditorController {
         }
     }
 
+    func insertSnippet(_ snippetBody: String) {
+        guard let tv = textView else { return }
+        let range = tv.selectedRange()
+        if tv.shouldChangeText(in: range, replacementString: snippetBody) {
+            tv.replaceCharacters(in: range, with: snippetBody)
+            tv.didChangeText()
+            let newCursor = range.location + (snippetBody as NSString).length
+            tv.setSelectedRange(NSRange(location: newCursor, length: 0))
+            tv.window?.makeFirstResponder(tv)
+        }
+    }
+
     func transformCase(uppercase: Bool) {
         guard let tv = textView else { return }
         let nsText = tv.string as NSString

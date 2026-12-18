@@ -56,6 +56,10 @@ struct ConnectionEditorSheet: View {
     @State private var database: String = ""
     @State private var useTLS: Bool = false
     @State private var selectedGroupID: String = ""
+    @State private var environment: ConnectionEnvironment = .none
+    @State private var isReadOnly: Bool = false
+    @State private var uriInput: String = ""
+    @State private var uriParseHint: String? = nil
 
     // SSH 跳板机配置
     @State private var sshEnabled: Bool = false
@@ -90,6 +94,32 @@ struct ConnectionEditorSheet: View {
             .padding(20)
 
             Form {
+                if !isEditing {
+                    Section("从连接串快速解析") {
+                        HStack(spacing: 8) {
+                            TextField(
+                                "连接串 URI",
+                                text: $uriInput,
+                                prompt: Text("mysql://user:pass@host:3306/db 或 postgres:// / redis://")
+                            )
+                            .onSubmit {
+                                parseConnectionURI()
+                            }
+                            Button("解析填入") {
+                                parseConnectionURI()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if let uriParseHint {
+                            Text(uriParseHint)
+                                .font(.caption)
+                                .foregroundStyle(uriParseHint.hasPrefix("已解析") ? .green : .orange)
+                        }
+                    }
+                }
+
                 Section("基本配置") {
                     Picker("数据库类型", selection: $engine) {
                         ForEach(DatabaseEngine.allCases) { item in
@@ -134,6 +164,25 @@ struct ConnectionEditorSheet: View {
                         text: $database
                     )
                     Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
+                }
+
+                Section("安全与环境标识") {
+                    Picker("环境标识", selection: $environment) {
+                        ForEach(ConnectionEnvironment.allCases) { env in
+                            HStack(spacing: 6) {
+                                if env != .none {
+                                    Circle()
+                                        .fill(env.tintColor)
+                                        .frame(width: 7, height: 7)
+                                }
+                                Text(env.displayName)
+                            }
+                            .tag(env)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("只读保护模式（阻止写入、修改与删除操作）", isOn: $isReadOnly)
                 }
 
                 Section("SSH 跳板机隧道") {
@@ -216,7 +265,7 @@ struct ConnectionEditorSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 520, height: sshEnabled ? 620 : 480)
+        .frame(width: 540, height: sshEnabled ? 680 : 580)
         .onAppear {
             if let existing = appState.editingProfile {
                 name = existing.name
@@ -228,6 +277,8 @@ struct ConnectionEditorSheet: View {
                 database = existing.database
                 useTLS = existing.useTLS
                 selectedGroupID = existing.groupID ?? ""
+                environment = existing.environment
+                isReadOnly = existing.isReadOnly
                 if let ssh = existing.sshTunnel {
                     sshEnabled = ssh.enabled
                     sshHost = ssh.host
@@ -275,8 +326,72 @@ struct ConnectionEditorSheet: View {
             database: database,
             useTLS: useTLS,
             sshTunnel: ssh,
-            groupID: selectedGroupID.isEmpty ? nil : selectedGroupID
+            groupID: selectedGroupID.isEmpty ? nil : selectedGroupID,
+            environment: environment,
+            isReadOnly: isReadOnly
         )
+    }
+
+    private func parseConnectionURI() {
+        let raw = uriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              let parsedHost = comps.host, !parsedHost.isEmpty
+        else {
+            uriParseHint = "无法解析，请确认格式如 mysql://user:pass@127.0.0.1:3306/db"
+            return
+        }
+
+        switch scheme {
+        case "mysql", "mysql2":
+            engine = .mysql
+        case "mariadb":
+            engine = .mariadb
+        case "postgres", "postgresql":
+            engine = .postgresql
+        case "redis":
+            engine = .redis
+        case "rediss":
+            engine = .redis
+            useTLS = true
+        default:
+            uriParseHint = "不支持的协议：\(scheme)（支持 mysql / mariadb / postgres / redis）"
+            return
+        }
+
+        host = parsedHost
+        portText = String(comps.port ?? Int(engine.defaultPort))
+        if let user = comps.user {
+            username = user
+        } else if engine == .redis {
+            username = ""
+        }
+        if let pass = comps.password {
+            password = pass
+        }
+        let pathDB = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !pathDB.isEmpty {
+            database = pathDB
+        } else if engine == .redis {
+            database = "0"
+        }
+
+        if let queryItems = comps.queryItems {
+            for item in queryItems {
+                let key = item.name.lowercased()
+                let val = (item.value ?? "").lowercased()
+                if (key == "ssl" || key == "tls") && (val == "true" || val == "1" || val == "require") {
+                    useTLS = true
+                } else if key == "sslmode" && val != "disable" && !val.isEmpty {
+                    useTLS = true
+                }
+            }
+        }
+
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            name = pathDB.isEmpty ? "\(engine.displayName) @ \(parsedHost)" : "\(pathDB) @ \(parsedHost)"
+        }
+        uriParseHint = "已解析 \(engine.displayName) 连接配置（\(parsedHost):\(portText)）"
     }
 
     private func runTest() async {

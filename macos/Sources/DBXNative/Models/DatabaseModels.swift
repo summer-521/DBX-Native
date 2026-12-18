@@ -61,6 +61,42 @@ struct ConnectionGroup: Identifiable, Hashable, Codable, Sendable {
     var name: String
 }
 
+enum ConnectionEnvironment: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case none
+    case dev
+    case staging
+    case prod
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: "无"
+        case .dev: "开发"
+        case .staging: "测试"
+        case .prod: "生产"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .none: ""
+        case .dev: "DEV"
+        case .staging: "TEST"
+        case .prod: "PROD"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .none: .clear
+        case .dev: .blue
+        case .staging: .orange
+        case .prod: .red
+        }
+    }
+}
+
 struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var id: String = UUID().uuidString
     var name: String
@@ -72,6 +108,56 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var useTLS: Bool = false
     var sshTunnel: SSHTunnelProfile? = nil
     var groupID: String? = nil
+    var environment: ConnectionEnvironment = .none
+    var isReadOnly: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, engine, host, port, username, database, useTLS, sshTunnel, groupID, environment, isReadOnly
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        engine: DatabaseEngine,
+        host: String,
+        port: UInt16,
+        username: String,
+        database: String,
+        useTLS: Bool = false,
+        sshTunnel: SSHTunnelProfile? = nil,
+        groupID: String? = nil,
+        environment: ConnectionEnvironment = .none,
+        isReadOnly: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.engine = engine
+        self.host = host
+        self.port = port
+        self.username = username
+        self.database = database
+        self.useTLS = useTLS
+        self.sshTunnel = sshTunnel
+        self.groupID = groupID
+        self.environment = environment
+        self.isReadOnly = isReadOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decode(String.self, forKey: .name)
+        engine = try c.decode(DatabaseEngine.self, forKey: .engine)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(UInt16.self, forKey: .port)
+        username = try c.decode(String.self, forKey: .username)
+        database = try c.decode(String.self, forKey: .database)
+        useTLS = try c.decodeIfPresent(Bool.self, forKey: .useTLS) ?? false
+        sshTunnel = try c.decodeIfPresent(SSHTunnelProfile.self, forKey: .sshTunnel)
+        groupID = try c.decodeIfPresent(String.self, forKey: .groupID)
+        environment = try c.decodeIfPresent(ConnectionEnvironment.self, forKey: .environment) ?? .none
+        isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
+    }
 
     static let sampleProfiles: [ConnectionProfile] = [
         ConnectionProfile(
@@ -294,6 +380,25 @@ struct NamedQueryResult: Identifiable, Sendable {
     var result: QueryResultSet
 }
 
+struct QueryLogEntry: Identifiable, Sendable {
+    let id: UUID = UUID()
+    let timestamp: Date
+    let sql: String
+    let succeeded: Bool
+    let durationMs: UInt64
+    let affectedRows: UInt64
+    let rowCount: Int
+    let message: String
+}
+
+struct SavedSessionTab: Codable, Sendable {
+    let title: String
+    let connectionID: String
+    let database: String?
+    let schema: String?
+    let sqlText: String
+}
+
 struct CellCoordinate: Hashable, Sendable {
     let row: Int
     let col: Int
@@ -310,6 +415,10 @@ struct SQLWorkspaceTab: Identifiable {
     var result: QueryResultSet?
     var resultSets: [NamedQueryResult] = []
     var activeResultIndex: Int = 0
+    var executionLogs: [QueryLogEntry] = []
+    var showingMessages: Bool = false
+    var manualTransactionMode: Bool = false
+    var hasOpenTransaction: Bool = false
     var columns: [ColumnMetadata] = []
     var selectedRowIndex: Int?
     var pendingEdits: [CellCoordinate: String?] = [:]
@@ -457,4 +566,57 @@ struct SQLCompletionItem: Identifiable, Hashable, Sendable {
     let text: String
     let kind: SQLCompletionKind
     let detail: String?
+}
+
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+struct AppPreferences: Codable, Equatable, Sendable {
+    var editorFontSize: Double = 12.0
+    var defaultPageSize: Int = 1000
+    var autoCompletionEnabled: Bool = true
+    var appearance: AppAppearanceMode = .system
+}
+
+struct SQLSnippet: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var trigger: String
+    var title: String
+    var body: String
+
+    static let defaults: [SQLSnippet] = [
+        SQLSnippet(trigger: "sel", title: "基础查询 (LIMIT 100)", body: "SELECT *\nFROM table_name\nLIMIT 100;"),
+        SQLSnippet(trigger: "cnt", title: "统计表行数", body: "SELECT COUNT(*) AS total\nFROM table_name;"),
+        SQLSnippet(trigger: "grp", title: "分组聚合排序", body: "SELECT col, COUNT(*) AS cnt\nFROM table_name\nGROUP BY col\nORDER BY cnt DESC\nLIMIT 50;"),
+        SQLSnippet(trigger: "upd", title: "按条件更新", body: "UPDATE table_name\nSET col = 'value'\nWHERE id = 1;"),
+        SQLSnippet(trigger: "ins", title: "插入记录", body: "INSERT INTO table_name (col1, col2)\nVALUES ('val1', 'val2');"),
+        SQLSnippet(trigger: "idx", title: "创建普通索引", body: "CREATE INDEX idx_table_col ON table_name (col);"),
+    ]
+}
+
+struct ConnectionBackupPayload: Codable, Sendable {
+    let exportedAt: Date
+    let groups: [ConnectionGroup]
+    let profiles: [ConnectionProfile]
 }

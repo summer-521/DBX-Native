@@ -37,6 +37,7 @@ extension AppState {
         activeTabID = tab.id
         showingObjectBrowser = false
         statusMessage = "已新建查询"
+        persistSessionTabs()
     }
 
     func selectTab(_ tabID: UUID) async {
@@ -73,6 +74,7 @@ extension AppState {
     func closeTab(_ tabID: UUID) {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
         sqlTabs.remove(at: idx)
+        persistSessionTabs()
         if activeTabID == tabID {
             let nextIdx = min(idx, sqlTabs.count - 1)
             activeTabID = nextIdx >= 0 ? sqlTabs[nextIdx].id : nil
@@ -118,7 +120,7 @@ extension AppState {
             schema: effectiveSchema,
             tableName: tableName
         )
-        let defaultPageSize = 1000
+        let defaultPageSize = max(50, preferences.defaultPageSize)
         let quotedSQL = "SELECT *\nFROM \(target)\nLIMIT \(defaultPageSize);"
 
         let tab = SQLWorkspaceTab(
@@ -342,6 +344,7 @@ extension AppState {
             } else {
                 statusMessage = "已切换连接至「\(targetProfile.name)」，请选择数据库"
             }
+            persistSessionTabs()
         } catch {
             let formatted = formatError(error)
             errorMessage = formatted
@@ -378,6 +381,7 @@ extension AppState {
             }
             statusMessage = "已切换数据库至 \(toDatabase)"
         }
+        persistSessionTabs()
     }
 
     func switchTabSchema(tabID: UUID, toSchema: String) async {
@@ -393,6 +397,7 @@ extension AppState {
             selectedSchema = toSchema
         }
         statusMessage = "已切换 Schema 至 \(db).\(toSchema)"
+        persistSessionTabs()
     }
 
     func selectResultSet(index: Int) {
@@ -400,10 +405,160 @@ extension AppState {
               index >= 0,
               index < sqlTabs[idx].resultSets.count
         else { return }
+        sqlTabs[idx].showingMessages = false
         sqlTabs[idx].activeResultIndex = index
         sqlTabs[idx].result = sqlTabs[idx].resultSets[index].result
         sqlTabs[idx].selectedRowIndex = sqlTabs[idx].result?.rows.isEmpty == false ? 0 : nil
         sqlTabs[idx].pendingEdits = [:]
+    }
+
+    func clearExecutionLogs() {
+        guard let idx = activeTabIndex else { return }
+        sqlTabs[idx].executionLogs = []
+    }
+
+    // MARK: - 只读保护检测、查询中止与手动事务控制
+
+    func isWriteSQL(_ sql: String) -> Bool {
+        // 去除前导注释与空白后检查首关键字
+        var s = sql.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            if s.hasPrefix("--") {
+                if let nl = s.firstIndex(of: "\n") {
+                    s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                return false
+            }
+            if s.hasPrefix("/*"), let endRange = s.range(of: "*/") {
+                s = String(s[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+        let firstWord = s.split(whereSeparator: { $0.isWhitespace || $0 == "(" || $0 == ";" }).first?.uppercased() ?? ""
+        let writeKeywords: Set<String> = [
+            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE",
+            "CREATE", "REPLACE", "GRANT", "REVOKE", "RENAME", "MERGE", "CALL", "LOAD"
+        ]
+        return writeKeywords.contains(firstWord)
+    }
+
+    func cancelActiveQuery() {
+        activeQueryTask?.cancel()
+        activeQueryTask = nil
+        isQueryRunning = false
+        isBusy = false
+        if let idx = activeTabIndex {
+            sqlTabs[idx].statusMessage = "查询已取消"
+            sqlTabs[idx].executionLogs.append(
+                QueryLogEntry(
+                    timestamp: Date(),
+                    sql: "CANCEL",
+                    succeeded: false,
+                    durationMs: 0,
+                    affectedRows: 0,
+                    rowCount: 0,
+                    message: "用户手动中止了查询执行"
+                )
+            )
+        }
+        statusMessage = "查询已中止"
+    }
+
+    func toggleTransactionMode() async {
+        guard let idx = activeTabIndex else { return }
+        let connID = sqlTabs[idx].connectionID
+        if isReadOnlyConnection(connID) {
+            errorMessage = "当前连接已开启只读保护模式，无法开启写入事务。"
+            return
+        }
+        let nextManual = !sqlTabs[idx].manualTransactionMode
+        if nextManual {
+            sqlTabs[idx].manualTransactionMode = true
+            do {
+                _ = try await backend.executeSQL(
+                    connectionId: connID,
+                    sql: "BEGIN",
+                    database: sqlTabs[idx].database,
+                    schema: sqlTabs[idx].schema
+                )
+                sqlTabs[idx].hasOpenTransaction = true
+                sqlTabs[idx].executionLogs.append(
+                    QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）")
+                )
+                statusMessage = "已开启手动事务 (BEGIN)"
+            } catch {
+                sqlTabs[idx].manualTransactionMode = false
+                errorMessage = formatError(error)
+            }
+        } else {
+            if sqlTabs[idx].hasOpenTransaction {
+                await commitTransaction()
+            }
+            if let currentIdx = activeTabIndex {
+                sqlTabs[currentIdx].manualTransactionMode = false
+            }
+            statusMessage = "已切换回自动提交模式"
+        }
+    }
+
+    func commitTransaction() async {
+        guard let idx = activeTabIndex else { return }
+        let tab = sqlTabs[idx]
+        do {
+            _ = try await backend.executeSQL(
+                connectionId: tab.connectionID,
+                sql: "COMMIT",
+                database: tab.database,
+                schema: tab.schema
+            )
+            sqlTabs[idx].hasOpenTransaction = false
+            sqlTabs[idx].executionLogs.append(
+                QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)")
+            )
+            if sqlTabs[idx].manualTransactionMode {
+                _ = try? await backend.executeSQL(
+                    connectionId: tab.connectionID,
+                    sql: "BEGIN",
+                    database: tab.database,
+                    schema: tab.schema
+                )
+                sqlTabs[idx].hasOpenTransaction = true
+            }
+            statusMessage = "事务已提交 (COMMIT)"
+        } catch {
+            errorMessage = formatError(error)
+        }
+    }
+
+    func rollbackTransaction() async {
+        guard let idx = activeTabIndex else { return }
+        let tab = sqlTabs[idx]
+        do {
+            _ = try await backend.executeSQL(
+                connectionId: tab.connectionID,
+                sql: "ROLLBACK",
+                database: tab.database,
+                schema: tab.schema
+            )
+            sqlTabs[idx].hasOpenTransaction = false
+            sqlTabs[idx].executionLogs.append(
+                QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)")
+            )
+            if sqlTabs[idx].manualTransactionMode {
+                _ = try? await backend.executeSQL(
+                    connectionId: tab.connectionID,
+                    sql: "BEGIN",
+                    database: tab.database,
+                    schema: tab.schema
+                )
+                sqlTabs[idx].hasOpenTransaction = true
+            }
+            statusMessage = "事务已回滚 (ROLLBACK)"
+        } catch {
+            errorMessage = formatError(error)
+        }
     }
 
     func requestOpenFindBar(showReplace: Bool) {
@@ -496,6 +651,24 @@ extension AppState {
         guard !trimmed.isEmpty else { return }
 
         let eng = engine(for: connID)
+        let statements = backend.splitSQLStatements(engine: eng, sql: trimmed)
+        let execList = statements.isEmpty ? [trimmed] : statements
+
+        // 只读保护拦截
+        if isReadOnlyConnection(connID), execList.contains(where: { isWriteSQL($0) }) {
+            let roMsg = "当前连接已开启只读保护模式，已阻止写入/修改/删除操作。如需修改请在连接设置中关闭只读保护。"
+            if let idx = targetIdx, idx < sqlTabs.count {
+                sqlTabs[idx].errorMessage = roMsg
+                sqlTabs[idx].statusMessage = "只读模式已拦截"
+                sqlTabs[idx].executionLogs.append(
+                    QueryLogEntry(timestamp: Date(), sql: trimmed, succeeded: false, durationMs: 0, affectedRows: 0, rowCount: 0, message: roMsg)
+                )
+            }
+            errorMessage = roMsg
+            statusMessage = "只读模式已拦截"
+            return
+        }
+
         if !bypassSafetyCheck, let reason = backend.checkSQLRisk(engine: eng, sql: trimmed) {
             pendingDangerousSQL = trimmed
             pendingDangerousConnectionID = connID
@@ -505,126 +678,174 @@ extension AppState {
             return
         }
 
-        isBusy = true
-        errorMessage = nil
-        if let idx = targetIdx {
-            sqlTabs[idx].errorMessage = nil
+        // 若当前连接尚未建立（例如会话恢复后首次执行），自动建立连接
+        if !connectedIDs.contains(connID), let targetProfile = profile(for: connID) {
+            await selectAndConnect(profile: targetProfile)
+            guard connectedIDs.contains(connID) else { return }
         }
-        defer { isBusy = false }
 
-        let statements = backend.splitSQLStatements(engine: eng, sql: trimmed)
-        let execList = statements.isEmpty ? [trimmed] : statements
+        activeQueryTask?.cancel()
+        isBusy = true
+        isQueryRunning = true
+        errorMessage = nil
+        if let idx = targetIdx, idx < sqlTabs.count {
+            sqlTabs[idx].errorMessage = nil
+            sqlTabs[idx].showingMessages = false
+        }
 
-        do {
-            var collectedResults: [NamedQueryResult] = []
-            var lastResult: QueryResultSet?
-            var totalAffected: UInt64 = 0
-            var totalTimeMs: UInt64 = 0
-
-            for (stmtIdx, stmt) in execList.enumerated() {
-                let res = try await backend.executeSQL(
-                    connectionId: connID,
-                    sql: stmt,
-                    database: db,
-                    schema: schema
-                )
-                totalAffected += res.affectedRows
-                totalTimeMs += res.executionTimeMs
-                lastResult = res
-                collectedResults.append(
-                    NamedQueryResult(
-                        title: "结果 \(stmtIdx + 1)",
-                        sql: stmt,
-                        result: res
-                    )
-                )
+        let task = Task { @MainActor in
+            defer {
+                isBusy = false
+                isQueryRunning = false
+                activeQueryTask = nil
             }
 
-            if let finalRes = lastResult {
-                let combinedResult: QueryResultSet
-                if execList.count > 1 && finalRes.columns.isEmpty {
-                    combinedResult = QueryResultSet(
-                        columns: [],
-                        columnTypes: [],
-                        rows: [],
-                        affectedRows: totalAffected,
-                        executionTimeMs: totalTimeMs
+            do {
+                var collectedResults: [NamedQueryResult] = []
+                var lastResult: QueryResultSet?
+                var totalAffected: UInt64 = 0
+                var totalTimeMs: UInt64 = 0
+
+                for (stmtIdx, stmt) in execList.enumerated() {
+                    try Task.checkCancellation()
+                    let res = try await backend.executeSQL(
+                        connectionId: connID,
+                        sql: stmt,
+                        database: db,
+                        schema: schema
                     )
-                } else {
-                    combinedResult = finalRes
-                }
-
-                if let idx = targetIdx, idx < sqlTabs.count {
-                    // 多条语句时，优先展示第一条带结果集的查询（或最后一条）
-                    let preferredIndex = collectedResults.firstIndex(where: { !$0.result.columns.isEmpty }) ?? max(0, collectedResults.count - 1)
-                    let displayResult = execList.count > 1
-                        ? (collectedResults.indices.contains(preferredIndex) ? collectedResults[preferredIndex].result : combinedResult)
-                        : combinedResult
-                    sqlTabs[idx].resultSets = execList.count > 1 ? collectedResults : []
-                    sqlTabs[idx].activeResultIndex = execList.count > 1 ? preferredIndex : 0
-                    sqlTabs[idx].result = displayResult
-                    sqlTabs[idx].pendingEdits = [:]
-                    sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
-                    let msg: String
-                    if execList.count > 1 {
-                        msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms"
-                    } else {
-                        msg = displayResult.columns.isEmpty
-                            ? "执行成功 · 影响 \(displayResult.affectedRows) 行 · \(displayResult.executionTimeMs) ms"
-                            : "共 \(displayResult.rows.count) 行 · 耗时 \(displayResult.executionTimeMs) ms"
+                    try Task.checkCancellation()
+                    totalAffected += res.affectedRows
+                    totalTimeMs += res.executionTimeMs
+                    lastResult = res
+                    collectedResults.append(
+                        NamedQueryResult(
+                            title: "结果 \(stmtIdx + 1)",
+                            sql: stmt,
+                            result: res
+                        )
+                    )
+                    if let idx = targetIdx, idx < sqlTabs.count {
+                        let summary = res.columns.isEmpty
+                            ? "影响 \(res.affectedRows) 行 · \(res.executionTimeMs) ms"
+                            : "返回 \(res.rows.count) 行 · \(res.executionTimeMs) ms"
+                        sqlTabs[idx].executionLogs.append(
+                            QueryLogEntry(
+                                timestamp: Date(),
+                                sql: stmt,
+                                succeeded: true,
+                                durationMs: res.executionTimeMs,
+                                affectedRows: res.affectedRows,
+                                rowCount: res.rows.count,
+                                message: summary
+                            )
+                        )
                     }
-                    sqlTabs[idx].statusMessage = msg
-                    statusMessage = msg
-                } else {
-                    statusMessage = "执行成功 · 影响 \(totalAffected) 行 · \(totalTimeMs) ms"
                 }
 
+                if let finalRes = lastResult {
+                    let combinedResult: QueryResultSet
+                    if execList.count > 1 && finalRes.columns.isEmpty {
+                        combinedResult = QueryResultSet(
+                            columns: [],
+                            columnTypes: [],
+                            rows: [],
+                            affectedRows: totalAffected,
+                            executionTimeMs: totalTimeMs
+                        )
+                    } else {
+                        combinedResult = finalRes
+                    }
+
+                    if let idx = targetIdx, idx < sqlTabs.count {
+                        let preferredIndex = collectedResults.firstIndex(where: { !$0.result.columns.isEmpty }) ?? max(0, collectedResults.count - 1)
+                        let displayResult = execList.count > 1
+                            ? (collectedResults.indices.contains(preferredIndex) ? collectedResults[preferredIndex].result : combinedResult)
+                            : combinedResult
+                        sqlTabs[idx].resultSets = execList.count > 1 ? collectedResults : []
+                        sqlTabs[idx].activeResultIndex = execList.count > 1 ? preferredIndex : 0
+                        sqlTabs[idx].result = displayResult
+                        sqlTabs[idx].pendingEdits = [:]
+                        sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
+                        let msg: String
+                        if execList.count > 1 {
+                            msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms"
+                        } else {
+                            msg = displayResult.columns.isEmpty
+                                ? "执行成功 · 影响 \(displayResult.affectedRows) 行 · \(displayResult.executionTimeMs) ms"
+                                : "共 \(displayResult.rows.count) 行 · 耗时 \(displayResult.executionTimeMs) ms"
+                        }
+                        sqlTabs[idx].statusMessage = msg
+                        statusMessage = msg
+                    } else {
+                        statusMessage = "执行成功 · 影响 \(totalAffected) 行 · \(totalTimeMs) ms"
+                    }
+
+                    recordHistory(
+                        sql: trimmed,
+                        database: db,
+                        durationMs: totalTimeMs,
+                        rowCount: combinedResult.rows.count,
+                        error: nil
+                    )
+                }
+
+                let upper = trimmed.uppercased()
+                if (upper.contains("DROP ") || upper.contains("CREATE ") || upper.contains("ALTER ") || upper.contains("TRUNCATE ")),
+                   let db {
+                    if upper.contains("DATABASE") || upper.contains("SCHEMA") {
+                        if let dbs = try? await backend.listDatabases(connectionId: connID) {
+                            databasesByConnection[connID] = dbs
+                        }
+                        if isPostgreSQL(connectionID: connID) {
+                            await loadDatabaseSchemas(connectionID: connID, database: db, forceRefresh: true)
+                        }
+                    } else {
+                        await loadDatabaseObjects(connectionID: connID, database: db, schema: schema, forceRefresh: true)
+                    }
+                }
+            } catch is CancellationError {
+                if let idx = targetIdx, idx < sqlTabs.count {
+                    sqlTabs[idx].statusMessage = "查询已取消"
+                }
+                statusMessage = "查询已取消"
+            } catch {
+                let formatted = formatError(error)
+                if let idx = targetIdx, idx < sqlTabs.count {
+                    if sqlTabs[idx].tableName == nil {
+                        sqlTabs[idx].result = nil
+                        sqlTabs[idx].resultSets = []
+                        sqlTabs[idx].activeResultIndex = 0
+                        sqlTabs[idx].pendingEdits = [:]
+                        sqlTabs[idx].selectedRowIndex = nil
+                    }
+                    sqlTabs[idx].errorMessage = formatted
+                    sqlTabs[idx].statusMessage = "查询出错"
+                    sqlTabs[idx].executionLogs.append(
+                        QueryLogEntry(
+                            timestamp: Date(),
+                            sql: trimmed,
+                            succeeded: false,
+                            durationMs: 0,
+                            affectedRows: 0,
+                            rowCount: 0,
+                            message: formatted
+                        )
+                    )
+                }
+                errorMessage = formatted
+                statusMessage = "查询出错"
                 recordHistory(
                     sql: trimmed,
                     database: db,
-                    durationMs: totalTimeMs,
-                    rowCount: combinedResult.rows.count,
-                    error: nil
+                    durationMs: 0,
+                    rowCount: 0,
+                    error: formatted
                 )
             }
-
-            let upper = trimmed.uppercased()
-            if (upper.contains("DROP ") || upper.contains("CREATE ") || upper.contains("ALTER ") || upper.contains("TRUNCATE ")),
-               let db {
-                if upper.contains("DATABASE") || upper.contains("SCHEMA") {
-                    if let dbs = try? await backend.listDatabases(connectionId: connID) {
-                        databasesByConnection[connID] = dbs
-                    }
-                    if isPostgreSQL(connectionID: connID) {
-                        await loadDatabaseSchemas(connectionID: connID, database: db, forceRefresh: true)
-                    }
-                } else {
-                    await loadDatabaseObjects(connectionID: connID, database: db, schema: schema, forceRefresh: true)
-                }
-            }
-        } catch {
-            let formatted = formatError(error)
-            if let idx = targetIdx, idx < sqlTabs.count {
-                if sqlTabs[idx].tableName == nil {
-                    sqlTabs[idx].result = nil
-                    sqlTabs[idx].resultSets = []
-                    sqlTabs[idx].activeResultIndex = 0
-                    sqlTabs[idx].pendingEdits = [:]
-                    sqlTabs[idx].selectedRowIndex = nil
-                }
-                sqlTabs[idx].errorMessage = formatted
-                sqlTabs[idx].statusMessage = "查询出错"
-            }
-            errorMessage = formatted
-            statusMessage = "查询出错"
-            recordHistory(
-                sql: trimmed,
-                database: db,
-                durationMs: 0,
-                rowCount: 0,
-                error: formatted
-            )
         }
+        activeQueryTask = task
+        await task.value
     }
 
     func confirmAndRunDangerousSQL() async {

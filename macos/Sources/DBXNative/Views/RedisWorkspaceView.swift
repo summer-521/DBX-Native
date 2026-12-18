@@ -5,6 +5,7 @@ private enum RedisDetailTab: String, CaseIterable, Identifiable {
     case detail = "键详情"
     case cli = "命令行"
     case slowlog = "慢日志"
+    case serverInfo = "服务器信息"
 
     var id: String { rawValue }
 
@@ -13,6 +14,7 @@ private enum RedisDetailTab: String, CaseIterable, Identifiable {
         case .detail: "key.fill"
         case .cli: "terminal"
         case .slowlog: "clock.arrow.circlepath"
+        case .serverInfo: "gauge.with.dots.needle.67percent"
         }
     }
 }
@@ -85,6 +87,9 @@ struct RedisWorkspaceView: View {
     @State private var expandedFolders: Set<String> = []
     @State private var checkedKeys: Set<String> = []
     @State private var showBatchDeleteAlert: Bool = false
+    @State private var showBatchTTLSheet: Bool = false
+    @State private var batchTTLInput: String = "3600"
+    @State private var serverInfoSearch: String = ""
 
     // 右侧工作区页签与详情视图状态
     @State private var activeRightTab: RedisDetailTab = .detail
@@ -268,6 +273,42 @@ struct RedisWorkspaceView: View {
         } message: {
             Text("确认永久删除已勾选的 \(checkedKeys.count) 个 Redis 键吗？此操作不可恢复。")
         }
+        .sheet(isPresented: $showBatchTTLSheet) {
+            VStack(spacing: 0) {
+                HStack {
+                    Label("批量设置 TTL（已选 \(checkedKeys.count) 个键）", systemImage: "clock.badge.checkmark")
+                        .font(.title3.weight(.semibold))
+                    Spacer()
+                }
+                .padding(18)
+
+                Form {
+                    TextField("过期时间（秒，-1 表示永不过期）", text: $batchTTLInput)
+                }
+                .formStyle(.grouped)
+
+                Divider()
+
+                HStack {
+                    Spacer()
+                    Button("取消") {
+                        showBatchTTLSheet = false
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    Button("应用") {
+                        guard let ttl = Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) else { return }
+                        let targets = Array(checkedKeys)
+                        showBatchTTLSheet = false
+                        Task { await appState.batchUpdateRedisTTL(keys: targets, ttl: ttl) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) == nil)
+                }
+                .padding(14)
+            }
+            .frame(width: 400, height: 190)
+        }
         .alert("清空当前 Redis 库", isPresented: $showFlushDBAlert) {
             Button("取消", role: .cancel) {}
             Button("确认清空 (FLUSHDB)", role: .destructive) {
@@ -379,6 +420,17 @@ struct RedisWorkspaceView: View {
                 .disabled(filteredKeys.isEmpty)
 
                 if !checkedKeys.isEmpty {
+                    Button {
+                        batchTTLInput = "3600"
+                        showBatchTTLSheet = true
+                    } label: {
+                        Image(systemName: "clock.badge.checkmark")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .help("批量修改已勾选 \(checkedKeys.count) 个键的 TTL")
+
                     Button {
                         showBatchDeleteAlert = true
                     } label: {
@@ -747,6 +799,8 @@ struct RedisWorkspaceView: View {
                         activeRightTab = tab
                         if tab == .slowlog {
                             Task { await appState.loadRedisSlowlog() }
+                        } else if tab == .serverInfo {
+                            Task { await appState.loadRedisServerInfo() }
                         }
                     } label: {
                         Label(tab.rawValue, systemImage: tab.systemImage)
@@ -776,9 +830,117 @@ struct RedisWorkspaceView: View {
                 cliPane
             case .slowlog:
                 slowlogPane
+            case .serverInfo:
+                serverInfoPane
             }
         }
         .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Redis 服务器信息仪表盘
+
+    private var parsedRedisInfo: [String: String] {
+        var map: [String: String] = [:]
+        for line in appState.redisServerInfoRaw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  let colon = trimmed.firstIndex(of: ":")
+            else { continue }
+            let k = String(trimmed[..<colon])
+            let v = String(trimmed[trimmed.index(after: colon)...])
+            map[k] = v
+        }
+        return map
+    }
+
+    private var serverInfoPane: some View {
+        let info = parsedRedisInfo
+        let hits = Double(info["keyspace_hits"] ?? "0") ?? 0
+        let misses = Double(info["keyspace_misses"] ?? "0") ?? 0
+        let hitRate = (hits + misses) > 0 ? String(format: "%.1f%%", (hits / (hits + misses)) * 100.0) : "—"
+        let uptimeDays = info["uptime_in_days"].map { "\($0) 天" } ?? "—"
+
+        let filteredLines: [String] = {
+            let q = serverInfoSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let all = appState.redisServerInfoRaw.components(separatedBy: .newlines)
+            guard !q.isEmpty else { return all }
+            return all.filter { $0.lowercased().contains(q) }
+        }()
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Redis 服务器状态 (INFO)")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("过滤指标…", text: $serverInfoSearch)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 8)
+                .frame(width: 170, height: 24)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+
+                Button {
+                    Task { await appState.loadRedisServerInfo() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                redisMetricCard(title: "Redis 版本", value: info["redis_version"] ?? "—", icon: "server.rack", tint: .blue)
+                redisMetricCard(title: "运行时长", value: uptimeDays, icon: "clock", tint: .green)
+                redisMetricCard(title: "已连接客户端", value: info["connected_clients"] ?? "—", icon: "person.2", tint: .indigo)
+                redisMetricCard(title: "已用内存 / 峰值", value: "\(info["used_memory_human"] ?? "—") / \(info["used_memory_peak_human"] ?? "—")", icon: "memorychip", tint: .orange)
+                redisMetricCard(title: "缓存命中率", value: hitRate, icon: "target", tint: .teal)
+                redisMetricCard(title: "实时 QPS", value: info["instantaneous_ops_per_sec"].map { "\($0) ops/s" } ?? "—", icon: "bolt.fill", tint: .purple)
+            }
+            .padding(12)
+
+            Divider()
+
+            ScrollView {
+                Text(filteredLines.joined(separator: "\n"))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func redisMetricCard(title: String, value: String, icon: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
     }
 
     // MARK: - 键详情标签页
