@@ -1,14 +1,59 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    weak var mainWindow: NSWindow?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let win = mainWindow ?? sender.windows.first(where: { $0.canBecomeMain }) {
+                win.makeKeyAndOrderFront(nil)
+            }
+            sender.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === mainWindow {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+}
+
+/// Captures the main NSWindow so clicking the red close button (×) hides it instead of terminating.
+private struct MainWindowCloseHider: NSViewRepresentable {
+    let delegate: AppDelegate
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                delegate.mainWindow = window
+                window.delegate = delegate
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window, delegate.mainWindow !== window {
+                delegate.mainWindow = window
+                window.delegate = delegate
+            }
+        }
     }
 }
 
@@ -21,7 +66,10 @@ struct DBXNativeApp: App {
         WindowGroup("DBX Native") {
             ContentView(appState: appState)
                 .frame(minWidth: 1020, minHeight: 660)
-                .preferredColorScheme(appState.preferences.appearance.colorScheme)
+                .background(MainWindowCloseHider(delegate: appDelegate))
+                .onAppear {
+                    appState.applyAppearance()
+                }
         }
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified)
@@ -138,7 +186,9 @@ struct DBXNativeApp: App {
 
         Settings {
             AppSettingsView(appState: appState)
-                .preferredColorScheme(appState.preferences.appearance.colorScheme)
+                .onAppear {
+                    appState.applyAppearance()
+                }
         }
     }
 }

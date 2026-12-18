@@ -122,6 +122,7 @@ final class AppState {
         self.savedQueries = Self.loadSavedQueries()
         self.preferences = Self.loadPreferences()
         self.sqlSnippets = Self.loadSQLSnippets()
+        self.applyAppearance()
         self.restoreSessionTabs()
     }
 
@@ -235,8 +236,27 @@ final class AppState {
     }
 
     func persistPreferences() {
+        applyAppearance()
         if let data = try? JSONEncoder().encode(preferences) {
             UserDefaults.standard.set(data, forKey: Self.preferencesKey)
+        }
+    }
+
+    func applyAppearance() {
+        let targetAppearance: NSAppearance?
+        switch preferences.appearance {
+        case .system:
+            targetAppearance = nil
+        case .light:
+            targetAppearance = NSAppearance(named: .aqua)
+        case .dark:
+            targetAppearance = NSAppearance(named: .darkAqua)
+        }
+        NSApp?.appearance = targetAppearance
+        for window in NSApp?.windows ?? [] {
+            window.appearance = targetAppearance
+            window.invalidateShadow()
+            window.displayIfNeeded()
         }
     }
 

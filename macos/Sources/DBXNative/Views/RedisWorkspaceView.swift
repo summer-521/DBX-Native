@@ -397,9 +397,9 @@ struct RedisWorkspaceView: View {
     private var keyBrowserPane: some View {
         VStack(spacing: 0) {
             // 顶部统计与快捷操作栏
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Text("已加载 \(filteredKeys.count) / 共 \(appState.redisKeys.count) 个 key")
-                    .font(.caption.monospacedDigit())
+                    .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
@@ -414,7 +414,7 @@ struct RedisWorkspaceView: View {
                     }
                 } label: {
                     Text(!filteredKeys.isEmpty && Set(filteredKeys.map(\.key)).isSubset(of: checkedKeys) ? "取消全选" : "全选")
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.plain)
                 .disabled(filteredKeys.isEmpty)
@@ -425,7 +425,7 @@ struct RedisWorkspaceView: View {
                         showBatchTTLSheet = true
                     } label: {
                         Image(systemName: "clock.badge.checkmark")
-                            .font(.caption)
+                            .font(.system(size: 13))
                             .foregroundStyle(.orange)
                     }
                     .buttonStyle(.plain)
@@ -435,7 +435,7 @@ struct RedisWorkspaceView: View {
                         showBatchDeleteAlert = true
                     } label: {
                         Image(systemName: "trash")
-                            .font(.caption)
+                            .font(.system(size: 13))
                             .foregroundStyle(.red)
                     }
                     .buttonStyle(.plain)
@@ -446,7 +446,7 @@ struct RedisWorkspaceView: View {
                     Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.caption)
+                        .font(.system(size: 13))
                 }
                 .buttonStyle(.plain)
                 .help("刷新键列表")
@@ -461,7 +461,7 @@ struct RedisWorkspaceView: View {
                     appState.showNewRedisKeySheet = true
                 } label: {
                     Image(systemName: "plus")
-                        .font(.callout.weight(.medium))
+                        .font(.system(size: 14, weight: .medium))
                 }
                 .buttonStyle(.plain)
                 .help("新建键 (String / Hash / List / Set / ZSet)")
@@ -470,25 +470,25 @@ struct RedisWorkspaceView: View {
                     showFlushDBAlert = true
                 } label: {
                     Image(systemName: "trash.slash")
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("清空当前库 (FLUSHDB)")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             .background(.bar)
 
             // 搜索模式 + 模糊 + 仅无过期
             HStack(spacing: 6) {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.caption)
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                     TextField("匹配模式（如 user:*）", text: $appState.redisPattern)
                         .textFieldStyle(.plain)
-                        .font(.callout)
+                        .font(.system(size: 12.5))
                         .onSubmit {
                             Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
                         }
@@ -498,33 +498,33 @@ struct RedisWorkspaceView: View {
                             Task { await appState.loadRedisKeys(reset: true, patternOverride: "*") }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 9)
+                .frame(height: 27)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
 
                 Toggle(isOn: $fuzzyMatch) {
                     Text("模糊")
-                        .font(.caption)
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
+                .controlSize(.regular)
 
                 Toggle(isOn: $onlyNoExpiration) {
                     Text("仅无过期")
-                        .font(.caption)
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 7)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
             .background(.bar)
 
             // 类型过滤 + 树形 / 列表切换

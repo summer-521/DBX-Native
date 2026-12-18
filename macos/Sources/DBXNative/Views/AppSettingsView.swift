@@ -38,16 +38,18 @@ struct AppSettingsView: View {
             }
 
             Section("SQL 编辑器") {
-                HStack {
-                    Text("编辑器字号")
-                    Spacer()
-                    Stepper(
-                        "\(Int(appState.preferences.editorFontSize)) pt",
-                        value: $appState.preferences.editorFontSize,
-                        in: 10...20,
-                        step: 1
-                    )
-                    .monospacedDigit()
+                LabeledContent("编辑器字号") {
+                    HStack(spacing: 8) {
+                        Text("\(Int(appState.preferences.editorFontSize)) pt")
+                            .monospacedDigit()
+                        Stepper(
+                            "",
+                            value: $appState.preferences.editorFontSize,
+                            in: 10...20,
+                            step: 1
+                        )
+                        .labelsHidden()
+                    }
                 }
                 Toggle("启用实时 SQL 自动补全联想", isOn: $appState.preferences.autoCompletionEnabled)
             }

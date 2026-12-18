@@ -187,34 +187,108 @@ actor PreviewDBXBackend: DBXBackend {
 
 enum KeychainService {
     private static let serviceName = "com.dbx.native.connections"
+    private static let vaultAccount = "__dbx_vault_v1__"
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cachedVault: [String: String]?
+    private nonisolated(unsafe) static var checkedLegacyAccounts: Set<String> = []
 
     static func savePassword(_ password: String, account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var vault = loadVaultLocked()
         if password.isEmpty {
-            deletePassword(account: account)
-            return
+            vault.removeValue(forKey: account)
+        } else {
+            vault[account] = password
         }
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-        var attributes = query
-        attributes[kSecValueData as String] = data
-        SecItemAdd(attributes as CFDictionary, nil)
+        cachedVault = vault
+        checkedLegacyAccounts.insert(account)
+        saveVaultLocked(vault)
+        deleteLegacyItemLocked(account: account)
     }
 
     static func deletePassword(account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
+        lock.lock()
+        defer { lock.unlock() }
+
+        var vault = loadVaultLocked()
+        if vault.removeValue(forKey: account) != nil {
+            cachedVault = vault
+            saveVaultLocked(vault)
+        }
+        checkedLegacyAccounts.insert(account)
+        deleteLegacyItemLocked(account: account)
     }
 
     static func loadPassword(account: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var vault = loadVaultLocked()
+        if let hit = vault[account] {
+            return hit
+        }
+
+        // 自动迁移旧版按连接独立存储的钥匙串记录（每个旧项最多迁移一次，迁移后删除旧记录）
+        if !checkedLegacyAccounts.contains(account) {
+            checkedLegacyAccounts.insert(account)
+            if let legacy = loadLegacyItemLocked(account: account), !legacy.isEmpty {
+                vault[account] = legacy
+                cachedVault = vault
+                saveVaultLocked(vault)
+                deleteLegacyItemLocked(account: account)
+                return legacy
+            }
+        }
+        return ""
+    }
+
+    // MARK: - 单条聚合钥匙串底层读写（优先 SecItemUpdate 以保留授权记录）
+
+    private static func loadVaultLocked() -> [String: String] {
+        if let cachedVault {
+            return cachedVault
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: vaultAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess,
+           let data = item as? Data,
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            cachedVault = decoded
+            return decoded
+        }
+        let empty: [String: String] = [:]
+        cachedVault = empty
+        return empty
+    }
+
+    private static func saveVaultLocked(_ vault: [String: String]) {
+        guard let data = try? JSONEncoder().encode(vault) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: vaultAccount,
+        ]
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary
+        )
+        if updateStatus == errSecItemNotFound {
+            var attributes = query
+            attributes[kSecValueData as String] = data
+            SecItemAdd(attributes as CFDictionary, nil)
+        }
+    }
+
+    private static func loadLegacyItemLocked(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -225,8 +299,17 @@ enum KeychainService {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else {
-            return ""
+            return nil
         }
-        return String(data: data, encoding: .utf8) ?? ""
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func deleteLegacyItemLocked(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 }

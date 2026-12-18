@@ -93,7 +93,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
         }
 
-        coordinator.syncSortIndicators(on: tableView)
+        coordinator.syncSortIndicatorsIfNeeded(on: tableView)
 
         if let row = selectedRowIndex, row >= 0, row < result.rows.count {
             if tableView.selectedRowIndexes.count <= 1 && tableView.selectedRow != row {
@@ -106,6 +106,21 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var rowIndex: Int = -1
         var colIndex: Int = -1
         var wasNullBeforeEdit: Bool = false
+    }
+
+    /// Zero-Auto-Layout cell view for 120fps scrolling on wide tables (50+ columns).
+    private final class FastGridCellView: NSTableCellView {
+        var leadingInset: CGFloat = 4
+        var trailingInset: CGFloat = 4
+
+        override func layout() {
+            super.layout()
+            guard let tf = textField else { return }
+            let h: CGFloat = 17
+            let y = floor((bounds.height - h) / 2.0)
+            let w = max(0, bounds.width - leadingInset - trailingInset)
+            tf.frame = NSRect(x: leadingInset, y: y, width: w, height: h)
+        }
     }
 
     @MainActor
@@ -130,6 +145,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastColumns: [String] = []
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
+        var lastSortColumn: String? = nil
+        var lastSortAscending: Bool = true
         weak var tableView: NSTableView?
 
         init(_ parent: VirtualizedDataGrid) {
@@ -182,7 +199,16 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             lastColumns = result.columns
         }
 
+        func syncSortIndicatorsIfNeeded(on tableView: NSTableView) {
+            if lastSortColumn == parent.sortColumn && lastSortAscending == parent.sortAscending {
+                return
+            }
+            syncSortIndicators(on: tableView)
+        }
+
         func syncSortIndicators(on tableView: NSTableView) {
+            lastSortColumn = parent.sortColumn
+            lastSortAscending = parent.sortAscending
             for tableColumn in tableView.tableColumns {
                 if let idx = dataColIndex(for: tableColumn),
                    let sortCol = parent.sortColumn,
@@ -223,28 +249,25 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             if tableColumn.identifier == Self.rowNumberColumnID {
-                let cell: NSTableCellView
+                let cell: FastGridCellView
                 let label: NSTextField
-                if let reused = tableView.makeView(withIdentifier: Self.rowNumberCellIdentifier, owner: self) as? NSTableCellView,
+                if let reused = tableView.makeView(withIdentifier: Self.rowNumberCellIdentifier, owner: self) as? FastGridCellView,
                    let tf = reused.textField {
                     cell = reused
                     label = tf
                 } else {
-                    cell = NSTableCellView()
+                    cell = FastGridCellView()
                     cell.identifier = Self.rowNumberCellIdentifier
+                    cell.leadingInset = 4
+                    cell.trailingInset = 6
                     let tf = NSTextField(labelWithString: "")
                     tf.font = Self.rowNumberFont
                     tf.textColor = .secondaryLabelColor
                     tf.alignment = .right
                     tf.lineBreakMode = .byTruncatingTail
-                    tf.translatesAutoresizingMaskIntoConstraints = false
+                    tf.maximumNumberOfLines = 1
                     cell.addSubview(tf)
                     cell.textField = tf
-                    NSLayoutConstraint.activate([
-                        tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                        tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
-                        tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                    ])
                     label = tf
                 }
                 label.stringValue = "\(row + 1)"
@@ -257,41 +280,39 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return nil
             }
 
-            let cell: NSTableCellView
+            let cell: FastGridCellView
             let textField: EditableGridTextField
 
-            if let reused = tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? NSTableCellView,
+            if let reused = tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? FastGridCellView,
                let tf = reused.textField as? EditableGridTextField {
                 cell = reused
                 textField = tf
             } else {
-                cell = NSTableCellView()
+                cell = FastGridCellView()
                 cell.identifier = Self.cellIdentifier
+                cell.leadingInset = 4
+                cell.trailingInset = 4
                 let tf = EditableGridTextField()
                 tf.isBordered = false
                 tf.drawsBackground = false
                 tf.focusRingType = .none
                 tf.lineBreakMode = .byTruncatingTail
+                tf.maximumNumberOfLines = 1
                 tf.isEditable = false
                 tf.isSelectable = false
-                tf.translatesAutoresizingMaskIntoConstraints = false
                 tf.delegate = self
                 cell.addSubview(tf)
                 cell.textField = tf
-                NSLayoutConstraint.activate([
-                    tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                    tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-                    tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                ])
                 textField = tf
             }
 
             textField.rowIndex = row
             textField.colIndex = colIndex
 
-            let coord = CellCoordinate(row: row, col: colIndex)
-            let isDirty = parent.pendingEdits.keys.contains(coord)
-            let displayValue = effectiveValue(row: row, col: colIndex)
+            let isDirty = !parent.pendingEdits.isEmpty && parent.pendingEdits.keys.contains(CellCoordinate(row: row, col: colIndex))
+            let displayValue = isDirty
+                ? (parent.pendingEdits[CellCoordinate(row: row, col: colIndex)] ?? nil)
+                : parent.result.rows[row][colIndex]
 
             if isDirty {
                 textField.drawsBackground = true
@@ -301,7 +322,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             if let value = displayValue {
-                textField.stringValue = value
+                // 超长单元格仅渲染前 200 字符并折叠换行，避免 CoreText 排版大段 JSON/文本拖慢滚动
+                if value.count > 200 || value.contains("\n") || value.contains("\r") {
+                    let prefix = value.count > 200 ? String(value.prefix(200)) + "…" : value
+                    textField.stringValue = prefix
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: "")
+                } else {
+                    textField.stringValue = value
+                }
                 textField.font = isDirty ? Self.semiboldFont : Self.regularFont
                 textField.textColor = isDirty ? .systemOrange : .labelColor
             } else {
@@ -328,8 +357,18 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             let currentVal = effectiveValue(row: row, col: dataCol)
+            // 超长或多行内容双击直接打开详情编辑器，避免窄单元格截断误改
+            if let val = currentVal, (val.count > 200 || val.contains("\n") || val.contains("\r")),
+               let inspect = parent.onInspectCell {
+                let colName = parent.result.columns[dataCol]
+                let colType = dataCol < parent.result.columnTypes.count ? parent.result.columnTypes[dataCol] : ""
+                inspect(row, dataCol, colName, colType, val)
+                return
+            }
             tf.wasNullBeforeEdit = (currentVal == nil)
-            if currentVal == nil {
+            if let val = currentVal {
+                tf.stringValue = val
+            } else {
                 tf.stringValue = ""
                 tf.font = Self.regularFont
                 tf.textColor = .labelColor

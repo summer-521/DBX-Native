@@ -30,7 +30,7 @@ extension AppState {
             database: database.isEmpty ? nil : database,
             schema: effectiveSchema,
             tableName: nil,
-            sqlText: contextLabel.isEmpty ? "SELECT 1;\n" : "-- 当前上下文：\(contextLabel)\nSELECT 1;\n",
+            sqlText: contextLabel.isEmpty ? "" : "-- 当前上下文：\(contextLabel)\n",
             statusMessage: "新建查询"
         )
         sqlTabs.append(tab)
@@ -88,7 +88,21 @@ extension AppState {
             } else {
                 selectedTable = nil
                 if activeDesignerID == nil {
-                    showingObjectBrowser = true
+                    if let connID = selectedProfileID, connectedIDs.contains(connID) {
+                        if let db = selectedDatabase,
+                           openedDatabaseKeys.contains(databaseKey(connectionID: connID, database: db)) {
+                            showingObjectBrowser = true
+                        } else {
+                            selectedDatabase = nil
+                            selectedSchema = nil
+                            showingObjectBrowser = false
+                        }
+                    } else {
+                        selectedProfileID = nil
+                        selectedDatabase = nil
+                        selectedSchema = nil
+                        showingObjectBrowser = false
+                    }
                 }
             }
         }
@@ -260,7 +274,8 @@ extension AppState {
     func switchTableViewMode(_ mode: TableTabMode) async {
         guard let idx = activeTabIndex else { return }
         sqlTabs[idx].viewMode = mode
-        if mode == .structure || mode == .ddl {
+        if (mode == .structure && sqlTabs[idx].columns.isEmpty)
+            || (mode == .ddl && sqlTabs[idx].tableDDL.isEmpty) {
             await loadCurrentTabIndexesAndDDL()
         }
     }

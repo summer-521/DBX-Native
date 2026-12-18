@@ -1484,16 +1484,23 @@ struct ContentView: View {
                 if tab.tableName != nil {
                     tableModeStrip(tab: tab)
                     Divider()
-                }
 
-                if tab.tableName != nil && tab.viewMode == .structure {
-                    TableStructureView(appState: appState)
-                } else if tab.tableName != nil && tab.viewMode == .ddl {
-                    TableDDLView(appState: appState)
-                } else if tab.tableName != nil {
-                    // Navicat 风格完整数据窗口：100% 展示数据网格，不占用上方 SQL 编辑器空间
-                    resultGridArea(tab: tab, showExecuteButton: false)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // 使用 ZStack 保持数据网格存活，切换 数据/结构/DDL 时零重建延迟
+                    ZStack {
+                        resultGridArea(tab: tab, showExecuteButton: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(tab.viewMode == .data ? 1 : 0)
+                            .allowsHitTesting(tab.viewMode == .data)
+
+                        if tab.viewMode == .structure {
+                            TableStructureView(appState: appState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if tab.viewMode == .ddl {
+                            TableDDLView(appState: appState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VSplitView {
                         VStack(spacing: 0) {
@@ -1878,7 +1885,7 @@ struct ContentView: View {
             .font(barFont)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .frame(height: 38)
         .background(.bar)
     }
 
@@ -2490,7 +2497,7 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .frame(height: 38)
         .background(.bar)
     }
 

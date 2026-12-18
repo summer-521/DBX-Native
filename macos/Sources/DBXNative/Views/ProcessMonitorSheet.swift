@@ -17,6 +17,7 @@ struct ProcessMonitorSheet: View {
     let connection: ConnectionProfile
 
     @State private var entries: [ProcessEntry] = []
+    @State private var selectedEntryID: ProcessEntry.ID? = nil
     @State private var searchText: String = ""
     @State private var onlyActive: Bool = false
     @State private var autoRefresh: Bool = false
@@ -139,43 +140,48 @@ struct ProcessMonitorSheet: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Table(filteredEntries) {
+                Table(filteredEntries, selection: $selectedEntryID) {
                     TableColumn("ID") { item in
                         Text(item.id)
                             .font(.callout.monospacedDigit())
                     }
-                    .width(min: 58, ideal: 72, max: 96)
+                    .width(min: 52, ideal: 68)
 
                     TableColumn("用户") { item in
                         Text(item.user)
                             .font(.callout)
                             .lineLimit(1)
+                            .help(item.user)
                     }
-                    .width(min: 70, ideal: 95, max: 140)
+                    .width(min: 70, ideal: 95)
 
                     TableColumn("库") { item in
                         Text(item.database)
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .help(item.database)
                     }
-                    .width(min: 70, ideal: 100, max: 150)
+                    .width(min: 64, ideal: 95)
 
                     TableColumn("耗时") { item in
-                        let isSlow = item.timeSeconds >= 5 && item.command.lowercased() != "sleep" && item.state.lowercased() != "idle"
+                        let isSystem = item.user.lowercased() == "system user" || item.command.lowercased().contains("binlog")
+                        let isSlow = !isSystem && item.timeSeconds >= 5 && item.command.lowercased() != "sleep" && item.state.lowercased() != "idle"
                         Text("\(item.timeSeconds)s")
                             .font(.callout.monospacedDigit().weight(isSlow ? .semibold : .regular))
                             .foregroundStyle(isSlow ? (item.timeSeconds >= 30 ? Color.red : Color.orange) : Color.secondary)
                     }
-                    .width(min: 52, ideal: 64, max: 80)
+                    .width(min: 58, ideal: 76)
 
                     TableColumn("状态") { item in
-                        Text(item.state.isEmpty ? item.command : item.state)
-                            .font(.caption)
+                        let statusVal = item.state.isEmpty ? item.command : item.state
+                        Text(statusVal)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .help(statusVal)
                     }
-                    .width(min: 80, ideal: 110, max: 150)
+                    .width(min: 110, ideal: 210)
 
                     TableColumn("SQL / 命令") { item in
                         Text(item.info)
@@ -183,7 +189,7 @@ struct ProcessMonitorSheet: View {
                             .lineLimit(2)
                             .help(item.info)
                     }
-                    .width(min: 200, ideal: 340)
+                    .width(min: 140, ideal: 220)
 
                     TableColumn("操作") { item in
                         if connection.engine.isSQL {
@@ -198,9 +204,46 @@ struct ProcessMonitorSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .width(min: 54, ideal: 60, max: 72)
+                    .width(min: 56, ideal: 64)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: true))
+
+                if let selID = selectedEntryID,
+                   let selected = filteredEntries.first(where: { $0.id == selID }) {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("会话 #\(selected.id) · \(selected.user)\(selected.host.isEmpty ? "" : "@\(selected.host)")")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Button {
+                                let detail = "ID: \(selected.id)\nState: \(selected.state.isEmpty ? selected.command : selected.state)\nSQL: \(selected.info)"
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(detail, forType: .string)
+                                statusText = "已复制会话 #\(selected.id) 详情"
+                            } label: {
+                                Label("复制详情", systemImage: "doc.on.doc")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Text("状态：\(selected.state.isEmpty ? selected.command : selected.state)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if !selected.info.isEmpty {
+                            Text(selected.info)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .lineLimit(4)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+                }
             }
 
             Divider()
