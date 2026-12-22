@@ -65,6 +65,7 @@ final class AppState {
     var activeEditorSelectedSQL: String = ""
     var findBarTriggerToken: Int = 0
     var findBarShowReplace: Bool = false
+    var resultFindTriggerToken: Int = 0
     var designerTabs: [TableDesignerDraft] = []
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
@@ -236,9 +237,54 @@ final class AppState {
     }
 
     var canEditCurrentGrid: Bool {
-        guard let tab = activeTab, tab.tableName != nil, tab.result != nil else { return false }
+        guard let tab = activeTab,
+              let tableName = tab.tableName,
+              let result = tab.result,
+              let db = tab.database
+        else { return false }
         if isReadOnlyConnection(tab.connectionID) { return false }
-        return tab.columns.contains { $0.isPrimaryKey }
+        let scopeKey = objectScopeKey(connectionID: tab.connectionID, database: db, schema: tab.schema)
+        if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
+            return false
+        }
+        if tab.columns.contains(where: \.isPrimaryKey) {
+            return true
+        }
+        if isPostgreSQL(connectionID: tab.connectionID) {
+            return result.columns.contains("__dbx_ctid")
+        }
+        return !result.columns.isEmpty
+    }
+
+    var isCurrentGridKeyless: Bool {
+        guard let tab = activeTab, tab.tableName != nil, canEditCurrentGrid else { return false }
+        return !tab.columns.contains(where: \.isPrimaryKey)
+    }
+
+    func togglePinColumn(_ columnName: String) {
+        guard let idx = activeTabIndex else { return }
+        if let existing = sqlTabs[idx].pinnedColumns.firstIndex(of: columnName) {
+            sqlTabs[idx].pinnedColumns.remove(at: existing)
+        } else {
+            sqlTabs[idx].hiddenColumns.remove(columnName)
+            sqlTabs[idx].pinnedColumns.append(columnName)
+        }
+    }
+
+    func toggleColumnVisibility(_ columnName: String) {
+        guard let idx = activeTabIndex else { return }
+        if sqlTabs[idx].hiddenColumns.contains(columnName) {
+            sqlTabs[idx].hiddenColumns.remove(columnName)
+        } else {
+            sqlTabs[idx].hiddenColumns.insert(columnName)
+            sqlTabs[idx].pinnedColumns.removeAll { $0 == columnName }
+        }
+    }
+
+    func resetColumnLayout() {
+        guard let idx = activeTabIndex else { return }
+        sqlTabs[idx].hiddenColumns.removeAll()
+        sqlTabs[idx].pinnedColumns.removeAll()
     }
 
     func isReadOnlyConnection(_ connectionID: String) -> Bool {

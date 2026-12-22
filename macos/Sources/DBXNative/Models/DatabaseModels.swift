@@ -416,6 +416,55 @@ struct CellCoordinate: Hashable, Sendable {
     let col: Int
 }
 
+enum TableFilterLogic: String, CaseIterable, Identifiable, Sendable {
+    case and = "AND"
+    case or = "OR"
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .and: "满足全部 (AND)"
+        case .or: "满足任一 (OR)"
+        }
+    }
+}
+
+enum TableFilterOperator: String, CaseIterable, Identifiable, Sendable {
+    case equals = "="
+    case notEquals = "!="
+    case greaterThan = ">"
+    case greaterOrEqual = ">="
+    case lessThan = "<"
+    case lessOrEqual = "<="
+    case contains = "LIKE %…%"
+    case like = "LIKE"
+    case notLike = "NOT LIKE"
+    case inList = "IN"
+    case notInList = "NOT IN"
+    case between = "BETWEEN"
+    case isNull = "IS NULL"
+    case isNotNull = "IS NOT NULL"
+
+    var id: String { rawValue }
+
+    var needsValue: Bool {
+        self != .isNull && self != .isNotNull
+    }
+
+    var needsSecondValue: Bool {
+        self == .between
+    }
+}
+
+struct TableFilterRule: Identifiable, Hashable, Sendable {
+    let id: UUID = UUID()
+    var isEnabled: Bool = true
+    var column: String
+    var op: TableFilterOperator = .equals
+    var value: String = ""
+    var secondValue: String = ""
+}
+
 @Observable
 @MainActor
 final class SQLWorkspaceTab: Identifiable {
@@ -450,6 +499,11 @@ final class SQLWorkspaceTab: Identifiable {
     var pageIndex: Int = 0
     var pageSize: Int = 1000
     var filterWhere: String = ""
+    var showVisualFilterBar: Bool = false
+    var filterLogic: TableFilterLogic = .and
+    var filterRules: [TableFilterRule] = []
+    var hiddenColumns: Set<String> = []
+    var pinnedColumns: [String] = []
     var sortColumn: String? = nil
     var sortAscending: Bool = true
     var totalRowCount: Int64? = nil

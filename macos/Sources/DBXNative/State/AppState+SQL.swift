@@ -166,6 +166,9 @@ extension AppState {
             )
             if let idx = tabIndex(for: tabID) {
                 sqlTabs[idx].columns = loadedCols
+                if shouldSelectPGCTID(connectionID: connectionID, database: database, schema: effectiveSchema, tableName: tableName, columns: loadedCols) {
+                    sqlTabs[idx].sqlText = "SELECT ctid::text AS \"__dbx_ctid\", *\nFROM \(target)\nLIMIT \(defaultPageSize);"
+                }
             }
             columnsByTable[tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName)] = loadedCols
         } catch {
@@ -175,6 +178,22 @@ extension AppState {
         await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
         await fetchCurrentTableRowCount(tabID: tabID)
         await loadCurrentTabIndexesAndDDL(tabID: tabID)
+    }
+
+    private func shouldSelectPGCTID(
+        connectionID: String,
+        database: String,
+        schema: String?,
+        tableName: String,
+        columns: [ColumnMetadata]
+    ) -> Bool {
+        guard isPostgreSQL(connectionID: connectionID) else { return false }
+        guard !columns.contains(where: \.isPrimaryKey) else { return false }
+        let scopeKey = objectScopeKey(connectionID: connectionID, database: database, schema: schema)
+        if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
+            return false
+        }
+        return true
     }
 
     // MARK: - 表分页、排序、筛选与刷新
@@ -205,8 +224,15 @@ extension AppState {
         let limit = sqlTabs[idx].pageSize
         let offset = sqlTabs[idx].pageIndex * limit
         let offsetPart = offset > 0 ? " OFFSET \(offset)" : ""
+        let selectList = shouldSelectPGCTID(
+            connectionID: connID,
+            database: db,
+            schema: schema,
+            tableName: table,
+            columns: sqlTabs[idx].columns
+        ) ? "ctid::text AS \"__dbx_ctid\", *" : "*"
 
-        sqlTabs[idx].sqlText = "SELECT *\nFROM \(target)\(wherePart)\(orderPart)\nLIMIT \(limit)\(offsetPart);"
+        sqlTabs[idx].sqlText = "SELECT \(selectList)\nFROM \(target)\(wherePart)\(orderPart)\nLIMIT \(limit)\(offsetPart);"
         await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
         await fetchCurrentTableRowCount(tabID: tabID)
     }
@@ -649,8 +675,16 @@ extension AppState {
     }
 
     func requestOpenFindBar(showReplace: Bool) {
+        if let tab = activeTab, tab.tableName != nil, tab.viewMode == .data, !showReplace {
+            requestOpenResultSearch()
+            return
+        }
         findBarShowReplace = showReplace
         findBarTriggerToken &+= 1
+    }
+
+    func requestOpenResultSearch() {
+        resultFindTriggerToken &+= 1
     }
 
     // MARK: - SQL 格式化、文件读写、EXPLAIN、执行与高危拦截
@@ -1040,6 +1074,52 @@ extension AppState {
         statusMessage = "已放弃未提交的单元格修改"
     }
 
+    private func buildRowLocator(
+        row: [String?],
+        result: QueryResultSet,
+        columns: [ColumnMetadata],
+        isPG: Bool
+    ) -> (whereSQL: String, needsLimitOne: Bool)? {
+        let pkColumns = columns.filter(\.isPrimaryKey)
+        if !pkColumns.isEmpty {
+            let whereClauses: [String] = pkColumns.compactMap { pk in
+                guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
+                let colName = quoteIdent(pk.name, isPG: isPG)
+                if let val = row[pkIdx] {
+                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
+                }
+                return "\(colName) IS NULL"
+            }
+            if whereClauses.count == pkColumns.count {
+                return (whereClauses.joined(separator: " AND "), false)
+            }
+        }
+
+        // PostgreSQL 无主键表：使用内部查询的 ctid 精准定位单行
+        if isPG, let ctidIdx = result.columns.firstIndex(of: "__dbx_ctid"), ctidIdx < row.count, let ctidVal = row[ctidIdx], !ctidVal.isEmpty {
+            return ("ctid = \(sqlLiteral(ctidVal, isPG: true))::tid", false)
+        }
+
+        // MySQL / MariaDB 无主键表：按全列原值匹配 + LIMIT 1 兜底
+        if !isPG {
+            var clauses: [String] = []
+            for (cIdx, col) in result.columns.enumerated() where col != "__dbx_ctid" {
+                guard cIdx < row.count else { continue }
+                let colIdent = quoteIdent(col, isPG: false)
+                if let val = row[cIdx] {
+                    clauses.append("\(colIdent) = \(sqlLiteral(val, isPG: false))")
+                } else {
+                    clauses.append("\(colIdent) IS NULL")
+                }
+            }
+            if !clauses.isEmpty {
+                return (clauses.joined(separator: " AND "), true)
+            }
+        }
+
+        return nil
+    }
+
     func commitPendingEdits() async {
         guard let idx = activeTabIndex,
               let result = sqlTabs[idx].result,
@@ -1054,12 +1134,7 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "提交单元格修改") else { return }
         let schema = sqlTabs[idx].schema
-        let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
-        guard !pkColumns.isEmpty else {
-            errorMessage = "当前表没有主键，暂不支持安全内联提交，请通过 SQL 编辑器手动更新。"
-            return
-        }
-
+        let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let editsByRow = Dictionary(grouping: edits.keys, by: { $0.row })
         var statements: [String] = []
@@ -1070,28 +1145,22 @@ extension AppState {
 
             let setClauses: [String] = coords.compactMap { coord in
                 guard coord.col < result.columns.count else { return nil }
-                let colName = quoteIdent(result.columns[coord.col], isPG: isPG)
+                let rawCol = result.columns[coord.col]
+                guard rawCol != "__dbx_ctid" else { return nil }
+                let colName = quoteIdent(rawCol, isPG: isPG)
                 let newVal = edits[coord] ?? nil
                 return "\(colName) = \(sqlLiteral(newVal, isPG: isPG))"
             }
             guard !setClauses.isEmpty else { continue }
 
-            let whereClauses: [String] = pkColumns.compactMap { pk in
-                guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
-                let colName = quoteIdent(pk.name, isPG: isPG)
-                if let val = row[pkIdx] {
-                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
-                } else {
-                    return "\(colName) IS NULL"
-                }
-            }
-            guard whereClauses.count == pkColumns.count else {
-                errorMessage = "查询结果中缺少主键列，无法生成安全的 UPDATE 语句。"
+            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+                errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法生成安全的 UPDATE 语句。"
                 return
             }
 
             let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
-            statements.append("UPDATE \(target) SET \(setClauses.joined(separator: ", ")) WHERE \(whereClauses.joined(separator: " AND "));")
+            let limitSuffix = (!isPG && locator.needsLimitOne) ? " LIMIT 1" : ""
+            statements.append("UPDATE \(target) SET \(setClauses.joined(separator: ", ")) WHERE \(locator.whereSQL)\(limitSuffix);")
         }
 
         let busyToken = beginBusy()
@@ -1128,31 +1197,19 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "删除数据行") else { return }
         let schema = sqlTabs[idx].schema
-        let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
-        guard !pkColumns.isEmpty else {
-            errorMessage = "当前表没有主键，无法安全删除单行。"
-            return
-        }
-
+        let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let row = result.rows[rowIdx]
-        let whereClauses: [String] = pkColumns.compactMap { pk in
-            guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
-            let colName = quoteIdent(pk.name, isPG: isPG)
-            if let val = row[pkIdx] {
-                return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
-            }
-            return "\(colName) IS NULL"
-        }
-        guard whereClauses.count == pkColumns.count else {
-            errorMessage = "查询结果中缺少主键列，无法删除该行。"
+
+        guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+            errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法安全删除该行。"
             return
         }
 
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
         let finalSQL = isPG
-            ? "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND "));"
-            : "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND ")) LIMIT 1;"
+            ? "DELETE FROM \(target) WHERE \(locator.whereSQL);"
+            : "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
 
         let busyToken = beginBusy()
         errorMessage = nil
@@ -1187,12 +1244,7 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "批量删除数据行") else { return }
         let schema = sqlTabs[idx].schema
-        let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
-        guard !pkColumns.isEmpty else {
-            errorMessage = "当前表没有主键，无法安全批量删除行。"
-            return
-        }
-
+        let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
         var statements: [String] = []
@@ -1200,22 +1252,14 @@ extension AppState {
         for rowIdx in uniqueRows {
             guard rowIdx >= 0, rowIdx < result.rows.count else { continue }
             let row = result.rows[rowIdx]
-            let whereClauses: [String] = pkColumns.compactMap { pk in
-                guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
-                let colName = quoteIdent(pk.name, isPG: isPG)
-                if let val = row[pkIdx] {
-                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
-                }
-                return "\(colName) IS NULL"
-            }
-            guard whereClauses.count == pkColumns.count else {
-                errorMessage = "查询结果中缺少主键列，无法批量删除。"
+            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+                errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法批量删除。"
                 return
             }
             statements.append(
                 isPG
-                    ? "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND "));"
-                    : "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND ")) LIMIT 1;"
+                    ? "DELETE FROM \(target) WHERE \(locator.whereSQL);"
+                    : "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
             )
         }
 
@@ -1286,7 +1330,21 @@ extension AppState {
     // MARK: - 导出 CSV / JSON / SQL INSERT
 
     func exportCurrentResult(format: ExportFormat) {
-        guard let result = queryResult else { return }
+        guard let rawResult = queryResult else { return }
+        let result: QueryResultSet
+        if let ctidIdx = rawResult.columns.firstIndex(of: "__dbx_ctid") {
+            let keepIndices = rawResult.columns.indices.filter { $0 != ctidIdx }
+            result = QueryResultSet(
+                columns: keepIndices.map { rawResult.columns[$0] },
+                columnTypes: keepIndices.map { $0 < rawResult.columnTypes.count ? rawResult.columnTypes[$0] : "" },
+                rows: rawResult.rows.map { row in keepIndices.map { $0 < row.count ? row[$0] : nil } },
+                affectedRows: rawResult.affectedRows,
+                executionTimeMs: rawResult.executionTimeMs,
+                truncated: rawResult.truncated
+            )
+        } else {
+            result = rawResult
+        }
         let panel = NSSavePanel()
         let baseName = selectedTable ?? activeTab?.title ?? "query_result"
         panel.nameFieldStringValue = "\(baseName).\(format.fileExtension)"

@@ -150,7 +150,13 @@ struct DBXNativeApp: App {
                     appState.requestOpenFindBar(showReplace: false)
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil)
+
+                Button("在结果集中查找…") {
+                    appState.requestOpenResultSearch()
+                }
+                .keyboardShortcut("f", modifiers: [.shift, .command])
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.queryResult == nil)
 
                 Button("查找并替换…") {
                     appState.requestOpenFindBar(showReplace: true)

@@ -11,6 +11,11 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     let tableName: String?
     let sortColumn: String?
     let sortAscending: Bool
+    var searchQuery: String = ""
+    var searchCaseSensitive: Bool = false
+    var activeSearchMatch: CellCoordinate? = nil
+    var hiddenColumns: Set<String> = []
+    var pinnedColumns: [String] = []
     @Binding var selectedRowIndex: Int?
     var onCellEdited: (Int, Int, String?) -> Void
     var onDeleteRows: ([Int]) -> Void
@@ -18,6 +23,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var onSortColumn: ((String) -> Void)?
     var onInspectCell: ((Int, Int, String, String, String?) -> Void)? = nil
     var onSelectionChanged: (([Int], Int?) -> Void)? = nil
+    var onTogglePinColumn: ((String) -> Void)? = nil
+    var onHideColumn: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -56,6 +63,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         context.coordinator.syncSortIndicators(on: tableView)
         context.coordinator.lastResultID = result.id
         context.coordinator.lastPendingEdits = pendingEdits
+        context.coordinator.lastSearchQuery = searchQuery
+        context.coordinator.lastSearchCaseSensitive = searchCaseSensitive
+        context.coordinator.lastActiveSearchMatch = activeSearchMatch
         return scrollView
     }
 
@@ -66,15 +76,26 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         let resultChanged = coordinator.lastResultID != result.id
         let editsChanged = coordinator.lastPendingEdits != pendingEdits
+        let columnLayoutChanged = coordinator.lastHiddenColumns != hiddenColumns
+            || coordinator.lastPinnedColumns != pinnedColumns
+        let searchChanged = coordinator.lastSearchQuery != searchQuery
+            || coordinator.lastSearchCaseSensitive != searchCaseSensitive
+            || coordinator.lastActiveSearchMatch != activeSearchMatch
 
-        if resultChanged {
-            if coordinator.lastColumns != result.columns || coordinator.lastColumnTypes != result.columnTypes {
+        if resultChanged || columnLayoutChanged {
+            if coordinator.lastColumns != result.columns
+                || coordinator.lastColumnTypes != result.columnTypes
+                || columnLayoutChanged
+            {
                 coordinator.rebuildColumns(for: tableView, result: result)
             } else {
                 coordinator.updateRowNumberColumnWidth(for: tableView, rowCount: result.rows.count)
             }
             coordinator.lastResultID = result.id
             coordinator.lastPendingEdits = pendingEdits
+            coordinator.lastSearchQuery = searchQuery
+            coordinator.lastSearchCaseSensitive = searchCaseSensitive
+            coordinator.lastActiveSearchMatch = activeSearchMatch
             tableView.reloadData()
         } else if editsChanged && tableView.editedRow == -1 {
             let changedCoords = Set(coordinator.lastPendingEdits.keys).symmetricDifference(pendingEdits.keys)
@@ -89,6 +110,20 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             } else {
                 tableView.reloadData()
+            }
+        } else if searchChanged && tableView.editedRow == -1 {
+            coordinator.lastSearchQuery = searchQuery
+            coordinator.lastSearchCaseSensitive = searchCaseSensitive
+            let prevMatch = coordinator.lastActiveSearchMatch
+            coordinator.lastActiveSearchMatch = activeSearchMatch
+            tableView.reloadData()
+            if let match = activeSearchMatch, match != prevMatch,
+               match.row >= 0, match.row < result.rows.count
+            {
+                tableView.scrollRowToVisible(match.row)
+                if let visualCol = coordinator.tableColumnIndex(forDataCol: match.col, in: tableView) {
+                    tableView.scrollColumnToVisible(visualCol)
+                }
             }
         }
 
@@ -136,6 +171,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             return NSFont(descriptor: descriptor, size: 12) ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         }()
         private static let dirtyBgColor = NSColor.systemOrange.withAlphaComponent(0.16)
+        private static let searchMatchBgColor = NSColor.systemYellow.withAlphaComponent(0.24)
+        private static let activeSearchMatchBgColor = NSColor.systemOrange.withAlphaComponent(0.42)
+        private static let internalCTIDColumn = "__dbx_ctid"
         private static let cellIdentifier = NSUserInterfaceItemIdentifier("DataGridCell")
         private static let rowNumberCellIdentifier = NSUserInterfaceItemIdentifier("RowNumberCell")
         private static let rowNumberColumnID = NSUserInterfaceItemIdentifier("row_number")
@@ -145,8 +183,13 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var parent: VirtualizedDataGrid
         var lastColumns: [String] = []
         var lastColumnTypes: [String] = []
+        var lastHiddenColumns: Set<String> = []
+        var lastPinnedColumns: [String] = []
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
+        var lastSearchQuery: String = ""
+        var lastSearchCaseSensitive: Bool = false
+        var lastActiveSearchMatch: CellCoordinate? = nil
         var lastSortColumn: String? = nil
         var lastSortAscending: Bool = true
         weak var tableView: NSTableView?
@@ -164,6 +207,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         func tableColumnIndex(forDataCol dataCol: Int, in tableView: NSTableView) -> Int? {
             let targetID = "col_\(dataCol)"
             return tableView.tableColumns.firstIndex { $0.identifier.rawValue == targetID }
+        }
+
+        private func visibleDataColumnIndices() -> [Int] {
+            guard let tableView else {
+                return parent.result.columns.indices.filter { idx in
+                    let name = parent.result.columns[idx]
+                    return name != Self.internalCTIDColumn && !parent.hiddenColumns.contains(name)
+                }
+            }
+            return tableView.tableColumns.compactMap { dataColIndex(for: $0) }
+                .filter { $0 >= 0 && $0 < parent.result.columns.count && parent.result.columns[$0] != Self.internalCTIDColumn }
         }
 
         private func rowNumberWidth(for rowCount: Int) -> CGFloat {
@@ -189,10 +243,31 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             numCol.resizingMask = [.userResizingMask]
             tableView.addTableColumn(numCol)
 
+            let pinnedSet = Set(parent.pinnedColumns)
+            var orderedIndices: [Int] = []
+            // 1. 固定列优先排在序号列右侧
+            for pinnedName in parent.pinnedColumns {
+                if pinnedName != Self.internalCTIDColumn,
+                   !parent.hiddenColumns.contains(pinnedName),
+                   let idx = result.columns.firstIndex(of: pinnedName)
+                {
+                    orderedIndices.append(idx)
+                }
+            }
+            // 2. 其余可见列按原始顺序排列
             for (idx, name) in result.columns.enumerated() {
+                if name == Self.internalCTIDColumn || parent.hiddenColumns.contains(name) || pinnedSet.contains(name) {
+                    continue
+                }
+                orderedIndices.append(idx)
+            }
+
+            for idx in orderedIndices {
+                let name = result.columns[idx]
                 let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("col_\(idx)"))
                 let typeLabel = idx < result.columnTypes.count ? " (\(result.columnTypes[idx]))" : ""
-                col.title = name + typeLabel
+                let pinPrefix = pinnedSet.contains(name) ? "📌 " : ""
+                col.title = pinPrefix + name + typeLabel
                 col.width = max(120, min(260, CGFloat(name.count * 10 + 70)))
                 col.minWidth = 70
                 col.resizingMask = [.userResizingMask]
@@ -200,6 +275,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
             lastColumns = result.columns
             lastColumnTypes = result.columnTypes
+            lastHiddenColumns = parent.hiddenColumns
+            lastPinnedColumns = parent.pinnedColumns
             lastSortColumn = nil
         }
 
@@ -313,14 +390,32 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             textField.rowIndex = row
             textField.colIndex = colIndex
 
-            let isDirty = !parent.pendingEdits.isEmpty && parent.pendingEdits.keys.contains(CellCoordinate(row: row, col: colIndex))
+            let coord = CellCoordinate(row: row, col: colIndex)
+            let isDirty = !parent.pendingEdits.isEmpty && parent.pendingEdits.keys.contains(coord)
             let displayValue = isDirty
-                ? (parent.pendingEdits[CellCoordinate(row: row, col: colIndex)] ?? nil)
+                ? (parent.pendingEdits[coord] ?? nil)
                 : parent.result.rows[row][colIndex]
 
-            if isDirty {
+            let searchQ = parent.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isActiveMatch = !searchQ.isEmpty && parent.activeSearchMatch == coord
+            let isSearchMatch: Bool = {
+                guard !searchQ.isEmpty else { return false }
+                let text = displayValue ?? "NULL"
+                if parent.searchCaseSensitive {
+                    return text.contains(searchQ)
+                }
+                return text.localizedCaseInsensitiveContains(searchQ)
+            }()
+
+            if isActiveMatch {
+                textField.drawsBackground = true
+                textField.backgroundColor = Self.activeSearchMatchBgColor
+            } else if isDirty {
                 textField.drawsBackground = true
                 textField.backgroundColor = Self.dirtyBgColor
+            } else if isSearchMatch {
+                textField.drawsBackground = true
+                textField.backgroundColor = Self.searchMatchBgColor
             } else if textField.drawsBackground {
                 textField.drawsBackground = false
             }
@@ -465,6 +560,18 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 copyJSON.representedObject = targetRows
                 menu.addItem(copyJSON)
 
+                let csvTitle = targetRows.count > 1 ? "复制选中的 \(targetRows.count) 行 (CSV)" : "复制选中行 (CSV)"
+                let copyCSV = NSMenuItem(title: csvTitle, action: #selector(copySelectedRowsCSV(_:)), keyEquivalent: "")
+                copyCSV.target = self
+                copyCSV.representedObject = targetRows
+                menu.addItem(copyCSV)
+
+                let mdTitle = targetRows.count > 1 ? "复制选中的 \(targetRows.count) 行 (Markdown)" : "复制选中行 (Markdown)"
+                let copyMD = NSMenuItem(title: mdTitle, action: #selector(copySelectedRowsMarkdown(_:)), keyEquivalent: "")
+                copyMD.target = self
+                copyMD.representedObject = targetRows
+                menu.addItem(copyMD)
+
                 let tsvTitle = targetRows.count > 1 ? "复制选中的 \(targetRows.count) 行 (TSV)" : "复制选中行 (TSV)"
                 let copyTSV = NSMenuItem(title: tsvTitle, action: #selector(copySelectedRowsTSV(_:)), keyEquivalent: "")
                 copyTSV.target = self
@@ -532,6 +639,18 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 } else {
                     targetRows = [clickedRow]
                 }
+
+                if targetRows.count > 1 {
+                    let copyColSlice = NSMenuItem(
+                        title: "复制选中 \(targetRows.count) 行该列值",
+                        action: #selector(copyColumnValuesLines(_:)),
+                        keyEquivalent: ""
+                    )
+                    copyColSlice.target = self
+                    copyColSlice.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
+                    menu.addItem(copyColSlice)
+                }
+
                 let copyInTitle = targetRows.count > 1
                     ? "复制选中 \(targetRows.count) 行该列为 SQL IN (…)"
                     : "复制为 SQL IN (…)"
@@ -540,11 +659,77 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 copyInItem.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
                 menu.addItem(copyInItem)
 
+                let copyRowsSubItem = NSMenuItem(title: "复制选中行", action: nil, keyEquivalent: "")
+                let copyRowsSubMenu = NSMenu(title: "复制选中行")
+                for (title, sel) in [
+                    ("CSV（含表头）", #selector(copySelectedRowsCSV(_:))),
+                    ("Markdown 表格", #selector(copySelectedRowsMarkdown(_:))),
+                    ("JSON", #selector(copySelectedRowsJSON(_:))),
+                    ("TSV", #selector(copySelectedRowsTSV(_:))),
+                ] {
+                    let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = targetRows
+                    copyRowsSubMenu.addItem(item)
+                }
+                copyRowsSubItem.submenu = copyRowsSubMenu
+                menu.addItem(copyRowsSubItem)
+
                 let copyColName = NSMenuItem(title: "复制列名", action: #selector(copyClickedColumnName(_:)), keyEquivalent: "")
                 copyColName.target = self
                 copyColName.representedObject = dataCol
                 menu.addItem(copyColName)
+
+                if dataCol >= 0, dataCol < parent.result.columns.count {
+                    let colName = parent.result.columns[dataCol]
+                    if parent.onTogglePinColumn != nil || parent.onHideColumn != nil {
+                        menu.addItem(.separator())
+                    }
+                    if parent.onTogglePinColumn != nil {
+                        let isPinned = parent.pinnedColumns.contains(colName)
+                        let pinItem = NSMenuItem(
+                            title: isPinned ? "取消固定此列" : "固定此列到左侧",
+                            action: #selector(togglePinClickedColumn(_:)),
+                            keyEquivalent: ""
+                        )
+                        pinItem.target = self
+                        pinItem.representedObject = colName
+                        menu.addItem(pinItem)
+                    }
+                    if parent.onHideColumn != nil {
+                        let hideItem = NSMenuItem(
+                            title: "隐藏此列",
+                            action: #selector(hideClickedColumn(_:)),
+                            keyEquivalent: ""
+                        )
+                        hideItem.target = self
+                        hideItem.representedObject = colName
+                        menu.addItem(hideItem)
+                    }
+                }
             }
+        }
+
+        @objc private func togglePinClickedColumn(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            parent.onTogglePinColumn?(colName)
+        }
+
+        @objc private func hideClickedColumn(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            parent.onHideColumn?(colName)
+        }
+
+        @objc private func copyColumnValuesLines(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ColumnInPayload,
+                  payload.col >= 0, payload.col < parent.result.columns.count
+            else { return }
+            let lines = payload.rows.compactMap { row -> String? in
+                guard row >= 0, row < parent.result.rows.count else { return nil }
+                return effectiveValue(row: row, col: payload.col) ?? "NULL"
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         }
 
         @objc private func inspectClickedCell(_ sender: NSMenuItem) {
@@ -630,11 +815,13 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         @objc private func copySelectedRowsJSON(_ sender: NSMenuItem) {
             guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
+            let visibleCols = visibleDataColumnIndices()
             let objects: [[String: Any]] = rowIndices.compactMap { rowIdx in
                 guard rowIdx >= 0, rowIdx < parent.result.rows.count else { return nil }
                 var dict: [String: Any] = [:]
-                for (i, col) in parent.result.columns.enumerated() {
-                    if let val = effectiveValue(row: rowIdx, col: i) {
+                for colIdx in visibleCols {
+                    let col = parent.result.columns[colIdx]
+                    if let val = effectiveValue(row: rowIdx, col: colIdx) {
                         dict[col] = val
                     } else {
                         dict[col] = NSNull()
@@ -650,11 +837,60 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
         }
 
+        private static func escapeCSVField(_ text: String) -> String {
+            if text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r") {
+                return "\"\(text.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return text
+        }
+
+        @objc private func copySelectedRowsCSV(_ sender: NSMenuItem) {
+            guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
+            let visibleCols = visibleDataColumnIndices()
+            var lines: [String] = []
+            lines.append(visibleCols.map { Self.escapeCSVField(parent.result.columns[$0]) }.joined(separator: ","))
+            for rowIdx in rowIndices where rowIdx >= 0 && rowIdx < parent.result.rows.count {
+                let rowStr = visibleCols.map { colIdx in
+                    Self.escapeCSVField(effectiveValue(row: rowIdx, col: colIdx) ?? "")
+                }.joined(separator: ",")
+                lines.append(rowStr)
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
+        private static func escapeMarkdownCell(_ text: String) -> String {
+            text.replacingOccurrences(of: "|", with: "\\|")
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        }
+
+        @objc private func copySelectedRowsMarkdown(_ sender: NSMenuItem) {
+            guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
+            let visibleCols = visibleDataColumnIndices()
+            guard !visibleCols.isEmpty else { return }
+            var lines: [String] = []
+            let header = "| " + visibleCols.map { Self.escapeMarkdownCell(parent.result.columns[$0]) }.joined(separator: " | ") + " |"
+            let sep = "| " + visibleCols.map { _ in "---" }.joined(separator: " | ") + " |"
+            lines.append(header)
+            lines.append(sep)
+            for rowIdx in rowIndices where rowIdx >= 0 && rowIdx < parent.result.rows.count {
+                let rowLine = "| " + visibleCols.map { colIdx in
+                    Self.escapeMarkdownCell(effectiveValue(row: rowIdx, col: colIdx) ?? "NULL")
+                }.joined(separator: " | ") + " |"
+                lines.append(rowLine)
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
         @objc private func copySelectedRowsTSV(_ sender: NSMenuItem) {
             guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
+            let visibleCols = visibleDataColumnIndices()
             let lines: [String] = rowIndices.compactMap { rowIdx in
                 guard rowIdx >= 0, rowIdx < parent.result.rows.count else { return nil }
-                return (0..<parent.result.columns.count).map { colIdx in
+                return visibleCols.map { colIdx in
                     effectiveValue(row: rowIdx, col: colIdx) ?? "NULL"
                 }.joined(separator: "\t")
             }
