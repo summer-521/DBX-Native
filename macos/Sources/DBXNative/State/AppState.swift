@@ -68,6 +68,7 @@ final class AppState {
     var designerTabs: [TableDesignerDraft] = []
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
+    var runSQLFileTarget: RunSQLFileTarget?
 
     // 高危 SQL 确认拦截
     var pendingDangerousSQL: String?

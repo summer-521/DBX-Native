@@ -186,6 +186,52 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
+    func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?) async throws {
+        try await engine.beginTransactionSession(
+            connectionId: connectionId,
+            sessionId: sessionId,
+            database: database,
+            schema: schema
+        )
+    }
+
+    func executeSQLInSession(sessionId: String, sql: String, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet {
+        let res = try await engine.executeSqlInSession(
+            sessionId: sessionId,
+            queryId: queryId,
+            sql: sql,
+            maxRows: maxRows
+        )
+        return QueryResultSet(
+            columns: res.columns,
+            columnTypes: res.columnTypes,
+            rows: res.rowsJson,
+            affectedRows: res.affectedRows,
+            executionTimeMs: res.executionTimeMs,
+            truncated: res.truncated
+        )
+    }
+
+    func commitTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws {
+        try await engine.commitTransactionSession(
+            sessionId: sessionId,
+            reopen: reopen,
+            schema: schema
+        )
+    }
+
+    func rollbackTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws {
+        try await engine.rollbackTransactionSession(
+            sessionId: sessionId,
+            reopen: reopen,
+            schema: schema
+        )
+    }
+
+    func closeTransactionSession(sessionId: String) async {
+        await engine.closeTransactionSession(sessionId: sessionId)
+    }
+
     func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String] {
         DBXFFI.splitSqlStatements(engine: toNativeEngineKind(engine), sql: sql)
     }

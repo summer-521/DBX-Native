@@ -31,6 +31,11 @@ protocol DBXBackend: Sendable {
     func cancelQuery(queryId: String) async
     func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64
+    func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?) async throws
+    func executeSQLInSession(sessionId: String, sql: String, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet
+    func commitTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws
+    func rollbackTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws
+    func closeTransactionSession(sessionId: String) async
     func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String]
     func isWriteSQL(engine: DatabaseEngine, sql: String) -> Bool
     func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String?
@@ -173,6 +178,18 @@ actor PreviewDBXBackend: DBXBackend {
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64 {
         UInt64(statements.count)
     }
+
+    func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?) async throws {}
+
+    func executeSQLInSession(sessionId: String, sql: String, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet {
+        QueryResultSet(columns: ["id", "email"], columnTypes: ["BIGINT", "VARCHAR"], rows: [["1", "alice@dbx.dev"]], affectedRows: 1, executionTimeMs: 4)
+    }
+
+    func commitTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws {}
+
+    func rollbackTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws {}
+
+    func closeTransactionSession(sessionId: String) async {}
 
     nonisolated func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String] {
         sql.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

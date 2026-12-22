@@ -547,7 +547,22 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     
+    /**
+     * Starts a dedicated pinned-connection manual transaction session keyed by `session_id` (typically a SQL tab ID).
+     */
+    func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?) async throws 
+    
     func cancelQuery(queryId: String) async  -> Bool
+    
+    /**
+     * Closes and rolls back any open pinned transaction session for `session_id`.
+     */
+    func closeTransactionSession(sessionId: String) async 
+    
+    /**
+     * Commits the pinned transaction session. If `reopen` is true, immediately starts a new transaction on the same pinned connection.
+     */
+    func commitTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws 
     
     func connect(config: NativeConnectionConfig) async throws  -> String
     
@@ -556,6 +571,11 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     func executeSql(connectionId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?) async throws  -> NativeQueryResult
     
     func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?) async throws  -> NativeQueryResult
+    
+    /**
+     * Executes a SQL statement on the pinned connection belonging to `session_id`.
+     */
+    func executeSqlInSession(sessionId: String, queryId: String?, sql: String, maxRows: UInt32?) async throws  -> NativeQueryResult
     
     func executeSqlTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws  -> UInt64
     
@@ -610,6 +630,11 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     func redisZadd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws 
     
     func redisZrem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws 
+    
+    /**
+     * Rolls back the pinned transaction session. If `reopen` is true, starts a fresh transaction on the same pinned connection.
+     */
+    func rollbackTransactionSession(sessionId: String, reopen: Bool, schema: String?) async throws 
     
     func testConnection(config: NativeConnectionConfig) async throws  -> String
     
@@ -675,6 +700,26 @@ public convenience init() {
     
 
     
+    /**
+     * Starts a dedicated pinned-connection manual transaction session keyed by `session_id` (typically a SQL tab ID).
+     */
+open func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_begin_transaction_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(sessionId),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
 open func cancelQuery(queryId: String)async  -> Bool  {
     return
         try!  await uniffiRustCallAsync(
@@ -690,6 +735,47 @@ open func cancelQuery(queryId: String)async  -> Bool  {
             liftFunc: FfiConverterBool.lift,
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Closes and rolls back any open pinned transaction session for `session_id`.
+     */
+open func closeTransactionSession(sessionId: String)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_close_transaction_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Commits the pinned transaction session. If `reopen` is true, immediately starts a new transaction on the same pinned connection.
+     */
+open func commitTransactionSession(sessionId: String, reopen: Bool, schema: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_commit_transaction_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId),FfiConverterBool.lower(reopen),FfiConverterOptionString.lower(schema)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDbxError_lift
         )
 }
     
@@ -752,6 +838,26 @@ open func executeSqlCancellable(connectionId: String, queryId: String, sql: Stri
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(connectionId),FfiConverterString.lower(queryId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema),FfiConverterOptionUInt32.lower(maxRows)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dbx_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeNativeQueryResult_lift,
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
+    /**
+     * Executes a SQL statement on the pinned connection belonging to `session_id`.
+     */
+open func executeSqlInSession(sessionId: String, queryId: String?, sql: String, maxRows: UInt32?)async throws  -> NativeQueryResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_in_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId),FfiConverterOptionString.lower(queryId),FfiConverterString.lower(sql),FfiConverterOptionUInt32.lower(maxRows)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
@@ -1211,6 +1317,26 @@ open func redisZrem(connectionId: String, dbIndex: UInt32, key: String, keyRawBa
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(member)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
+    /**
+     * Rolls back the pinned transaction session. If `reopen` is true, starts a fresh transaction on the same pinned connection.
+     */
+open func rollbackTransactionSession(sessionId: String, reopen: Bool, schema: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_rollback_transaction_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId),FfiConverterBool.lower(reopen),FfiConverterOptionString.lower(schema)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -3308,7 +3434,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_func_split_sql_statements() != 16583) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_begin_transaction_session() != 63401) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_cancel_query() != 9679) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_close_transaction_session() != 29554) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_commit_transaction_session() != 64362) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_connect() != 8250) {
@@ -3321,6 +3456,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_cancellable() != 62002) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_in_session() != 57365) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_transaction() != 40059) {
@@ -3402,6 +3540,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zrem() != 5592) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_rollback_transaction_session() != 64314) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_test_connection() != 14608) {

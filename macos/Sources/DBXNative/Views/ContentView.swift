@@ -261,6 +261,9 @@ struct ContentView: View {
         .sheet(item: $appState.importTarget) { target in
             ImportDataSheet(appState: appState, target: target)
         }
+        .sheet(item: $appState.runSQLFileTarget) { target in
+            RunSQLFileSheet(appState: appState, target: target)
+        }
         .sheet(item: $generatedSQLRequest) { req in
             GeneratedSQLSheet(request: req)
         }

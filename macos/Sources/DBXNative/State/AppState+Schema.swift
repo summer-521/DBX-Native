@@ -577,90 +577,188 @@ extension AppState {
         let isPG = isPostgreSQL(connectionID: connectionID)
 
         do {
+            let allObjects: [DatabaseObjectItem]
             let targetTables: [String]
             if let tableName {
+                allObjects = []
                 targetTables = [tableName]
             } else {
-                let objs = try await backend.listDatabaseObjects(connectionId: connectionID, database: database, schema: schema)
-                targetTables = objs.filter { $0.kind == .table }.map(\.name)
+                allObjects = try await backend.listDatabaseObjects(connectionId: connectionID, database: database, schema: schema)
+                targetTables = allObjects.filter { $0.kind == .table }.map(\.name)
             }
 
-            var out: [String] = []
-            out.append("-- DBX Native SQL 转储")
-            out.append("-- 数据库: \(database)")
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let fileHandle = try FileHandle(forWritingTo: url)
+            defer { try? fileHandle.close() }
+
+            func writeText(_ text: String) throws {
+                if !text.isEmpty {
+                    try fileHandle.write(contentsOf: Data(text.utf8))
+                }
+            }
+
+            var header = ""
+            header += "-- DBX Native SQL 转储（流式全量）\n"
+            header += "-- 数据库: \(database)\n"
             if let schema, isPG {
-                out.append("-- Schema: \(schema)")
+                header += "-- Schema: \(schema)\n"
             }
-            out.append("-- 模式: \(includeData ? "结构和数据" : "仅结构")")
-            out.append("-- 生成时间: \(ISO8601DateFormatter().string(from: Date()))")
-            out.append("")
+            header += "-- 模式: \(includeData ? "结构和数据" : "仅结构")\n"
+            header += "-- 生成时间: \(ISO8601DateFormatter().string(from: Date()))\n\n"
             if !isPG {
-                out.append("SET NAMES utf8mb4;")
-                out.append("SET FOREIGN_KEY_CHECKS = 0;")
-                out.append("")
+                header += "SET NAMES utf8mb4;\n"
+                header += "SET FOREIGN_KEY_CHECKS = 0;\n\n"
             }
+            try writeText(header)
 
-            var truncatedTables: [String] = []
-            let dumpLimit: UInt32 = 50_000
+            let pageSize = 2_000
+            var totalExportedRows = 0
 
-            for tbl in targetTables {
+            // 1. 转储表结构与数据（分页流式写盘，无行数截断上限）
+            for (tblIdx, tbl) in targetTables.enumerated() {
+                statusMessage = "正在转储表 \(tbl)（\(tblIdx + 1)/\(targetTables.count)）…"
                 let fullTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
                 let tblIdent = isPG ? fullTarget : quoteIdent(tbl, isPG: false)
-                out.append("-- ----------------------------")
-                out.append("-- Table structure for \(tbl)")
-                out.append("-- ----------------------------")
-                out.append("DROP TABLE IF EXISTS \(tblIdent);")
+
                 let ddl = try await backend.getTableDDL(connectionId: connectionID, database: database, schema: schema, table: tbl)
-                out.append(ddl.hasSuffix(";") ? ddl : ddl + ";")
-                out.append("")
+                let normalizedDDL = ddl.trimmingCharacters(in: .whitespacesAndNewlines)
+                var tableHeader = ""
+                tableHeader += "-- ----------------------------\n"
+                tableHeader += "-- Table structure for \(tbl)\n"
+                tableHeader += "-- ----------------------------\n"
+                tableHeader += "DROP TABLE IF EXISTS \(tblIdent);\n"
+                tableHeader += normalizedDDL.hasSuffix(";") ? "\(normalizedDDL)\n\n" : "\(normalizedDDL);\n\n"
+                try writeText(tableHeader)
 
                 if includeData {
-                    let res = try await backend.executeSQL(
-                        connectionId: connectionID,
-                        sql: "SELECT * FROM \(fullTarget) LIMIT \(dumpLimit + 1);",
-                        database: database,
-                        schema: schema,
-                        queryId: nil,
-                        maxRows: dumpLimit
-                    )
-                    if res.truncated {
-                        truncatedTables.append(tbl)
-                    }
-                    if !res.rows.isEmpty {
-                        let tableInsertLines = await Task.detached(priority: .userInitiated) {
-                            var lines: [String] = []
-                            lines.reserveCapacity(res.rows.count + 4)
-                            lines.append("-- ----------------------------")
-                            let truncNote = res.truncated ? " [已达 \(dumpLimit) 行上限截断]" : ""
-                            lines.append("-- Records of \(tbl) (\(res.rows.count) rows\(truncNote))")
-                            lines.append("-- ----------------------------")
-                            let colList = res.columns.map { Self.staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")
-                            for row in res.rows {
-                                let vals = row.map { Self.staticSQLLiteral($0, isPG: isPG) }.joined(separator: ", ")
-                                lines.append("INSERT INTO \(tblIdent) (\(colList)) VALUES (\(vals));")
+                    let cols = (try? await backend.getColumns(connectionId: connectionID, database: database, schema: schema, table: tbl)) ?? []
+                    let pks = cols.filter(\.isPrimaryKey).map { quoteIdent($0.name, isPG: isPG) }
+                    let orderClause = pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
+
+                    var offset = 0
+                    var tableRows = 0
+                    var colListSQL = ""
+                    var wroteRecordsBanner = false
+
+                    while true {
+                        let page = try await backend.executeSQL(
+                            connectionId: connectionID,
+                            sql: "SELECT * FROM \(fullTarget)\(orderClause) LIMIT \(pageSize) OFFSET \(offset);",
+                            database: database,
+                            schema: schema,
+                            queryId: nil,
+                            maxRows: UInt32(pageSize)
+                        )
+                        if page.rows.isEmpty {
+                            break
+                        }
+                        if colListSQL.isEmpty {
+                            colListSQL = page.columns.map { Self.staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+                        }
+                        if !wroteRecordsBanner {
+                            try writeText("-- ----------------------------\n-- Records of \(tbl)\n-- ----------------------------\n")
+                            wroteRecordsBanner = true
+                        }
+
+                        let capturedColsCount = page.columns.count
+                        let capturedColList = colListSQL
+                        let capturedRows = page.rows
+                        let chunkText: String = await Task.detached(priority: .userInitiated) {
+                            var buf = String()
+                            buf.reserveCapacity(capturedRows.count * 96)
+                            let batchSize = 100
+                            var i = 0
+                            while i < capturedRows.count {
+                                let end = min(i + batchSize, capturedRows.count)
+                                buf.append("INSERT INTO \(tblIdent) (\(capturedColList)) VALUES\n")
+                                for rIdx in i..<end {
+                                    let row = capturedRows[rIdx]
+                                    let vals = (0..<capturedColsCount).map { cIdx in
+                                        Self.staticSQLLiteral(cIdx < row.count ? row[cIdx] : nil, isPG: isPG)
+                                    }.joined(separator: ", ")
+                                    buf.append("  (\(vals))")
+                                    buf.append(rIdx + 1 < end ? ",\n" : ";\n")
+                                }
+                                i = end
                             }
-                            lines.append("")
-                            return lines
+                            return buf
                         }.value
-                        out.append(contentsOf: tableInsertLines)
+
+                        try writeText(chunkText)
+                        tableRows += page.rows.count
+                        totalExportedRows += page.rows.count
+                        statusMessage = "正在转储表 \(tbl)（\(tblIdx + 1)/\(targetTables.count)）：已写入 \(tableRows) 行…"
+
+                        if page.rows.count < pageSize {
+                            break
+                        }
+                        offset += pageSize
+                    }
+
+                    if wroteRecordsBanner {
+                        try writeText("\n")
+                    }
+                }
+            }
+
+            // 2. 整库转储时，补齐视图、函数、存储过程、触发器与事件
+            var extraObjectsCount = 0
+            if tableName == nil {
+                let orderedKinds: [(DatabaseObjectKind, String, Bool)] = [
+                    (.view, "View", false),
+                    (.function, "Function", !isPG),
+                    (.procedure, "Procedure", !isPG),
+                    (.trigger, "Trigger", !isPG),
+                    (.event, "Event", !isPG),
+                ]
+
+                for (kind, label, needsDelimiter) in orderedKinds {
+                    let items = allObjects.filter { $0.kind == kind }
+                    guard !items.isEmpty else { continue }
+                    for item in items {
+                        statusMessage = "正在转储\(kind.displayName) \(item.name)…"
+                        let rawDDL = (try? await backend.getObjectDDL(
+                            connectionId: connectionID,
+                            database: database,
+                            schema: schema,
+                            objectName: item.name,
+                            objectType: kind.rawValue
+                        ))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        guard !rawDDL.isEmpty else { continue }
+
+                        let objIdent = isPG
+                            ? qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: item.name)
+                            : quoteIdent(item.name, isPG: false)
+
+                        var block = "-- ----------------------------\n"
+                        block += "-- \(label) structure for \(item.name)\n"
+                        block += "-- ----------------------------\n"
+                        if kind == .view {
+                            block += "DROP VIEW IF EXISTS \(objIdent);\n"
+                        } else if !isPG {
+                            block += "DROP \(kind.rawValue) IF EXISTS \(objIdent);\n"
+                        }
+
+                        if needsDelimiter {
+                            block += "DELIMITER ;;\n"
+                            block += rawDDL.hasSuffix(";;") ? "\(rawDDL)\n" : "\(rawDDL);;\n"
+                            block += "DELIMITER ;\n\n"
+                        } else {
+                            block += rawDDL.hasSuffix(";") ? "\(rawDDL)\n\n" : "\(rawDDL);\n\n"
+                        }
+                        try writeText(block)
+                        extraObjectsCount += 1
                     }
                 }
             }
 
             if !isPG {
-                out.append("SET FOREIGN_KEY_CHECKS = 1;")
+                try writeText("SET FOREIGN_KEY_CHECKS = 1;\n")
             }
 
-            let finalLines = out
-            try await Task.detached(priority: .userInitiated) {
-                try finalLines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
-            }.value
-
-            if truncatedTables.isEmpty {
-                statusMessage = "已转储 SQL 文件：\(url.lastPathComponent)（\(targetTables.count) 张表）"
-            } else {
-                statusMessage = "已转储 SQL 文件：\(url.lastPathComponent)（注意：\(truncatedTables.joined(separator: "、")) 超过 \(dumpLimit) 行上限，已截断）"
-            }
+            let extraNote = extraObjectsCount > 0 ? "、\(extraObjectsCount) 个视图/例程/触发器" : ""
+            let rowsNote = includeData ? "，共 \(totalExportedRows) 行数据" : ""
+            statusMessage = "已流式转储 SQL 文件：\(url.lastPathComponent)（\(targetTables.count) 张表\(extraNote)\(rowsNote)）"
         } catch {
             errorMessage = formatError(error)
             statusMessage = "转储 SQL 失败"
@@ -669,39 +767,11 @@ extension AppState {
 
     func runSQLFile(connectionID: String, database: String, schema: String? = nil) async {
         guard !blockIfSQLReadOnly(connectionID, action: "运行 SQL 文件") else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "sql") ?? .plainText]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let busyToken = beginBusy()
-        errorMessage = nil
-        defer { endBusy(busyToken) }
-
-        do {
-            let eng = engine(for: connectionID)
-            let backendRef = backend
-            let statements = try await Task.detached(priority: .userInitiated) {
-                let content = try String(contentsOf: url, encoding: .utf8)
-                return backendRef.splitSQLStatements(engine: eng, sql: content)
-            }.value
-            guard !statements.isEmpty else {
-                statusMessage = "SQL 文件中没有可执行语句"
-                return
-            }
-
-            var executed = 0
-            for stmt in statements {
-                _ = try await backend.executeSQL(connectionId: connectionID, sql: stmt, database: database, schema: schema)
-                executed += 1
-            }
-            statusMessage = "已成功执行 SQL 文件（共 \(executed) 条语句）"
-            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
-        } catch {
-            errorMessage = formatError(error)
-            statusMessage = "运行 SQL 文件失败"
-        }
+        runSQLFileTarget = RunSQLFileTarget(
+            connectionID: connectionID,
+            database: database,
+            schema: schema
+        )
     }
 
     func loadTargetColumnsForImport(

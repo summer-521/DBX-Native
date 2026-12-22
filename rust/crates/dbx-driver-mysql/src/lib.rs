@@ -5,6 +5,7 @@ pub use dbx_driver_support::{db, execution, file_validator, wkb};
 pub use dbx_sql_core::{mysql_event_sql, sql};
 pub use dbx_sql_dialect::sql_dialect;
 pub use dbx_types::{models, types};
+pub use mysql_async::Conn as MySqlConn;
 
 pub mod dolt;
 pub mod doris;

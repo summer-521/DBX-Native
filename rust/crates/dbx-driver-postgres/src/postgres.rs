@@ -10987,7 +10987,7 @@ fn effective_postgres_checkout_timeout(pool: &Pool, requested_timeout: Duration)
         .fold(requested_timeout, std::cmp::max)
 }
 
-async fn cancel_postgres_query(
+pub async fn cancel_postgres_query(
     pg_cancel_token: tokio_postgres::CancelToken,
     cancel_context: Option<&PostgresCancelContext>,
     cancel_timeout: Duration,

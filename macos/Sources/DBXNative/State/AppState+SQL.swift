@@ -73,7 +73,12 @@ extension AppState {
 
     func closeTab(_ tabID: UUID) {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let hadTx = sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode
         sqlTabs.remove(at: idx)
+        if hadTx {
+            let sid = tabID.uuidString
+            Task { await backend.closeTransactionSession(sessionId: sid) }
+        }
         persistSessionTabs()
         if activeTabID == tabID {
             let nextIdx = min(idx, sqlTabs.count - 1)
@@ -326,9 +331,15 @@ extension AppState {
               targetProfile.engine.isSQL
         else { return }
 
-        sqlTabs[idx].connectionID = toConnectionID
-        sqlTabs[idx].database = nil
-        sqlTabs[idx].schema = nil
+        if sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode {
+            sqlTabs[idx].hasOpenTransaction = false
+            sqlTabs[idx].manualTransactionMode = false
+            await backend.closeTransactionSession(sessionId: tabID.uuidString)
+        }
+        guard let idxAfterClose = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        sqlTabs[idxAfterClose].connectionID = toConnectionID
+        sqlTabs[idxAfterClose].database = nil
+        sqlTabs[idxAfterClose].schema = nil
 
         if activeTabID == tabID {
             selectedProfileID = toConnectionID
@@ -383,6 +394,12 @@ extension AppState {
     }
 
     func switchTabDatabase(tabID: UUID, toDatabase: String) async {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        if sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode {
+            sqlTabs[idx].hasOpenTransaction = false
+            sqlTabs[idx].manualTransactionMode = false
+            await backend.closeTransactionSession(sessionId: tabID.uuidString)
+        }
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
         let connID = sqlTabs[idx].connectionID
         sqlTabs[idx].database = toDatabase
@@ -485,7 +502,12 @@ extension AppState {
             Task { await backend.cancelQuery(queryId: prevQueryID) }
         }
         if let idx = activeTabIndex {
-            sqlTabs[idx].statusMessage = "查询已取消"
+            let wasTx = sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
+            if wasTx {
+                sqlTabs[idx].hasOpenTransaction = false
+                sqlTabs[idx].manualTransactionMode = false
+            }
+            sqlTabs[idx].statusMessage = wasTx ? "查询已取消（事务会话已自动断开并回滚）" : "查询已取消"
             appendExecutionLog(
                 QueryLogEntry(
                     timestamp: Date(),
@@ -494,7 +516,7 @@ extension AppState {
                     durationMs: 0,
                     affectedRows: 0,
                     rowCount: 0,
-                    message: "用户手动中止了查询执行"
+                    message: wasTx ? "用户手动中止了查询，独占事务会话已断开并回滚" : "用户手动中止了查询执行"
                 ),
                 toTabAt: idx
             )
@@ -505,6 +527,7 @@ extension AppState {
     func toggleTransactionMode() async {
         guard let idx = activeTabIndex else { return }
         let targetTabID = sqlTabs[idx].id
+        let sessionID = targetTabID.uuidString
         let connID = sqlTabs[idx].connectionID
         let db = sqlTabs[idx].database
         let schema = sqlTabs[idx].schema
@@ -516,34 +539,40 @@ extension AppState {
         if nextManual {
             sqlTabs[idx].manualTransactionMode = true
             do {
-                _ = try await backend.executeSQL(
+                try await backend.beginTransactionSession(
                     connectionId: connID,
-                    sql: "BEGIN",
+                    sessionId: sessionID,
                     database: db,
                     schema: schema
                 )
                 if let currentIdx = tabIndex(for: targetTabID) {
                     sqlTabs[currentIdx].hasOpenTransaction = true
                     appendExecutionLog(
-                        QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）"),
+                        QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已绑定独占会话并开启手动事务（BEGIN）"),
                         toTabAt: currentIdx
                     )
                 }
-                statusMessage = "已开启手动事务 (BEGIN)"
+                statusMessage = "已开启手动事务（独占会话已绑定）"
             } catch {
                 if let currentIdx = tabIndex(for: targetTabID) {
                     sqlTabs[currentIdx].manualTransactionMode = false
+                    sqlTabs[currentIdx].hasOpenTransaction = false
                 }
                 errorMessage = formatError(error)
             }
         } else {
-            if sqlTabs[idx].hasOpenTransaction {
+            let hadOpen = sqlTabs[idx].hasOpenTransaction
+            sqlTabs[idx].manualTransactionMode = false
+            if hadOpen {
                 await commitTransaction(tabID: targetTabID)
+            } else {
+                await backend.closeTransactionSession(sessionId: sessionID)
             }
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].manualTransactionMode = false
+                sqlTabs[currentIdx].hasOpenTransaction = false
             }
-            statusMessage = "已切换回自动提交模式"
+            statusMessage = "已切换回自动提交模式并释放事务会话"
         }
     }
 
@@ -552,32 +581,28 @@ extension AppState {
         guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
         let targetTabID = tab.id
+        let sessionID = targetTabID.uuidString
+        let shouldReopen = tab.manualTransactionMode
         do {
-            _ = try await backend.executeSQL(
-                connectionId: tab.connectionID,
-                sql: "COMMIT",
-                database: tab.database,
+            try await backend.commitTransactionSession(
+                sessionId: sessionID,
+                reopen: shouldReopen,
                 schema: tab.schema
             )
-            var shouldReopen = false
             if let currentIdx = tabIndex(for: targetTabID) {
-                sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
                 appendExecutionLog(
-                    QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)"),
+                    QueryLogEntry(
+                        timestamp: Date(),
+                        sql: "COMMIT",
+                        succeeded: true,
+                        durationMs: 0,
+                        affectedRows: 0,
+                        rowCount: 0,
+                        message: shouldReopen ? "事务已提交 (COMMIT) 并自动开启新事务" : "事务已提交 (COMMIT) 并释放会话"
+                    ),
                     toTabAt: currentIdx
                 )
-                shouldReopen = sqlTabs[currentIdx].manualTransactionMode
-            }
-            if shouldReopen {
-                let beginRes = try? await backend.executeSQL(
-                    connectionId: tab.connectionID,
-                    sql: "BEGIN",
-                    database: tab.database,
-                    schema: tab.schema
-                )
-                if let afterBeginIdx = tabIndex(for: targetTabID), beginRes != nil {
-                    sqlTabs[afterBeginIdx].hasOpenTransaction = true
-                }
             }
             statusMessage = "事务已提交 (COMMIT)"
         } catch {
@@ -590,35 +615,35 @@ extension AppState {
         guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
         let targetTabID = tab.id
+        let sessionID = targetTabID.uuidString
+        let shouldReopen = tab.manualTransactionMode
         do {
-            _ = try await backend.executeSQL(
-                connectionId: tab.connectionID,
-                sql: "ROLLBACK",
-                database: tab.database,
+            try await backend.rollbackTransactionSession(
+                sessionId: sessionID,
+                reopen: shouldReopen,
                 schema: tab.schema
             )
-            var shouldReopen = false
             if let currentIdx = tabIndex(for: targetTabID) {
-                sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
                 appendExecutionLog(
-                    QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)"),
+                    QueryLogEntry(
+                        timestamp: Date(),
+                        sql: "ROLLBACK",
+                        succeeded: true,
+                        durationMs: 0,
+                        affectedRows: 0,
+                        rowCount: 0,
+                        message: shouldReopen ? "事务已回滚 (ROLLBACK) 并自动开启新事务" : "事务已回滚 (ROLLBACK) 并释放会话"
+                    ),
                     toTabAt: currentIdx
                 )
-                shouldReopen = sqlTabs[currentIdx].manualTransactionMode
-            }
-            if shouldReopen {
-                let beginRes = try? await backend.executeSQL(
-                    connectionId: tab.connectionID,
-                    sql: "BEGIN",
-                    database: tab.database,
-                    schema: tab.schema
-                )
-                if let afterBeginIdx = tabIndex(for: targetTabID), beginRes != nil {
-                    sqlTabs[afterBeginIdx].hasOpenTransaction = true
-                }
             }
             statusMessage = "事务已回滚 (ROLLBACK)"
         } catch {
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].manualTransactionMode = false
+            }
             errorMessage = formatError(error)
         }
     }
@@ -795,15 +820,31 @@ extension AppState {
                 var totalAffected: UInt64 = 0
                 var totalTimeMs: UInt64 = 0
 
+                let usePinnedTxSession: Bool = {
+                    guard let resolvedTabID, let idx = tabIndex(for: resolvedTabID) else { return false }
+                    return sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
+                }()
+                let pinnedSessionID = resolvedTabID?.uuidString
+
                 for (stmtIdx, stmt) in execList.enumerated() {
                     try Task.checkCancellation()
-                    let res = try await backend.executeSQL(
-                        connectionId: connID,
-                        sql: stmt,
-                        database: db,
-                        schema: schema,
-                        queryId: queryID
-                    )
+                    let res: QueryResultSet
+                    if usePinnedTxSession, let pinnedSessionID {
+                        res = try await backend.executeSQLInSession(
+                            sessionId: pinnedSessionID,
+                            sql: stmt,
+                            queryId: queryID,
+                            maxRows: 10_000
+                        )
+                    } else {
+                        res = try await backend.executeSQL(
+                            connectionId: connID,
+                            sql: stmt,
+                            database: db,
+                            schema: schema,
+                            queryId: queryID
+                        )
+                    }
                     try Task.checkCancellation()
                     totalAffected += res.affectedRows
                     totalTimeMs += res.executionTimeMs
@@ -1298,54 +1339,219 @@ extension AppState {
         tableName: String,
         format: ExportFormat
     ) async {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(tableName).\(format.fileExtension)"
+        switch format {
+        case .csv: panel.allowedContentTypes = [.commaSeparatedText]
+        case .json: panel.allowedContentTypes = [.json]
+        case .sqlInsert: panel.allowedContentTypes = [.plainText]
+        case .xlsx: panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
 
         let isPG = isPostgreSQL(connectionID: connectionID)
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
-        let exportLimit: UInt32 = 50_000
+        let tableIdent = quoteIdent(tableName, isPG: isPG)
+
+        // 若表有主键，按主键排序以确保分页流式导出顺序稳定不重不漏
+        let orderClause: String = await {
+            let cols = (try? await backend.getColumns(connectionId: connectionID, database: database, schema: schema, table: tableName)) ?? []
+            let pks = cols.filter(\.isPrimaryKey).map { quoteIdent($0.name, isPG: isPG) }
+            return pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
+        }()
 
         do {
-            let res = try await backend.executeSQL(
-                connectionId: connectionID,
-                sql: "SELECT * FROM \(target) LIMIT \(exportLimit + 1);",
-                database: database,
-                schema: schema,
-                queryId: nil,
-                maxRows: exportLimit
-            )
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "\(tableName).\(format.fileExtension)"
-            switch format {
-            case .csv: panel.allowedContentTypes = [.commaSeparatedText]
-            case .json: panel.allowedContentTypes = [.json]
-            case .sqlInsert: panel.allowedContentTypes = [.plainText]
-            case .xlsx: panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
-            }
-            guard panel.runModal() == .OK, let url = panel.url else { return }
+            let pageSize = 2_000
+            var offset = 0
+            var totalRows = 0
 
-            let tableIdent = quoteIdent(tableName, isPG: isPG)
-            statusMessage = "正在写入 \(url.lastPathComponent)..."
-            try await Task.detached(priority: .userInitiated) {
-                if format == .xlsx {
+            if format == .xlsx {
+                var headerColumns: [String] = []
+                var allRows: [[String?]] = []
+                let excelMaxRows = 1_048_575
+                var hitExcelCap = false
+
+                while true {
+                    let sql = "SELECT * FROM \(target)\(orderClause) LIMIT \(pageSize) OFFSET \(offset);"
+                    let page = try await backend.executeSQL(
+                        connectionId: connectionID,
+                        sql: sql,
+                        database: database,
+                        schema: schema,
+                        queryId: nil,
+                        maxRows: UInt32(pageSize)
+                    )
+                    if headerColumns.isEmpty {
+                        headerColumns = page.columns
+                    }
+                    if page.rows.isEmpty {
+                        break
+                    }
+                    if allRows.count + page.rows.count > excelMaxRows {
+                        let remaining = max(0, excelMaxRows - allRows.count)
+                        if remaining > 0 {
+                            allRows.append(contentsOf: page.rows.prefix(remaining))
+                        }
+                        hitExcelCap = true
+                        break
+                    }
+                    allRows.append(contentsOf: page.rows)
+                    totalRows = allRows.count
+                    statusMessage = "正在导出 \(tableName) (.xlsx)：已读取 \(totalRows) 行…"
+                    if page.rows.count < pageSize {
+                        break
+                    }
+                    offset += pageSize
+                }
+
+                let finalCols = headerColumns
+                let finalRows = allRows
+                statusMessage = "正在生成 Excel 文件 \(url.lastPathComponent)..."
+                try await Task.detached(priority: .userInitiated) {
                     try XLSXCodec.writeWorkbook(
-                        columns: res.columns,
-                        rows: res.rows,
+                        columns: finalCols,
+                        rows: finalRows,
                         sheetName: tableName,
                         to: url
                     )
-                } else {
-                    let content = try Self.staticRenderResult(res, format: format, tableIdent: tableIdent, isPG: isPG)
-                    try content.write(to: url, atomically: true, encoding: .utf8)
-                }
-            }.value
+                }.value
 
-            if res.truncated {
-                statusMessage = "已导出前 \(res.rows.count) 行至 \(url.lastPathComponent)（表数据超过 \(exportLimit) 行上限，已截断）"
-            } else {
-                statusMessage = "已导出 \(res.rows.count) 行至 \(url.lastPathComponent)"
+                if hitExcelCap {
+                    statusMessage = "已导出 \(finalRows.count) 行至 \(url.lastPathComponent)（已达 Excel 单表 1,048,575 行上限）"
+                } else {
+                    statusMessage = "已导出 \(finalRows.count) 行至 \(url.lastPathComponent)"
+                }
+                return
             }
+
+            // CSV / JSON / SQL INSERT：流式分页直接写盘，彻底突破内存与 5 万行上限
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let fileHandle = try FileHandle(forWritingTo: url)
+            defer { try? fileHandle.close() }
+
+            var wroteHeader = false
+            var jsonRowWritten = false
+            var columns: [String] = []
+            var colListSQL = ""
+
+            if format == .json {
+                try fileHandle.write(contentsOf: Data("[\n".utf8))
+            }
+
+            while true {
+                let sql = "SELECT * FROM \(target)\(orderClause) LIMIT \(pageSize) OFFSET \(offset);"
+                let page = try await backend.executeSQL(
+                    connectionId: connectionID,
+                    sql: sql,
+                    database: database,
+                    schema: schema,
+                    queryId: nil,
+                    maxRows: UInt32(pageSize)
+                )
+
+                if !wroteHeader {
+                    columns = page.columns
+                    if format == .csv && !columns.isEmpty {
+                        let headerLine = columns.map(Self.staticEscapeCSV).joined(separator: ",") + "\n"
+                        try fileHandle.write(contentsOf: Data(headerLine.utf8))
+                    } else if format == .sqlInsert && !columns.isEmpty {
+                        colListSQL = columns.map { Self.staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+                    }
+                    wroteHeader = true
+                }
+
+                if page.rows.isEmpty {
+                    break
+                }
+
+                let capturedCols = columns
+                let capturedColList = colListSQL
+                let capturedRows = page.rows
+                let hadPreviousJSON = jsonRowWritten
+
+                let chunkData: Data = try await Task.detached(priority: .userInitiated) {
+                    switch format {
+                    case .csv:
+                        var buf = String()
+                        buf.reserveCapacity(capturedRows.count * 64)
+                        for row in capturedRows {
+                            buf.append(row.map { Self.staticEscapeCSV($0 ?? "") }.joined(separator: ","))
+                            buf.append("\n")
+                        }
+                        return Data(buf.utf8)
+
+                    case .json:
+                        var buf = String()
+                        buf.reserveCapacity(capturedRows.count * 96)
+                        for (idx, row) in capturedRows.enumerated() {
+                            if hadPreviousJSON || idx > 0 {
+                                buf.append(",\n")
+                            }
+                            var dict: [String: Any] = [:]
+                            for (i, col) in capturedCols.enumerated() {
+                                if i < row.count, let val = row[i] {
+                                    dict[col] = val
+                                } else {
+                                    dict[col] = NSNull()
+                                }
+                            }
+                            let itemData = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+                            if let itemStr = String(data: itemData, encoding: .utf8) {
+                                buf.append("  ")
+                                buf.append(itemStr)
+                            }
+                        }
+                        return Data(buf.utf8)
+
+                    case .sqlInsert:
+                        var buf = String()
+                        buf.reserveCapacity(capturedRows.count * 96)
+                        let batchSize = 100
+                        var i = 0
+                        while i < capturedRows.count {
+                            let end = min(i + batchSize, capturedRows.count)
+                            buf.append("INSERT INTO \(tableIdent) (\(capturedColList)) VALUES\n")
+                            for rIdx in i..<end {
+                                let row = capturedRows[rIdx]
+                                let vals = (0..<capturedCols.count).map { cIdx in
+                                    Self.staticSQLLiteral(cIdx < row.count ? row[cIdx] : nil, isPG: isPG)
+                                }.joined(separator: ", ")
+                                buf.append("  (\(vals))")
+                                buf.append(rIdx + 1 < end ? ",\n" : ";\n")
+                            }
+                            i = end
+                        }
+                        return Data(buf.utf8)
+
+                    case .xlsx:
+                        return Data()
+                    }
+                }.value
+
+                if !chunkData.isEmpty {
+                    try fileHandle.write(contentsOf: chunkData)
+                }
+                if format == .json {
+                    jsonRowWritten = true
+                }
+                totalRows += page.rows.count
+                statusMessage = "正在流式导出 \(tableName)：已写入 \(totalRows) 行…"
+
+                if page.rows.count < pageSize {
+                    break
+                }
+                offset += pageSize
+            }
+
+            if format == .json {
+                try fileHandle.write(contentsOf: Data("\n]\n".utf8))
+            }
+
+            statusMessage = "已流式导出 \(totalRows) 行至 \(url.lastPathComponent)"
         } catch {
             errorMessage = formatError(error)
             statusMessage = "导出表数据失败"

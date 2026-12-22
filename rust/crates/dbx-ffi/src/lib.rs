@@ -204,10 +204,44 @@ struct ActiveConnectionEntry {
     _tunnel: Option<ssh_tunnel::ActiveSshTunnel>,
 }
 
+enum PinnedTxConn {
+    MySql(dbx_driver_mysql::MySqlConn),
+    PostgreSql {
+        client: deadpool_postgres::Object,
+        cancel_context: Option<pg_driver::PostgresCancelContext>,
+    },
+}
+
+struct TxSessionEntry {
+    connection_id: String,
+    conn: tokio::sync::Mutex<Option<PinnedTxConn>>,
+}
+
+async fn close_pinned_tx_entry(entry: Arc<TxSessionEntry>) {
+    let taken = {
+        let mut guard = entry.conn.lock().await;
+        guard.take()
+    };
+    let Some(conn) = taken else { return };
+    match conn {
+        PinnedTxConn::MySql(mut c) => {
+            if mysql_driver::rollback_open_transaction(&mut c).await.is_err() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), c.disconnect()).await;
+            }
+        }
+        PinnedTxConn::PostgreSql { client, .. } => {
+            if client.batch_execute("ROLLBACK").await.is_err() {
+                let _ = deadpool_postgres::Object::take(client);
+            }
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct DbxNativeEngine {
     pools: RwLock<HashMap<String, Arc<ActiveConnectionEntry>>>,
     active_queries: std::sync::Mutex<HashMap<String, (String, CancellationToken)>>,
+    tx_sessions: RwLock<HashMap<String, Arc<TxSessionEntry>>>,
 }
 
 struct CleanupGuard<T, F: FnOnce(T)> {
@@ -956,6 +990,20 @@ impl DbxNativeEngine {
             truncated: result.truncated,
         })
     }
+    async fn close_tx_sessions_for_connection(&self, connection_id: &str) {
+        let removed: Vec<Arc<TxSessionEntry>> = {
+            let mut guard = self.tx_sessions.write().await;
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.connection_id == connection_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for entry in removed {
+            close_pinned_tx_entry(entry).await;
+        }
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -965,6 +1013,7 @@ impl DbxNativeEngine {
         Arc::new(Self {
             pools: RwLock::new(HashMap::new()),
             active_queries: std::sync::Mutex::new(HashMap::new()),
+            tx_sessions: RwLock::new(HashMap::new()),
         })
     }
 
@@ -1029,6 +1078,7 @@ impl DbxNativeEngine {
         let previous = self.pools.write().await.insert(config.id.clone(), entry);
         if let Some(prev) = previous {
             self.cancel_queries_for_connection(&config.id);
+            self.close_tx_sessions_for_connection(&config.id).await;
             close_connection_entry(prev).await;
         }
         Ok(format!("Connected to {}", config.name))
@@ -1036,6 +1086,7 @@ impl DbxNativeEngine {
 
     pub async fn disconnect(&self, connection_id: String) {
         self.cancel_queries_for_connection(&connection_id);
+        self.close_tx_sessions_for_connection(&connection_id).await;
         let removed = self.pools.write().await.remove(&connection_id);
         if let Some(entry) = removed {
             close_connection_entry(entry).await;
@@ -2161,6 +2212,460 @@ impl DbxNativeEngine {
         }
     }
 
+    /// Starts a dedicated pinned-connection manual transaction session keyed by `session_id` (typically a SQL tab ID).
+    pub async fn begin_transaction_session(
+        &self,
+        connection_id: String,
+        session_id: String,
+        database: Option<String>,
+        schema: Option<String>,
+    ) -> Result<(), DbxError> {
+        let old = self.tx_sessions.write().await.remove(&session_id);
+        if let Some(prev) = old {
+            close_pinned_tx_entry(prev).await;
+        }
+
+        let entry = self.get_entry(&connection_id).await?;
+        let pinned = match &entry.pool {
+            ActivePool::MySql(p) => {
+                let effective_db = database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        entry
+                            .config
+                            .database
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let mut conn = mysql_driver::get_conn_with_health_check(p)
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                if let Some(db) = effective_db {
+                    if let Err(e) = mysql_driver::select_session_database(&mut conn, db).await {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                        return Err(DbxError::Query { message: e });
+                    }
+                }
+                if let Err(e) = mysql_driver::execute_transaction_statement_on_conn(
+                    &mut conn,
+                    "START TRANSACTION",
+                    None,
+                )
+                .await
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                    return Err(DbxError::Query {
+                        message: format_mysql_tx_error(e),
+                    });
+                }
+                PinnedTxConn::MySql(conn)
+            }
+            ActivePool::PostgreSql { default_db, .. } => {
+                let target_db = database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_db.as_str());
+                let p = Self::get_pg_pool(&entry, Some(target_db)).await?;
+                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                if let Err(e) = client.batch_execute("BEGIN").await {
+                    let _ = deadpool_postgres::Object::take(client);
+                    return Err(DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    });
+                }
+                if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let set_path = pg_driver::postgres_set_search_path_sql(
+                        s,
+                        pg_driver::PostgresSearchPathContext::LocalTransaction,
+                    );
+                    if let Err(e) = client.batch_execute(&set_path).await {
+                        if client.batch_execute("ROLLBACK").await.is_err() {
+                            let _ = deadpool_postgres::Object::take(client);
+                        }
+                        return Err(DbxError::Query {
+                            message: pg_driver::pg_error_to_string_plain(e),
+                        });
+                    }
+                }
+                let url = build_connection_url(
+                    &entry.config,
+                    &entry.effective_host,
+                    entry.effective_port,
+                    Some(target_db),
+                );
+                let cancel_context = pg_driver::build_postgres_cancel_context(&url);
+                PinnedTxConn::PostgreSql {
+                    client,
+                    cancel_context,
+                }
+            }
+            ActivePool::Redis(_) => {
+                return Err(DbxError::Unsupported {
+                    message: "Transactions via SQL are not supported for Redis".into(),
+                });
+            }
+        };
+
+        let tx_entry = Arc::new(TxSessionEntry {
+            connection_id,
+            conn: tokio::sync::Mutex::new(Some(pinned)),
+        });
+        let replaced = self.tx_sessions.write().await.insert(session_id, tx_entry);
+        if let Some(prev) = replaced {
+            close_pinned_tx_entry(prev).await;
+        }
+        Ok(())
+    }
+
+    /// Executes a SQL statement on the pinned connection belonging to `session_id`.
+    pub async fn execute_sql_in_session(
+        &self,
+        session_id: String,
+        query_id: Option<String>,
+        sql: String,
+        max_rows: Option<u32>,
+    ) -> Result<NativeQueryResult, DbxError> {
+        let tx_entry = {
+            let guard = self.tx_sessions.read().await;
+            guard.get(&session_id).cloned()
+        }
+        .ok_or_else(|| DbxError::Query {
+            message: "当前标签页的手动事务会话已失效，请重新开启手动事务。".into(),
+        })?;
+
+        let cancel_token = query_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                let token = CancellationToken::new();
+                if let Ok(mut guard) = self.active_queries.lock() {
+                    guard.insert(id.to_string(), (tx_entry.connection_id.clone(), token.clone()));
+                }
+                (id.to_string(), token)
+            });
+
+        let mut active_guard = cancel_token.as_ref().map(|(qid, token)| ActiveQueryGuard {
+            map: &self.active_queries,
+            query_id: qid.clone(),
+            token: token.clone(),
+            completed: false,
+        });
+
+        let row_limit = max_rows.map(|v| v as usize);
+        let mut conn_guard = tx_entry.conn.lock().await;
+        let Some(pinned) = conn_guard.as_mut() else {
+            return Err(DbxError::Query {
+                message: "当前标签页的手动事务会话已关闭，请重新开启手动事务。".into(),
+            });
+        };
+
+        let exec_result = match pinned {
+            PinnedTxConn::MySql(conn) => {
+                let query_res = if let Some((_, ref token)) = cancel_token {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        res = mysql_driver::execute_query_on_conn_with_max_rows(
+                            conn,
+                            &sql,
+                            false,
+                            row_limit,
+                            mysql_driver::MySqlQueryDialect::default(),
+                        ) => Some(res),
+                    }
+                } else {
+                    Some(
+                        mysql_driver::execute_query_on_conn_with_max_rows(
+                            conn,
+                            &sql,
+                            false,
+                            row_limit,
+                            mysql_driver::MySqlQueryDialect::default(),
+                        )
+                        .await,
+                    )
+                };
+
+                match query_res {
+                    Some(Ok(res)) => Ok(res),
+                    Some(Err(e)) => Err(DbxError::Query { message: e }),
+                    None => {
+                        let kill_opts = conn.opts().clone();
+                        let kill_conn_id = conn.id();
+                        let taken = conn_guard.take();
+                        drop(conn_guard);
+                        self.tx_sessions.write().await.remove(&session_id);
+                        let _ = mysql_driver::kill_query_with_opts(
+                            kill_opts,
+                            kill_conn_id,
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                        if let Some(PinnedTxConn::MySql(c)) = taken {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), c.disconnect()).await;
+                        }
+                        Err(DbxError::Query {
+                            message: execution::QUERY_CANCELED.to_string(),
+                        })
+                    }
+                }
+            }
+            PinnedTxConn::PostgreSql {
+                client,
+                cancel_context,
+            } => {
+                let limit = row_limit.unwrap_or(10_000);
+                let query_res = if let Some((_, ref token)) = cancel_token {
+                    let pg_cancel = client.cancel_token();
+                    let cancel_ctx = cancel_context.clone();
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            pg_driver::cancel_postgres_query(pg_cancel, cancel_ctx.as_ref(), Duration::from_secs(5)).await;
+                            None
+                        }
+                        res = pg_driver::execute_query_on_client_unnamed(client, &sql, limit) => Some(res),
+                    }
+                } else {
+                    Some(pg_driver::execute_query_on_client_unnamed(client, &sql, limit).await)
+                };
+
+                match query_res {
+                    Some(Ok(res)) => Ok(res),
+                    Some(Err(e)) => Err(DbxError::Query { message: e }),
+                    None => {
+                        let taken = conn_guard.take();
+                        drop(conn_guard);
+                        self.tx_sessions.write().await.remove(&session_id);
+                        if let Some(PinnedTxConn::PostgreSql { client, .. }) = taken {
+                            let _ = deadpool_postgres::Object::take(client);
+                        }
+                        Err(DbxError::Query {
+                            message: execution::QUERY_CANCELED.to_string(),
+                        })
+                    }
+                }
+            }
+        };
+
+        if let Some(ref mut g) = active_guard {
+            g.completed = true;
+        }
+
+        let result = exec_result?;
+        Ok(NativeQueryResult {
+            columns: result.columns,
+            column_types: result.column_types,
+            rows_json: result
+                .rows
+                .into_iter()
+                .map(|r| r.into_iter().map(json_cell_into_display).collect())
+                .collect(),
+            affected_rows: result.affected_rows,
+            execution_time_ms: result.execution_time_ms as u64,
+            truncated: result.truncated,
+        })
+    }
+
+    /// Commits the pinned transaction session. If `reopen` is true, immediately starts a new transaction on the same pinned connection.
+    pub async fn commit_transaction_session(
+        &self,
+        session_id: String,
+        reopen: bool,
+        schema: Option<String>,
+    ) -> Result<(), DbxError> {
+        let tx_entry = {
+            let guard = self.tx_sessions.read().await;
+            guard.get(&session_id).cloned()
+        }
+        .ok_or_else(|| DbxError::Query {
+            message: "当前标签页没有活动中的手动事务会话。".into(),
+        })?;
+
+        let mut conn_guard = tx_entry.conn.lock().await;
+        let Some(pinned) = conn_guard.as_mut() else {
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+            return Err(DbxError::Query {
+                message: "当前标签页的手动事务会话已关闭。".into(),
+            });
+        };
+
+        let res: Result<(), DbxError> = match pinned {
+            PinnedTxConn::MySql(conn) => {
+                if let Err(e) =
+                    mysql_driver::execute_transaction_statement_on_conn(conn, "COMMIT", None).await
+                {
+                    Err(DbxError::Query {
+                        message: format_mysql_tx_error(e),
+                    })
+                } else if reopen {
+                    mysql_driver::execute_transaction_statement_on_conn(
+                        conn,
+                        "START TRANSACTION",
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| DbxError::Query {
+                        message: format_mysql_tx_error(e),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PinnedTxConn::PostgreSql { client, .. } => {
+                if let Err(e) = client.batch_execute("COMMIT").await {
+                    Err(DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })
+                } else if reopen {
+                    if let Err(e) = client.batch_execute("BEGIN").await {
+                        Err(DbxError::Query {
+                            message: pg_driver::pg_error_to_string_plain(e),
+                        })
+                    } else if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let set_path = pg_driver::postgres_set_search_path_sql(
+                            s,
+                            pg_driver::PostgresSearchPathContext::LocalTransaction,
+                        );
+                        client.batch_execute(&set_path).await.map_err(|e| DbxError::Query {
+                            message: pg_driver::pg_error_to_string_plain(e),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        if res.is_ok() && !reopen {
+            let _ = conn_guard.take();
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+        }
+        res
+    }
+
+    /// Rolls back the pinned transaction session. If `reopen` is true, starts a fresh transaction on the same pinned connection.
+    pub async fn rollback_transaction_session(
+        &self,
+        session_id: String,
+        reopen: bool,
+        schema: Option<String>,
+    ) -> Result<(), DbxError> {
+        let tx_entry = {
+            let guard = self.tx_sessions.read().await;
+            guard.get(&session_id).cloned()
+        }
+        .ok_or_else(|| DbxError::Query {
+            message: "当前标签页没有活动中的手动事务会话。".into(),
+        })?;
+
+        let mut conn_guard = tx_entry.conn.lock().await;
+        let Some(pinned) = conn_guard.as_mut() else {
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+            return Err(DbxError::Query {
+                message: "当前标签页的手动事务会话已关闭。".into(),
+            });
+        };
+
+        let mut must_discard = false;
+        let res: Result<(), DbxError> = match pinned {
+            PinnedTxConn::MySql(conn) => {
+                if let Err(e) = mysql_driver::rollback_open_transaction(conn).await {
+                    must_discard = true;
+                    Err(DbxError::Query { message: e })
+                } else if reopen {
+                    mysql_driver::execute_transaction_statement_on_conn(
+                        conn,
+                        "START TRANSACTION",
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        must_discard = true;
+                        DbxError::Query {
+                            message: format_mysql_tx_error(e),
+                        }
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PinnedTxConn::PostgreSql { client, .. } => {
+                if let Err(e) = client.batch_execute("ROLLBACK").await {
+                    must_discard = true;
+                    Err(DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })
+                } else if reopen {
+                    if let Err(e) = client.batch_execute("BEGIN").await {
+                        must_discard = true;
+                        Err(DbxError::Query {
+                            message: pg_driver::pg_error_to_string_plain(e),
+                        })
+                    } else if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let set_path = pg_driver::postgres_set_search_path_sql(
+                            s,
+                            pg_driver::PostgresSearchPathContext::LocalTransaction,
+                        );
+                        client.batch_execute(&set_path).await.map_err(|e| {
+                            must_discard = true;
+                            DbxError::Query {
+                                message: pg_driver::pg_error_to_string_plain(e),
+                            }
+                        })
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        if must_discard {
+            let taken = conn_guard.take();
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+            match taken {
+                Some(PinnedTxConn::MySql(c)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), c.disconnect()).await;
+                }
+                Some(PinnedTxConn::PostgreSql { client, .. }) => {
+                    let _ = deadpool_postgres::Object::take(client);
+                }
+                None => {}
+            }
+        } else if res.is_ok() && !reopen {
+            let _ = conn_guard.take();
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+        }
+        res
+    }
+
+    /// Closes and rolls back any open pinned transaction session for `session_id`.
+    pub async fn close_transaction_session(&self, session_id: String) {
+        let removed = self.tx_sessions.write().await.remove(&session_id);
+        if let Some(entry) = removed {
+            close_pinned_tx_entry(entry).await;
+        }
+    }
+
     pub async fn redis_scan_keys(
         &self,
         connection_id: String,
@@ -2891,5 +3396,41 @@ mod tests {
         assert_eq!(fk.referenced_columns, vec!["tenant_id", "owner,id"]);
         assert_eq!(fk.on_delete, "NO ACTION");
         assert_eq!(fk.on_update, "CASCADE");
+    }
+
+    #[tokio::test]
+    async fn pinned_tx_session_rejects_unconnected_and_missing_sessions() {
+        let engine = DbxNativeEngine::new();
+        let begin_err = engine
+            .begin_transaction_session(
+                "missing-conn".to_string(),
+                "tab-1".to_string(),
+                Some("app".to_string()),
+                None,
+            )
+            .await
+            .expect_err("begin on missing connection should fail");
+        assert!(matches!(begin_err, DbxError::NotConnected { .. }));
+
+        let exec_err = engine
+            .execute_sql_in_session("tab-1".to_string(), None, "SELECT 1".to_string(), None)
+            .await
+            .expect_err("execute on missing session should fail");
+        assert!(matches!(exec_err, DbxError::Query { .. }));
+
+        let commit_err = engine
+            .commit_transaction_session("tab-1".to_string(), false, None)
+            .await
+            .expect_err("commit on missing session should fail");
+        assert!(matches!(commit_err, DbxError::Query { .. }));
+
+        let rb_err = engine
+            .rollback_transaction_session("tab-1".to_string(), false, None)
+            .await
+            .expect_err("rollback on missing session should fail");
+        assert!(matches!(rb_err, DbxError::Query { .. }));
+
+        // Closing a non-existent session should be a safe no-op.
+        engine.close_transaction_session("tab-1".to_string()).await;
     }
 }
