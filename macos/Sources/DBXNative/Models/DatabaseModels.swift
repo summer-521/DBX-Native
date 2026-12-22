@@ -159,41 +159,6 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         environment = try c.decodeIfPresent(ConnectionEnvironment.self, forKey: .environment) ?? .none
         isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
     }
-
-    static let sampleProfiles: [ConnectionProfile] = [
-        ConnectionProfile(
-            name: "本地 MySQL",
-            engine: .mysql,
-            host: "127.0.0.1",
-            port: 3306,
-            username: "root",
-            database: "app_prod"
-        ),
-        ConnectionProfile(
-            name: "本地 MariaDB",
-            engine: .mariadb,
-            host: "127.0.0.1",
-            port: 3307,
-            username: "admin",
-            database: "metrics"
-        ),
-        ConnectionProfile(
-            name: "本地 PostgreSQL",
-            engine: .postgresql,
-            host: "127.0.0.1",
-            port: 5432,
-            username: "postgres",
-            database: "postgres"
-        ),
-        ConnectionProfile(
-            name: "本地 Redis",
-            engine: .redis,
-            host: "127.0.0.1",
-            port: 6379,
-            username: "",
-            database: "0"
-        ),
-    ]
 }
 
 struct DatabaseNode: Identifiable, Hashable, Sendable {

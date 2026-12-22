@@ -839,10 +839,9 @@ final class AppState {
 
     private static func loadSavedProfiles() -> [ConnectionProfile] {
         guard let data = UserDefaults.standard.data(forKey: savedProfilesKey),
-              let decoded = try? JSONDecoder().decode([ConnectionProfile].self, from: data),
-              !decoded.isEmpty
+              let decoded = try? JSONDecoder().decode([ConnectionProfile].self, from: data)
         else {
-            return ConnectionProfile.sampleProfiles
+            return []
         }
         return decoded
     }
