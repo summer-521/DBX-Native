@@ -27,6 +27,7 @@ extension AppState {
 
     private func restoreRedisSnapshot(_ snap: RedisDBSnapshot, database: String) {
         redisKeys = snap.keys
+        bumpRedisKeyListRevision()
         redisNextCursor = snap.nextCursor
         redisPattern = snap.pattern
         selectedRedisKey = snap.selectedKey
@@ -61,6 +62,7 @@ extension AppState {
         }
 
         redisKeys = []
+        bumpRedisKeyListRevision()
         redisNextCursor = 0
         selectedRedisKey = nil
         redisValueDetail = nil
@@ -90,6 +92,7 @@ extension AppState {
             } else {
                 selectedDatabase = nil
                 redisKeys = []
+                bumpRedisKeyListRevision()
                 redisNextCursor = 0
                 selectedRedisKey = nil
                 redisValueDetail = nil
@@ -133,6 +136,7 @@ extension AppState {
             redisNextCursor = page.nextCursor
             if reset {
                 redisKeys = page.keys
+                bumpRedisKeyListRevision()
                 if let first = redisKeys.first {
                     await selectRedisKey(first)
                 } else {
@@ -144,7 +148,10 @@ extension AppState {
             } else {
                 let existing = Set(redisKeys.map(\.id))
                 let appended = page.keys.filter { !existing.contains($0.id) }
-                redisKeys.append(contentsOf: appended)
+                if !appended.isEmpty {
+                    redisKeys.append(contentsOf: appended)
+                    bumpRedisKeyListRevision()
+                }
             }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = redisNextCursor == 0
@@ -183,11 +190,15 @@ extension AppState {
             redisValueText = detail.valueText
             redisTTLInput = String(detail.ttl)
             if let idx = redisKeys.firstIndex(where: { $0.id == requestedID }) {
+                let oldTTL = redisKeys[idx].ttl
                 redisKeys[idx].ttl = detail.ttl
                 redisKeys[idx].valuePreview = detail.isBinary
                     ? "[Binary] \(String(detail.valueText.prefix(120)))"
                     : String(detail.valueText.prefix(256))
                 selectedRedisKey = redisKeys[idx]
+                if (oldTTL < 0) != (detail.ttl < 0) {
+                    bumpRedisKeyListRevision()
+                }
             }
             saveCurrentRedisSnapshot()
         } catch {
@@ -482,23 +493,25 @@ extension AppState {
         }
     }
 
-    func deleteRedisKeys(_ keys: [String]) async {
-        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keys.isEmpty else { return }
+    func deleteRedisKeys(_ keyIDs: [String]) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keyIDs.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         let dbIndex = currentRedisDBIndex
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
 
-        let keyRawByName = Dictionary(redisKeys.map { ($0.key, $0.keyRawBase64) }, uniquingKeysWith: { first, _ in first })
+        let itemByID = Dictionary(redisKeys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var deleted = 0
         do {
-            for key in keys {
+            for keyID in keyIDs {
+                let targetKey = itemByID[keyID]?.key ?? keyID
+                let targetRaw = itemByID[keyID]?.keyRawBase64
                 try await backend.deleteRedisKey(
                     connectionId: id,
                     dbIndex: dbIndex,
-                    key: key,
-                    keyRawBase64: keyRawByName[key] ?? nil
+                    key: targetKey,
+                    keyRawBase64: targetRaw
                 )
                 deleted += 1
             }
@@ -511,23 +524,25 @@ extension AppState {
         }
     }
 
-    func batchUpdateRedisTTL(keys: [String], ttl: Int64) async {
-        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keys.isEmpty else { return }
+    func batchUpdateRedisTTL(keys keyIDs: [String], ttl: Int64) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keyIDs.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         let dbIndex = currentRedisDBIndex
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
 
-        let keyRawByName = Dictionary(redisKeys.map { ($0.key, $0.keyRawBase64) }, uniquingKeysWith: { first, _ in first })
+        let itemByID = Dictionary(redisKeys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var updated = 0
         do {
-            for key in keys {
+            for keyID in keyIDs {
+                let targetKey = itemByID[keyID]?.key ?? keyID
+                let targetRaw = itemByID[keyID]?.keyRawBase64
                 try await backend.setRedisTTL(
                     connectionId: id,
                     dbIndex: dbIndex,
-                    key: key,
-                    keyRawBase64: keyRawByName[key] ?? nil,
+                    key: targetKey,
+                    keyRawBase64: targetRaw,
                     ttl: ttl
                 )
                 updated += 1

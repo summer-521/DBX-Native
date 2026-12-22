@@ -1761,6 +1761,7 @@ public func FfiConverterTypeNativeDatabaseObject_lower(_ value: NativeDatabaseOb
 public struct NativeForeignKeyInfo {
     public var name: String
     public var columns: [String]
+    public var referencedSchema: String?
     public var referencedTable: String
     public var referencedColumns: [String]
     public var onDelete: String
@@ -1768,9 +1769,10 @@ public struct NativeForeignKeyInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(name: String, columns: [String], referencedTable: String, referencedColumns: [String], onDelete: String, onUpdate: String) {
+    public init(name: String, columns: [String], referencedSchema: String?, referencedTable: String, referencedColumns: [String], onDelete: String, onUpdate: String) {
         self.name = name
         self.columns = columns
+        self.referencedSchema = referencedSchema
         self.referencedTable = referencedTable
         self.referencedColumns = referencedColumns
         self.onDelete = onDelete
@@ -1791,6 +1793,9 @@ extension NativeForeignKeyInfo: Equatable, Hashable {
         if lhs.columns != rhs.columns {
             return false
         }
+        if lhs.referencedSchema != rhs.referencedSchema {
+            return false
+        }
         if lhs.referencedTable != rhs.referencedTable {
             return false
         }
@@ -1809,6 +1814,7 @@ extension NativeForeignKeyInfo: Equatable, Hashable {
     public func hash(into hasher: inout Hasher) {
         hasher.combine(name)
         hasher.combine(columns)
+        hasher.combine(referencedSchema)
         hasher.combine(referencedTable)
         hasher.combine(referencedColumns)
         hasher.combine(onDelete)
@@ -1827,6 +1833,7 @@ public struct FfiConverterTypeNativeForeignKeyInfo: FfiConverterRustBuffer {
             try NativeForeignKeyInfo(
                 name: FfiConverterString.read(from: &buf), 
                 columns: FfiConverterSequenceString.read(from: &buf), 
+                referencedSchema: FfiConverterOptionString.read(from: &buf), 
                 referencedTable: FfiConverterString.read(from: &buf), 
                 referencedColumns: FfiConverterSequenceString.read(from: &buf), 
                 onDelete: FfiConverterString.read(from: &buf), 
@@ -1837,6 +1844,7 @@ public struct FfiConverterTypeNativeForeignKeyInfo: FfiConverterRustBuffer {
     public static func write(_ value: NativeForeignKeyInfo, into buf: inout [UInt8]) {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterSequenceString.write(value.columns, into: &buf)
+        FfiConverterOptionString.write(value.referencedSchema, into: &buf)
         FfiConverterString.write(value.referencedTable, into: &buf)
         FfiConverterSequenceString.write(value.referencedColumns, into: &buf)
         FfiConverterString.write(value.onDelete, into: &buf)

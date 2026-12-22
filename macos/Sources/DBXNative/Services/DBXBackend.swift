@@ -59,9 +59,24 @@ extension DBXBackend {
         connectionId: String,
         sql: String,
         database: String?,
+        schema: String?
+    ) async throws -> QueryResultSet {
+        try await executeSQL(
+            connectionId: connectionId,
+            sql: sql,
+            database: database,
+            schema: schema,
+            queryId: nil,
+            maxRows: 10_000
+        )
+    }
+
+    func executeSQL(
+        connectionId: String,
+        sql: String,
+        database: String?,
         schema: String?,
-        queryId: String? = nil,
-        maxRows: UInt32? = 10_000
+        queryId: String?
     ) async throws -> QueryResultSet {
         try await executeSQL(
             connectionId: connectionId,
@@ -69,7 +84,7 @@ extension DBXBackend {
             database: database,
             schema: schema,
             queryId: queryId,
-            maxRows: maxRows
+            maxRows: 10_000
         )
     }
 }

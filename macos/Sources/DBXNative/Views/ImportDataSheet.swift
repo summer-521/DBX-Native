@@ -193,6 +193,7 @@ struct ImportDataSheet: View {
     @State private var parsedRows: [[String?]] = []
     @State private var parseError: String?
     @State private var parseTask: Task<Void, Never>?
+    @State private var isParsingFile: Bool = false
     @State private var importError: String?
     @State private var isImporting: Bool = false
     @State private var importSucceeded: Bool = false
@@ -256,6 +257,7 @@ struct ImportDataSheet: View {
     }
 
     private var canProceedNext: Bool {
+        guard !isParsingFile else { return false }
         switch step {
         case .format:
             return true
@@ -272,6 +274,7 @@ struct ImportDataSheet: View {
 
     private var canStartImport: Bool {
         guard !isImporting,
+              !isParsingFile,
               fileURL != nil,
               parseError == nil,
               effectiveMappedCount > 0,
@@ -320,6 +323,10 @@ struct ImportDataSheet: View {
                 tableName: target.tableName
             )
             rebuildMappings()
+        }
+        .onDisappear {
+            parseTask?.cancel()
+            parseTask = nil
         }
     }
 
@@ -945,6 +952,12 @@ struct ImportDataSheet: View {
                 } else {
                     Button("取消") { dismiss() }
                         .keyboardShortcut(.cancelAction)
+                    if isParsingFile {
+                        ProgressView().controlSize(.small)
+                        Text("正在解析文件…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
@@ -990,13 +1003,18 @@ struct ImportDataSheet: View {
 
     private func reparseCurrentSource() {
         parseTask?.cancel()
+        parseTask = nil
         parseError = nil
         importError = nil
         parsedColumns = []
         parsedRows = []
 
-        guard let url = fileURL else { return }
+        guard let url = fileURL else {
+            isParsingFile = false
+            return
+        }
 
+        isParsingFile = true
         let format = sourceFormat
         let cachedSheets = workbookSheets
         let sheetIdx = selectedSheetIndex
@@ -1011,6 +1029,11 @@ struct ImportDataSheet: View {
         let dataEndStr = dataEndRowText
 
         parseTask = Task { @MainActor in
+            defer {
+                if !Task.isCancelled {
+                    isParsingFile = false
+                }
+            }
             do {
                 struct ParsedPayload: Sendable {
                     let sheets: [XLSXSheetData]?
@@ -1019,7 +1042,7 @@ struct ImportDataSheet: View {
                     let error: String?
                 }
 
-                let payload: ParsedPayload = try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) { () throws -> ParsedPayload in
                     var loadedSheets: [XLSXSheetData]? = nil
                     var rawTableRows: [[String?]] = []
 
@@ -1032,6 +1055,7 @@ struct ImportDataSheet: View {
                         } else {
                             sheets = cachedSheets
                         }
+                        try Task.checkCancellation()
                         let safeIdx = min(max(0, sheetIdx), max(0, sheets.count - 1))
                         if safeIdx < sheets.count {
                             rawTableRows = sheets[safeIdx].rows
@@ -1039,9 +1063,11 @@ struct ImportDataSheet: View {
 
                     case .json:
                         let data = try Data(contentsOf: url)
+                        try Task.checkCancellation()
                         guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], !array.isEmpty else {
                             return ParsedPayload(sheets: nil, columns: [], rows: [], error: "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）")
                         }
+                        try Task.checkCancellation()
                         var orderedKeys: [String] = []
                         var seenKeys = Set<String>()
                         for item in array {
@@ -1080,6 +1106,7 @@ struct ImportDataSheet: View {
 
                     case .csv, .txt:
                         let data = try Data(contentsOf: url)
+                        try Task.checkCancellation()
                         guard let content = String(data: data, encoding: encoding)
                             ?? String(data: data, encoding: .utf8) else {
                             return ParsedPayload(sheets: nil, columns: [], rows: [], error: "无法使用所选编码读取文本文件。")
@@ -1093,6 +1120,7 @@ struct ImportDataSheet: View {
                         )
                     }
 
+                    try Task.checkCancellation()
                     guard !rawTableRows.isEmpty else {
                         return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], error: "文件中没有数据行。")
                     }
@@ -1129,7 +1157,13 @@ struct ImportDataSheet: View {
                     }
 
                     return ParsedPayload(sheets: loadedSheets, columns: cols, rows: rows, error: nil)
-                }.value
+                }
+
+                let payload = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
 
                 guard !Task.isCancelled else { return }
                 if let sheets = payload.sheets {
@@ -1266,6 +1300,9 @@ struct ImportDataSheet: View {
         var i = 0
 
         while i < chars.count {
+            if i & 2047 == 0 && Task.isCancelled {
+                return []
+            }
             let ch = chars[i]
             if let q = quoteChar, ch == q {
                 if inQuotes && i + 1 < chars.count && chars[i + 1] == q {
@@ -1406,7 +1443,11 @@ struct ImportDataSheet: View {
             importError = errText
             importSucceeded = false
             let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
-            appendLog("导入失败（事务已回滚，耗时 \(elapsed) 秒）：\(errText)")
+            if importedRowCount > 0 {
+                appendLog("导入中断（前 \(importedRowCount) 行已提交，当前批次已回滚，耗时 \(elapsed) 秒）：\(errText)")
+            } else {
+                appendLog("导入失败（事务已回滚，耗时 \(elapsed) 秒）：\(errText)")
+            }
         }
     }
 }

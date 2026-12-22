@@ -267,6 +267,7 @@ extension AppState {
                     originalSnapshot: nil,
                     name: fk.name,
                     columnName: fk.columns.joined(separator: ", "),
+                    referencedSchema: fk.referencedSchema,
                     referencedTable: fk.referencedTable,
                     referencedColumn: fk.referencedColumns.joined(separator: ", "),
                     onDelete: fk.onDelete,
@@ -771,7 +772,7 @@ extension AppState {
 
         do {
             let batchSize = 100
-            let chunkRowLimit = 500
+            let chunkRowLimit = (mode == .copy) ? max(1, rows.count) : 500
             let totalRows = rows.count
             let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
 

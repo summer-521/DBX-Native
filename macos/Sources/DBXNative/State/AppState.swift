@@ -83,16 +83,8 @@ final class AppState {
     var redisTTLInput: String = "-1"
     var redisCLIInput: String = ""
     var redisCLIEntries: [String] = []
-    var redisCLIOutput: String {
-        get { redisCLIEntries.joined(separator: "\n\n") }
-        set {
-            if newValue.isEmpty {
-                redisCLIEntries = []
-            } else {
-                redisCLIEntries = [newValue]
-            }
-        }
-    }
+    var redisCLIOutput: String = ""
+    var redisKeyListRevision: UInt64 = 0
     var redisCLIHistory: [String] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
@@ -205,6 +197,16 @@ final class AppState {
         if redisCLIEntries.count > maxEntries {
             redisCLIEntries.removeFirst(redisCLIEntries.count - maxEntries)
         }
+        redisCLIOutput = redisCLIEntries.joined(separator: "\n\n")
+    }
+
+    func clearRedisCLIOutput() {
+        redisCLIEntries = []
+        redisCLIOutput = ""
+    }
+
+    func bumpRedisKeyListRevision() {
+        redisKeyListRevision &+= 1
     }
 
     var queryResult: QueryResultSet? {
@@ -994,6 +996,7 @@ final class AppState {
                 showingObjectBrowser = false
                 if profile.engine == .redis {
                     redisKeys = []
+                    bumpRedisKeyListRevision()
                     redisNextCursor = 0
                     selectedRedisKey = nil
                     redisValueDetail = nil
@@ -1045,6 +1048,7 @@ final class AppState {
             selectedSchema = nil
             selectedTable = nil
             redisKeys = []
+            bumpRedisKeyListRevision()
             selectedRedisKey = nil
             redisValueDetail = nil
             redisSlowlogText = ""

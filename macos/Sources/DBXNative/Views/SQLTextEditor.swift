@@ -72,8 +72,8 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.postsFrameChangedNotifications = true
 
         textView.string = text
-        context.coordinator.applySQLHighlighting(to: textView)
         scrollView.documentView = textView
+        context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
 
         let gutterView = LineNumberGutterView(textView: textView, scrollView: scrollView)
         gutterView.translatesAutoresizingMaskIntoConstraints = false
@@ -137,7 +137,8 @@ struct SQLTextEditor: NSViewRepresentable {
                 .font: newFont,
                 .foregroundColor: NSColor.labelColor,
             ]
-            context.coordinator.applySQLHighlighting(to: textView)
+            context.coordinator.invalidateHighlightRange()
+            context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
             context.coordinator.gutterView?.needsDisplay = true
         }
 
@@ -149,7 +150,8 @@ struct SQLTextEditor: NSViewRepresentable {
             let selected = textView.selectedRange()
             textView.string = text
             context.coordinator.gutterView?.invalidateLineOffsets()
-            context.coordinator.applySQLHighlighting(to: textView)
+            context.coordinator.invalidateHighlightRange()
+            context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
             let clamped = NSRange(
                 location: min(selected.location, (text as NSString).length),
                 length: 0
@@ -672,17 +674,18 @@ struct SQLTextEditor: NSViewRepresentable {
             let len = nsString.length
             if len > 0 {
                 offsets.reserveCapacity(max(16, len / 40))
-                var searchStart = 0
-                while searchStart < len {
-                    let found = nsString.range(
-                        of: "\n",
-                        options: .literal,
-                        range: NSRange(location: searchStart, length: len - searchStart)
-                    )
-                    if found.location == NSNotFound { break }
-                    let nextLineStart = found.location + 1
-                    offsets.append(nextLineStart)
-                    searchStart = nextLineStart
+                var i = 0
+                while i < len {
+                    let ch = nsString.character(at: i)
+                    if ch == 10 { // \n
+                        offsets.append(i + 1)
+                    } else if ch == 13 { // \r or \r\n
+                        if i + 1 < len && nsString.character(at: i + 1) == 10 {
+                            i += 1
+                        }
+                        offsets.append(i + 1)
+                    }
+                    i += 1
                 }
             }
             lineStartOffsets = offsets
@@ -1157,7 +1160,9 @@ struct SQLTextEditor: NSViewRepresentable {
         private var pendingReferencedTables: Set<String> = []
         private var isProgrammaticEdit = false
         private var highlightDebounceTask: Task<Void, Never>?
+        private var scrollHighlightTask: Task<Void, Never>?
         private var completionDebounceTask: Task<Void, Never>?
+        private var lastHighlightedRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private static let largeDocumentHighlightThreshold = 12_000
 
         var isCompletionVisible: Bool {
@@ -1268,6 +1273,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         deinit {
             highlightDebounceTask?.cancel()
+            scrollHighlightTask?.cancel()
             completionDebounceTask?.cancel()
             NotificationCenter.default.removeObserver(self)
         }
@@ -1275,8 +1281,14 @@ struct SQLTextEditor: NSViewRepresentable {
         func cancelPendingWork() {
             highlightDebounceTask?.cancel()
             highlightDebounceTask = nil
+            scrollHighlightTask?.cancel()
+            scrollHighlightTask = nil
             completionDebounceTask?.cancel()
             completionDebounceTask = nil
+        }
+
+        func invalidateHighlightRange() {
+            lastHighlightedRange = NSRange(location: NSNotFound, length: 0)
         }
 
         @objc func syncGutter(_ notification: Notification) {
@@ -1288,8 +1300,18 @@ struct SQLTextEditor: NSViewRepresentable {
                         tv.setFrameSize(NSSize(width: tv.frame.width, height: minH))
                     }
                 }
-                if (tv.string as NSString).length > Self.largeDocumentHighlightThreshold {
-                    applySQLHighlighting(to: tv, visibleOnly: true)
+                if (tv.string as NSString).length > Self.largeDocumentHighlightThreshold,
+                   let layoutManager = tv.layoutManager,
+                   let textContainer = tv.textContainer {
+                    let visibleRect = sv.contentView.bounds
+                    let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+                    let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                    let covered = lastHighlightedRange.location != NSNotFound
+                        && charRange.location >= lastHighlightedRange.location
+                        && NSMaxRange(charRange) <= NSMaxRange(lastHighlightedRange)
+                    if !covered {
+                        scheduleScrollHighlight(for: tv)
+                    }
                 }
             }
             gutterView?.needsDisplay = true
@@ -1337,7 +1359,8 @@ struct SQLTextEditor: NSViewRepresentable {
             popup.hide()
             parent.text = textView.string
             gutterView?.invalidateLineOffsets()
-            applySQLHighlighting(to: textView)
+            invalidateHighlightRange()
+            applySQLHighlighting(to: textView, visibleOnly: true)
             gutterView?.needsDisplay = true
         }
 
@@ -1345,14 +1368,13 @@ struct SQLTextEditor: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
             gutterView?.invalidateLineOffsets()
+            invalidateHighlightRange()
+            highlightDebounceTask?.cancel()
+            highlightDebounceTask = nil
+            scrollHighlightTask?.cancel()
+            scrollHighlightTask = nil
             let textLen = (textView.string as NSString).length
-            if textLen > Self.largeDocumentHighlightThreshold {
-                applySQLHighlighting(to: textView, visibleOnly: true)
-                scheduleFullHighlight(for: textView)
-            } else {
-                highlightDebounceTask?.cancel()
-                applySQLHighlighting(to: textView, visibleOnly: false)
-            }
+            applySQLHighlighting(to: textView, visibleOnly: textLen > Self.largeDocumentHighlightThreshold)
             if let sv = textView.enclosingScrollView {
                 let minH = max(0, sv.contentSize.height)
                 if abs(textView.minSize.height - minH) > 0.5 || textView.frame.height < minH {
@@ -1376,10 +1398,10 @@ struct SQLTextEditor: NSViewRepresentable {
             }
         }
 
-        private func scheduleFullHighlight(for textView: NSTextView) {
-            highlightDebounceTask?.cancel()
-            highlightDebounceTask = Task { @MainActor [weak self, weak textView] in
-                try? await Task.sleep(for: .milliseconds(200))
+        private func scheduleScrollHighlight(for textView: NSTextView) {
+            scrollHighlightTask?.cancel()
+            scrollHighlightTask = Task { @MainActor [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(50))
                 guard !Task.isCancelled, let self, let tv = textView else { return }
                 self.applySQLHighlighting(to: tv, visibleOnly: true)
             }
@@ -1858,6 +1880,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
             storage.endEditing()
+            lastHighlightedRange = targetRange
 
             textView.typingAttributes = [
                 .font: activeBaseFont,

@@ -98,7 +98,8 @@ struct ContentView: View {
             columnTypes: result.columnTypes,
             rows: matchedRows,
             affectedRows: result.affectedRows,
-            executionTimeMs: result.executionTimeMs
+            executionTimeMs: result.executionTimeMs,
+            truncated: result.truncated
         )
         filteredGridCache = FilteredGridCache(
             sourceResultID: result.id,
@@ -551,7 +552,7 @@ struct ContentView: View {
             }
         }
 
-        return LazyVStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -644,7 +645,7 @@ struct ContentView: View {
             }
         }
 
-        return LazyVStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -993,7 +994,7 @@ struct ContentView: View {
             }
         }
 
-        return LazyVStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -1693,7 +1694,7 @@ struct ContentView: View {
             let cached = appState.schemasByDatabase[appState.databaseKey(connectionID: tab.connectionID, database: db)] ?? []
             return cached.isEmpty ? ["public"] : cached
         }()
-        let hasContent = !tab.sqlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasContent = tab.hasSQLContent
         let barFont = Font.system(size: 11.5, weight: .medium)
 
         HStack(spacing: 6) {

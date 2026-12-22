@@ -67,10 +67,69 @@ private final class RedisTrieNode {
 
     func collectDescendantKeys(into result: inout [String]) {
         for item in items {
-            result.append(item.key)
+            result.append(item.id)
         }
         for child in children.values.sorted(by: { $0.segment < $1.segment }) {
             child.collectDescendantKeys(into: &result)
+        }
+    }
+}
+
+private struct RedisJSONFormattedView: View {
+    let text: String
+    let wordWrap: Bool
+    let prettyJSON: (String) -> String?
+    let highlightLine: (String) -> AttributedString
+
+    @State private var lines: [String] = []
+
+    var body: some View {
+        Group {
+            if wordWrap {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 34, alignment: .trailing)
+                                Text(highlightLine(line))
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .multilineTextAlignment(.leading)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 34, alignment: .trailing)
+                                Text(highlightLine(line))
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .onAppear {
+            lines = (prettyJSON(text) ?? text).components(separatedBy: "\n")
+        }
+        .onChange(of: text) { _, newValue in
+            lines = (prettyJSON(newValue) ?? newValue).components(separatedBy: "\n")
         }
     }
 }
@@ -336,7 +395,7 @@ struct RedisWorkspaceView: View {
         .onAppear {
             rebuildKeyTreeCache()
         }
-        .onChange(of: appState.redisKeys) { _, _ in
+        .onChange(of: appState.redisKeyListRevision) { _, _ in
             rebuildKeyTreeCache()
         }
         .onChange(of: onlyNoExpiration) { _, _ in
@@ -453,14 +512,14 @@ struct RedisWorkspaceView: View {
                 Spacer()
 
                 Button {
-                    let allVisible = Set(filteredKeys.map(\.key))
+                    let allVisible = Set(filteredKeys.map(\.id))
                     if !allVisible.isEmpty && allVisible.isSubset(of: checkedKeys) {
                         checkedKeys.subtract(allVisible)
                     } else {
                         checkedKeys.formUnion(allVisible)
                     }
                 } label: {
-                    Text(!filteredKeys.isEmpty && Set(filteredKeys.map(\.key)).isSubset(of: checkedKeys) ? "取消全选" : "全选")
+                    Text(!filteredKeys.isEmpty && Set(filteredKeys.map(\.id)).isSubset(of: checkedKeys) ? "取消全选" : "全选")
                         .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.plain)
@@ -723,16 +782,16 @@ struct RedisWorkspaceView: View {
             }
 
         case .key(let item, let displayName):
-            let isSelected = appState.selectedRedisKey?.key == item.key
-            let isChecked = checkedKeys.contains(item.key)
+            let isSelected = appState.selectedRedisKey?.id == item.id
+            let isChecked = checkedKeys.contains(item.id)
             HStack(spacing: 6) {
                 Toggle("", isOn: Binding(
                     get: { isChecked },
                     set: { checked in
                         if checked {
-                            checkedKeys.insert(item.key)
+                            checkedKeys.insert(item.id)
                         } else {
-                            checkedKeys.remove(item.key)
+                            checkedKeys.remove(item.id)
                         }
                     }
                 ))
@@ -1412,49 +1471,12 @@ struct RedisWorkspaceView: View {
     }
 
     private func jsonFormattedViewer(text: String) -> some View {
-        let pretty = prettyJSONString(text) ?? text
-        let lines = pretty.components(separatedBy: "\n")
-        return Group {
-            if wordWrap {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 34, alignment: .trailing)
-                                Text(highlightJSONLine(line))
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .multilineTextAlignment(.leading)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .padding(12)
-                }
-            } else {
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 34, alignment: .trailing)
-                                Text(highlightJSONLine(line))
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(12)
-                }
-            }
-        }
-        .background(Color(nsColor: .textBackgroundColor))
+        RedisJSONFormattedView(
+            text: text,
+            wordWrap: wordWrap,
+            prettyJSON: prettyJSONString,
+            highlightLine: highlightJSONLine
+        )
     }
 
     private func collectionDetailContent(kind: String) -> some View {
@@ -1648,7 +1670,7 @@ struct RedisWorkspaceView: View {
                 Spacer()
                 if !appState.redisCLIOutput.isEmpty {
                     Button("清空输出") {
-                        appState.redisCLIOutput = ""
+                        appState.clearRedisCLIOutput()
                     }
                     .font(.caption)
                     .buttonStyle(.plain)

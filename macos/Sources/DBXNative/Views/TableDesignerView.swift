@@ -17,13 +17,15 @@ struct DesignerForeignKeyRow: Identifiable, Hashable {
     var originalSnapshot: String? = nil
     var name: String
     var columnName: String
+    var referencedSchema: String? = nil
     var referencedTable: String
     var referencedColumn: String
     var onDelete: String = "RESTRICT"
     var onUpdate: String = "RESTRICT"
 
     var snapshotKey: String {
-        "\(name.trimmingCharacters(in: .whitespaces))|\(columnName.trimmingCharacters(in: .whitespaces))|\(referencedTable.trimmingCharacters(in: .whitespaces))|\(referencedColumn.trimmingCharacters(in: .whitespaces))|\(onDelete)|\(onUpdate)"
+        let refSchema = (referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
+        return "\(name.trimmingCharacters(in: .whitespaces))|\(columnName.trimmingCharacters(in: .whitespaces))|\(refSchema)|\(referencedTable.trimmingCharacters(in: .whitespaces))|\(referencedColumn.trimmingCharacters(in: .whitespaces))|\(onDelete)|\(onUpdate)"
     }
 
     var isModified: Bool {
@@ -272,11 +274,16 @@ struct TableDesignerDraft: Identifiable {
             for fk in foreignKeys where !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
                 && !fk.referencedTable.trimmingCharacters(in: .whitespaces).isEmpty
                 && !fk.referencedColumn.trimmingCharacters(in: .whitespaces).isEmpty {
+                let fkCols = fk.columnName.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let refCols = fk.referencedColumn.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                guard !fkCols.isEmpty, !refCols.isEmpty else { continue }
                 let fkName = fk.name.trimmingCharacters(in: .whitespaces).isEmpty
-                    ? "fk_\(tblName)_\(fk.columnName.trimmingCharacters(in: .whitespaces))"
+                    ? "fk_\(tblName)_\(fkCols.joined(separator: "_"))"
                     : fk.name.trimmingCharacters(in: .whitespaces)
-                let refTarget = "\(q(scopeName)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
-                lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(q(fk.columnName.trimmingCharacters(in: .whitespaces)))) REFERENCES \(refTarget) (\(q(fk.referencedColumn.trimmingCharacters(in: .whitespaces)))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate)")
+                let refSchemaTrimmed = (fk.referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
+                let refScope = refSchemaTrimmed.isEmpty ? scopeName : refSchemaTrimmed
+                let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
+                lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate)")
             }
 
             var tail = ""
@@ -446,11 +453,16 @@ struct TableDesignerDraft: Identifiable {
                         stmts.append("ALTER TABLE \(origTarget) DROP FOREIGN KEY \(q(origFKName));")
                     }
                 }
+                let fkCols = fk.columnName.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let refCols = fk.referencedColumn.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                guard !fkCols.isEmpty, !refCols.isEmpty else { continue }
                 let fkName = fk.name.trimmingCharacters(in: .whitespaces).isEmpty
-                    ? "fk_\(origName)_\(fk.columnName.trimmingCharacters(in: .whitespaces))"
+                    ? "fk_\(origName)_\(fkCols.joined(separator: "_"))"
                     : fk.name.trimmingCharacters(in: .whitespaces)
-                let refTarget = "\(q(scopeName)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
-                stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(q(fk.columnName.trimmingCharacters(in: .whitespaces)))) REFERENCES \(refTarget) (\(q(fk.referencedColumn.trimmingCharacters(in: .whitespaces)))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate);")
+                let refSchemaTrimmed = (fk.referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
+                let refScope = refSchemaTrimmed.isEmpty ? scopeName : refSchemaTrimmed
+                let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
+                stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate);")
             }
 
             // 5. 表选项与注释变更
@@ -1151,7 +1163,7 @@ struct TableDesignerView: View {
     // MARK: - 外键设计页
 
     private var foreignKeysEditorView: some View {
-        let fkActions = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"]
+        let fkActions = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION", "SET DEFAULT"]
         let fieldNames = draft.fields.map(\.name).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let siblingTables = appState.objects(
             for: draft.connectionID,
@@ -1215,6 +1227,9 @@ struct TableDesignerView: View {
                                 columnDivider
                                 Picker("", selection: $fk.columnName) {
                                     Text("选择字段").tag("")
+                                    if !fk.columnName.isEmpty && !fieldNames.contains(fk.columnName) {
+                                        Text(fk.columnName).tag(fk.columnName)
+                                    }
                                     ForEach(fieldNames, id: \.self) { name in
                                         Text(name).tag(name)
                                     }
@@ -1227,6 +1242,9 @@ struct TableDesignerView: View {
                                 if !siblingTables.isEmpty {
                                     Picker("", selection: $fk.referencedTable) {
                                         Text("选择引用表").tag("")
+                                        if !fk.referencedTable.isEmpty && !siblingTables.contains(fk.referencedTable) {
+                                            Text(fk.referencedTable).tag(fk.referencedTable)
+                                        }
                                         ForEach(siblingTables, id: \.self) { t in
                                             Text(t).tag(t)
                                         }
@@ -1250,6 +1268,9 @@ struct TableDesignerView: View {
                                     .frame(width: 130)
                                 columnDivider
                                 Picker("", selection: $fk.onDelete) {
+                                    if !fk.onDelete.isEmpty && !fkActions.contains(fk.onDelete) {
+                                        Text(fk.onDelete).tag(fk.onDelete)
+                                    }
                                     ForEach(fkActions, id: \.self) { act in
                                         Text(act).tag(act)
                                     }
@@ -1260,6 +1281,9 @@ struct TableDesignerView: View {
                                 .frame(width: 110)
                                 columnDivider
                                 Picker("", selection: $fk.onUpdate) {
+                                    if !fk.onUpdate.isEmpty && !fkActions.contains(fk.onUpdate) {
+                                        Text(fk.onUpdate).tag(fk.onUpdate)
+                                    }
                                     ForEach(fkActions, id: \.self) { act in
                                         Text(act).tag(act)
                                     }

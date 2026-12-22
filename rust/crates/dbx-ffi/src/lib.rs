@@ -121,6 +121,7 @@ pub struct NativeIndexInfo {
 pub struct NativeForeignKeyInfo {
     pub name: String,
     pub columns: Vec<String>,
+    pub referenced_schema: Option<String>,
     pub referenced_table: String,
     pub referenced_columns: Vec<String>,
     pub on_delete: String,
@@ -461,23 +462,55 @@ async fn ensure_redis_db(state: &mut RedisPoolState, db_index: u32) -> Result<()
     if state.selected_db == Some(db_index) {
         return Ok(());
     }
-    redis_driver::select_db(&mut state.conn, db_index)
-        .await
-        .map_err(|e| DbxError::Query { message: e })?;
-    state.selected_db = Some(db_index);
-    Ok(())
+    match redis_driver::select_db(&mut state.conn, db_index).await {
+        Ok(()) => {
+            state.selected_db = Some(db_index);
+            Ok(())
+        }
+        Err(e) => {
+            state.selected_db = None;
+            Err(DbxError::Query { message: e })
+        }
+    }
 }
 
-fn pg_fk_action_from_code(code: &str) -> String {
-    match code.trim() {
-        "a" => "NO ACTION",
-        "r" => "RESTRICT",
-        "c" => "CASCADE",
-        "n" => "SET NULL",
-        "d" => "SET DEFAULT",
-        _ => "NO ACTION",
+fn group_foreign_keys(rows: Vec<dbx_types::types::ForeignKeyInfo>) -> Vec<NativeForeignKeyInfo> {
+    let mut fks: Vec<NativeForeignKeyInfo> = Vec::new();
+    let mut idx_by_name: HashMap<String, usize> = HashMap::new();
+
+    for fk in rows {
+        if let Some(&idx) = idx_by_name.get(&fk.name) {
+            fks[idx].columns.push(fk.column);
+            fks[idx].referenced_columns.push(fk.ref_column);
+        } else {
+            let referenced_schema = fk
+                .ref_schema
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let on_delete = fk
+                .on_delete
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "NO ACTION".to_string());
+            let on_update = fk
+                .on_update
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "NO ACTION".to_string());
+            idx_by_name.insert(fk.name.clone(), fks.len());
+            fks.push(NativeForeignKeyInfo {
+                name: fk.name,
+                columns: vec![fk.column],
+                referenced_schema,
+                referenced_table: fk.ref_table,
+                referenced_columns: vec![fk.ref_column],
+                on_delete,
+                on_update,
+            });
+        }
     }
-    .to_string()
+
+    fks
 }
 
 fn to_dbx_database_type(engine: NativeEngineKind) -> DatabaseType {
@@ -1572,73 +1605,10 @@ impl DbxNativeEngine {
     ) -> Result<Vec<NativeForeignKeyInfo>, DbxError> {
         let entry = self.get_entry(&connection_id).await?;
 
-        match &entry.pool {
-            ActivePool::MySql(p) => {
-                let db_esc = escape_mysql_str(&database);
-                let tbl_esc = escape_mysql_str(&table);
-                let sql = format!(
-                    "SELECT kcu.CONSTRAINT_NAME, \
-                            kcu.COLUMN_NAME, \
-                            kcu.REFERENCED_TABLE_NAME, \
-                            kcu.REFERENCED_COLUMN_NAME, \
-                            rc.DELETE_RULE, \
-                            rc.UPDATE_RULE \
-                     FROM information_schema.KEY_COLUMN_USAGE kcu \
-                     JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
-                       ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
-                      AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
-                      AND rc.TABLE_NAME = kcu.TABLE_NAME \
-                     WHERE kcu.TABLE_SCHEMA = '{db_esc}' \
-                       AND kcu.TABLE_NAME = '{tbl_esc}' \
-                       AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
-                     ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION"
-                );
-                let res = mysql_driver::execute_query(p, &sql, false)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-
-                let mut fks: Vec<NativeForeignKeyInfo> = Vec::new();
-                let mut idx_by_name: HashMap<String, usize> = HashMap::new();
-
-                for row in &res.rows {
-                    let Some(name) = row.first().and_then(json_cell_to_display) else {
-                        continue;
-                    };
-                    let Some(col) = row.get(1).and_then(json_cell_to_display) else {
-                        continue;
-                    };
-                    let Some(ref_table) = row.get(2).and_then(json_cell_to_display) else {
-                        continue;
-                    };
-                    let Some(ref_col) = row.get(3).and_then(json_cell_to_display) else {
-                        continue;
-                    };
-                    let on_delete = row
-                        .get(4)
-                        .and_then(json_cell_to_display)
-                        .unwrap_or_else(|| "NO ACTION".to_string());
-                    let on_update = row
-                        .get(5)
-                        .and_then(json_cell_to_display)
-                        .unwrap_or_else(|| "NO ACTION".to_string());
-
-                    if let Some(&idx) = idx_by_name.get(&name) {
-                        fks[idx].columns.push(col);
-                        fks[idx].referenced_columns.push(ref_col);
-                    } else {
-                        idx_by_name.insert(name.clone(), fks.len());
-                        fks.push(NativeForeignKeyInfo {
-                            name,
-                            columns: vec![col],
-                            referenced_table: ref_table,
-                            referenced_columns: vec![ref_col],
-                            on_delete,
-                            on_update,
-                        });
-                    }
-                }
-                Ok(fks)
-            }
+        let rows = match &entry.pool {
+            ActivePool::MySql(p) => mysql_driver::list_foreign_keys(p, &database, &table)
+                .await
+                .map_err(|e| DbxError::Query { message: e })?,
             ActivePool::PostgreSql { .. } => {
                 let p = Self::get_pg_pool(&entry, Some(&database)).await?;
                 let target_schema = schema
@@ -1646,71 +1616,14 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                pg_driver::list_foreign_keys(&p, target_schema, &table)
                     .await
-                    .map_err(|e| DbxError::Connection { message: e })?;
-                let sql = "SELECT con.conname::text AS fk_name, \
-                            ref_cls.relname::text AS ref_table, \
-                            con.confdeltype::text AS del_type, \
-                            con.confupdtype::text AS upd_type, \
-                            (SELECT array_to_string(array_agg(a.attname ORDER BY u.ord), ',') \
-                             FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) \
-                             JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum)::text AS cols, \
-                            (SELECT array_to_string(array_agg(a.attname ORDER BY u.ord), ',') \
-                             FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) \
-                             JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum)::text AS ref_cols \
-                     FROM pg_constraint con \
-                     JOIN pg_class cls ON cls.oid = con.conrelid \
-                     JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace \
-                     JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid \
-                     WHERE nsp.nspname = $1 AND cls.relname = $2 AND con.contype = 'f' \
-                     ORDER BY con.conname";
-                let rows = client
-                    .query(sql, &[&target_schema, &table.as_str()])
-                    .await
-                    .map_err(|e| DbxError::Query {
-                        message: pg_driver::pg_error_to_string_plain(e),
-                    })?;
-                Ok(rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        let name = row.try_get::<_, Option<String>>(0).ok().flatten()?;
-                        let referenced_table = row.try_get::<_, Option<String>>(1).ok().flatten()?;
-                        let del_code = row
-                            .try_get::<_, Option<String>>(2)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        let upd_code = row
-                            .try_get::<_, Option<String>>(3)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        let columns: Vec<String> = row
-                            .try_get::<_, Option<String>>(4)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.split(',').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect())
-                            .unwrap_or_default();
-                        let referenced_columns: Vec<String> = row
-                            .try_get::<_, Option<String>>(5)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.split(',').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect())
-                            .unwrap_or_default();
-                        Some(NativeForeignKeyInfo {
-                            name,
-                            columns,
-                            referenced_table,
-                            referenced_columns,
-                            on_delete: pg_fk_action_from_code(&del_code),
-                            on_update: pg_fk_action_from_code(&upd_code),
-                        })
-                    })
-                    .collect())
+                    .map_err(|e| DbxError::Query { message: e })?
             }
-            ActivePool::Redis(_) => Ok(Vec::new()),
-        }
+            ActivePool::Redis(_) => return Ok(Vec::new()),
+        };
+
+        Ok(group_foreign_keys(rows))
     }
 
     pub async fn get_table_ddl(
@@ -3065,12 +2978,35 @@ mod tests {
     }
 
     #[test]
-    fn pg_fk_action_from_code_maps_all_actions() {
-        assert_eq!(pg_fk_action_from_code("a"), "NO ACTION");
-        assert_eq!(pg_fk_action_from_code("r"), "RESTRICT");
-        assert_eq!(pg_fk_action_from_code("c"), "CASCADE");
-        assert_eq!(pg_fk_action_from_code("n"), "SET NULL");
-        assert_eq!(pg_fk_action_from_code("d"), "SET DEFAULT");
-        assert_eq!(pg_fk_action_from_code("x"), "NO ACTION");
+    fn group_foreign_keys_combines_composite_columns_and_preserves_schema() {
+        let grouped = group_foreign_keys(vec![
+            dbx_types::types::ForeignKeyInfo {
+                name: "fk_order_tenant".to_string(),
+                column: "tenant_id".to_string(),
+                ref_schema: Some("shared".to_string()),
+                ref_table: "tenants".to_string(),
+                ref_column: "tenant_id".to_string(),
+                on_update: Some("CASCADE".to_string()),
+                on_delete: None,
+            },
+            dbx_types::types::ForeignKeyInfo {
+                name: "fk_order_tenant".to_string(),
+                column: "user,id".to_string(),
+                ref_schema: Some("shared".to_string()),
+                ref_table: "tenants".to_string(),
+                ref_column: "owner,id".to_string(),
+                on_update: Some("CASCADE".to_string()),
+                on_delete: Some("RESTRICT".to_string()),
+            },
+        ]);
+        assert_eq!(grouped.len(), 1);
+        let fk = &grouped[0];
+        assert_eq!(fk.name, "fk_order_tenant");
+        assert_eq!(fk.referenced_schema.as_deref(), Some("shared"));
+        assert_eq!(fk.referenced_table, "tenants");
+        assert_eq!(fk.columns, vec!["tenant_id", "user,id"]);
+        assert_eq!(fk.referenced_columns, vec!["tenant_id", "owner,id"]);
+        assert_eq!(fk.on_delete, "NO ACTION");
+        assert_eq!(fk.on_update, "CASCADE");
     }
 }

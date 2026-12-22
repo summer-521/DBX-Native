@@ -326,10 +326,29 @@ struct ForeignKeyMetadata: Identifiable, Hashable, Sendable {
     var id: String { name }
     let name: String
     let columns: [String]
+    let referencedSchema: String?
     let referencedTable: String
     let referencedColumns: [String]
     let onDelete: String
     let onUpdate: String
+
+    init(
+        name: String,
+        columns: [String],
+        referencedSchema: String? = nil,
+        referencedTable: String,
+        referencedColumns: [String],
+        onDelete: String,
+        onUpdate: String
+    ) {
+        self.name = name
+        self.columns = columns
+        self.referencedSchema = referencedSchema
+        self.referencedTable = referencedTable
+        self.referencedColumns = referencedColumns
+        self.onDelete = onDelete
+        self.onUpdate = onUpdate
+    }
 }
 
 enum TableTabMode: String, CaseIterable, Identifiable, Hashable, Sendable {
@@ -406,7 +425,15 @@ final class SQLWorkspaceTab: Identifiable {
     var database: String?
     var schema: String?
     var tableName: String?
-    var sqlText: String
+    var hasSQLContent: Bool
+    var sqlText: String {
+        didSet {
+            let nonEmpty = sqlText.contains(where: { !$0.isWhitespace && !$0.isNewline })
+            if hasSQLContent != nonEmpty {
+                hasSQLContent = nonEmpty
+            }
+        }
+    }
     var result: QueryResultSet?
     var resultSets: [NamedQueryResult] = []
     var activeResultIndex: Int = 0
@@ -463,6 +490,7 @@ final class SQLWorkspaceTab: Identifiable {
         self.database = database
         self.schema = schema
         self.tableName = tableName
+        self.hasSQLContent = sqlText.contains(where: { !$0.isWhitespace && !$0.isNewline })
         self.sqlText = sqlText
         self.result = result
         self.resultSets = resultSets

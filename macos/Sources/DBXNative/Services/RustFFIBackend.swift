@@ -106,6 +106,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             ForeignKeyMetadata(
                 name: $0.name,
                 columns: $0.columns,
+                referencedSchema: $0.referencedSchema,
                 referencedTable: $0.referencedTable,
                 referencedColumns: $0.referencedColumns,
                 onDelete: $0.onDelete,
