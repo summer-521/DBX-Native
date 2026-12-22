@@ -104,14 +104,20 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
             coordinator.lastActiveSearchMatch = activeSearchMatch
             tableView.reloadData()
-        } else if insertsChanged && tableView.editedRow == -1 {
+        } else if insertsChanged && (tableView.editedRow == -1 || pendingInserts.count != coordinator.lastPendingInserts.count) {
             let prevInsertCount = coordinator.lastPendingInserts.count
             coordinator.lastPendingInserts = pendingInserts
             coordinator.lastPendingEdits = pendingEdits
             coordinator.updateRowNumberColumnWidth(for: tableView, rowCount: totalRows)
             tableView.reloadData()
             if pendingInserts.count > prevInsertCount && totalRows > 0 {
-                tableView.scrollRowToVisible(totalRows - 1)
+                let targetRow = totalRows - 1
+                tableView.layoutSubtreeIfNeeded()
+                tableView.scrollRowToVisible(targetRow)
+                DispatchQueue.main.async {
+                    guard targetRow < tableView.numberOfRows else { return }
+                    tableView.scrollRowToVisible(targetRow)
+                }
             }
         } else if editsChanged && tableView.editedRow == -1 {
             let changedCoords = Set(coordinator.lastPendingEdits.keys).symmetricDifference(pendingEdits.keys)

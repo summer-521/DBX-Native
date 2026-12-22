@@ -534,6 +534,10 @@ struct TableDesignerView: View {
     @State private var selectedFieldID: UUID?
     @State private var selectedIndexID: UUID?
     @State private var selectedForeignKeyID: UUID?
+    @State private var scrollToFieldID: UUID?
+    @State private var scrollToIndexID: UUID?
+    @FocusState private var focusedFieldID: UUID?
+    @FocusState private var focusedIndexID: UUID?
 
     private var commonTypes: [String] {
         if draft.engine == .postgresql {
@@ -612,6 +616,7 @@ struct TableDesignerView: View {
                     )
                     draft.fields.append(newRow)
                     selectedFieldID = newRow.id
+                    scrollToFieldID = newRow.id
                 } label: {
                     Label("添加字段", systemImage: "plus")
                 }
@@ -658,6 +663,7 @@ struct TableDesignerView: View {
                     )
                     draft.indexes.append(newIdx)
                     selectedIndexID = newIdx.id
+                    scrollToIndexID = newIdx.id
                 } label: {
                     Label("添加索引", systemImage: "plus")
                 }
@@ -788,130 +794,146 @@ struct TableDesignerView: View {
 
                 Divider()
 
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach($draft.fields) { $field in
-                            let isSelected = selectedFieldID == field.id
-                            let typeSpec = SQLTypeSpec.spec(for: field.baseType)
-                            HStack(spacing: 0) {
-                                Button {
-                                    selectedFieldID = field.id
-                                } label: {
-                                    ZStack {
-                                        Color.clear
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach($draft.fields) { $field in
+                                let isSelected = selectedFieldID == field.id
+                                let typeSpec = SQLTypeSpec.spec(for: field.baseType)
+                                VStack(spacing: 0) {
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            selectedFieldID = field.id
+                                        } label: {
+                                            ZStack {
+                                                Color.clear
+                                                if isSelected {
+                                                    Image(systemName: "arrowtriangle.right.fill")
+                                                        .font(.system(size: 7))
+                                                        .foregroundStyle(Color.accentColor)
+                                                }
+                                            }
+                                            .frame(width: colWSelector, height: 30)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        columnDivider
+
+                                        TextField("字段名", text: $field.name)
+                                            .textFieldStyle(.plain)
+                                            .font(.callout.monospaced())
+                                            .focused($focusedFieldID, equals: field.id)
+                                            .padding(.horizontal, 8)
+                                            .frame(width: colWName, alignment: .leading)
+
+                                        columnDivider
+
+                                        NativeTypePopUpButton(
+                                            selection: field.baseType,
+                                            options: commonTypes
+                                        ) { newType in
+                                            field.applyTypeChange(newType)
+                                        }
+                                        .padding(.horizontal, 4)
+                                        .frame(width: colWType, height: 26)
+
+                                        columnDivider
+
+                                        Group {
+                                            if typeSpec.supportsLength {
+                                                TextField("-", text: $field.length)
+                                                    .textFieldStyle(.plain)
+                                                    .font(.callout.monospacedDigit())
+                                            } else {
+                                                Text("—")
+                                                    .font(.callout)
+                                                    .foregroundStyle(.quaternary)
+                                            }
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .frame(width: colWLength, alignment: .leading)
+
+                                        columnDivider
+
+                                        Group {
+                                            if typeSpec.supportsDecimals {
+                                                TextField("-", text: $field.decimals)
+                                                    .textFieldStyle(.plain)
+                                                    .font(.callout.monospacedDigit())
+                                            } else {
+                                                Text("—")
+                                                    .font(.callout)
+                                                    .foregroundStyle(.quaternary)
+                                            }
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .frame(width: colWDecimals, alignment: .leading)
+
+                                        columnDivider
+
+                                        Toggle("", isOn: $field.notNull)
+                                            .labelsHidden()
+                                            .toggleStyle(.checkbox)
+                                            .controlSize(.small)
+                                            .frame(width: colWNotNull, alignment: .center)
+
+                                        columnDivider
+
+                                        Button {
+                                            field.isPrimaryKey.toggle()
+                                            if field.isPrimaryKey { field.notNull = true }
+                                        } label: {
+                                            Image(systemName: field.isPrimaryKey ? "key.fill" : "key")
+                                                .font(.caption)
+                                                .foregroundStyle(field.isPrimaryKey ? Color.orange : Color.secondary.opacity(0.3))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .frame(width: colWPrimaryKey, alignment: .center)
+
+                                        columnDivider
+
+                                        TextField("添加注释…", text: $field.comment)
+                                            .textFieldStyle(.plain)
+                                            .font(.callout)
+                                            .padding(.horizontal, 8)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(.trailing, 8)
+                                    .frame(height: 30)
+                                    .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
+                                    .overlay(alignment: .leading) {
                                         if isSelected {
-                                            Image(systemName: "arrowtriangle.right.fill")
-                                                .font(.system(size: 7))
-                                                .foregroundStyle(Color.accentColor)
+                                            Rectangle()
+                                                .fill(Color.accentColor)
+                                                .frame(width: 2.5)
                                         }
                                     }
-                                    .frame(width: colWSelector, height: 30)
                                     .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                columnDivider
-
-                                TextField("字段名", text: $field.name)
-                                    .textFieldStyle(.plain)
-                                    .font(.callout.monospaced())
-                                    .padding(.horizontal, 8)
-                                    .frame(width: colWName, alignment: .leading)
-
-                                columnDivider
-
-                                NativeTypePopUpButton(
-                                    selection: field.baseType,
-                                    options: commonTypes
-                                ) { newType in
-                                    field.applyTypeChange(newType)
-                                }
-                                .padding(.horizontal, 4)
-                                .frame(width: colWType, height: 26)
-
-                                columnDivider
-
-                                Group {
-                                    if typeSpec.supportsLength {
-                                        TextField("-", text: $field.length)
-                                            .textFieldStyle(.plain)
-                                            .font(.callout.monospacedDigit())
-                                    } else {
-                                        Text("—")
-                                            .font(.callout)
-                                            .foregroundStyle(.quaternary)
+                                    .onTapGesture {
+                                        selectedFieldID = field.id
                                     }
+
+                                    Divider().opacity(0.45)
                                 }
-                                .padding(.horizontal, 8)
-                                .frame(width: colWLength, alignment: .leading)
-
-                                columnDivider
-
-                                Group {
-                                    if typeSpec.supportsDecimals {
-                                        TextField("-", text: $field.decimals)
-                                            .textFieldStyle(.plain)
-                                            .font(.callout.monospacedDigit())
-                                    } else {
-                                        Text("—")
-                                            .font(.callout)
-                                            .foregroundStyle(.quaternary)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .frame(width: colWDecimals, alignment: .leading)
-
-                                columnDivider
-
-                                Toggle("", isOn: $field.notNull)
-                                    .labelsHidden()
-                                    .toggleStyle(.checkbox)
-                                    .controlSize(.small)
-                                    .frame(width: colWNotNull, alignment: .center)
-
-                                columnDivider
-
-                                Button {
-                                    field.isPrimaryKey.toggle()
-                                    if field.isPrimaryKey { field.notNull = true }
-                                } label: {
-                                    Image(systemName: field.isPrimaryKey ? "key.fill" : "key")
-                                        .font(.caption)
-                                        .foregroundStyle(field.isPrimaryKey ? Color.orange : Color.secondary.opacity(0.3))
-                                }
-                                .buttonStyle(.plain)
-                                .frame(width: colWPrimaryKey, alignment: .center)
-
-                                columnDivider
-
-                                TextField("添加注释…", text: $field.comment)
-                                    .textFieldStyle(.plain)
-                                    .font(.callout)
-                                    .padding(.horizontal, 8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(field.id)
                             }
-                            .padding(.trailing, 8)
-                            .frame(height: 30)
-                            .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
-                            .overlay(alignment: .leading) {
-                                if isSelected {
-                                    Rectangle()
-                                        .fill(Color.accentColor)
-                                        .frame(width: 2.5)
-                                }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: scrollToFieldID) { _, targetID in
+                        guard let targetID else { return }
+                        DispatchQueue.main.async {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                proxy.scrollTo(targetID, anchor: .bottom)
                             }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedFieldID = field.id
-                            }
-
-                            Divider().opacity(0.45)
+                            focusedFieldID = targetID
+                            scrollToFieldID = nil
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .background(Color(nsColor: .textBackgroundColor))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
 
@@ -1050,101 +1072,117 @@ struct TableDesignerView: View {
 
             Divider()
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if draft.indexes.isEmpty {
-                        HStack {
-                            Text("暂无二级索引，点击上方「添加索引」创建")
-                                .font(.callout)
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                        }
-                        .padding(16)
-                    } else {
-                        let availableFieldNames = draft.fields
-                            .map { $0.name.trimmingCharacters(in: .whitespaces) }
-                            .filter { !$0.isEmpty }
-
-                        ForEach($draft.indexes) { $idx in
-                            let isSelected = selectedIndexID == idx.id
-                            HStack(spacing: 0) {
-                                Button {
-                                    selectedIndexID = idx.id
-                                } label: {
-                                    ZStack {
-                                        Color.clear
-                                        if isSelected {
-                                            Image(systemName: "arrowtriangle.right.fill")
-                                                .font(.system(size: 7))
-                                                .foregroundStyle(Color.accentColor)
-                                        }
-                                    }
-                                    .frame(width: colWSelector, height: 30)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                columnDivider
-
-                                TextField("输入索引名", text: $idx.name)
-                                    .textFieldStyle(.plain)
-                                    .font(.callout.monospaced())
-                                    .padding(.horizontal, 8)
-                                    .frame(width: idxWName, alignment: .leading)
-
-                                columnDivider
-
-                                IndexColumnsPickerCell(
-                                    columnsText: $idx.columnsText,
-                                    availableFields: availableFieldNames
-                                )
-                                .frame(width: idxWColumns, height: 28)
-
-                                columnDivider
-
-                                NativeTypePopUpButton(
-                                    selection: idx.indexKind,
-                                    options: ["NORMAL", "UNIQUE", "FULLTEXT"]
-                                ) { newKind in
-                                    idx.indexKind = newKind
-                                }
-                                .padding(.horizontal, 4)
-                                .frame(width: idxWKind, height: 26)
-
-                                columnDivider
-
-                                NativeTypePopUpButton(
-                                    selection: idx.indexMethod,
-                                    options: ["BTREE", "HASH"]
-                                ) { newMethod in
-                                    idx.indexMethod = newMethod
-                                }
-                                .padding(.horizontal, 4)
-                                .frame(width: idxWMethod, height: 26)
-
-                                columnDivider
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if draft.indexes.isEmpty {
+                            HStack {
+                                Text("暂无二级索引，点击上方「添加索引」创建")
+                                    .font(.callout)
+                                    .foregroundStyle(.tertiary)
                                 Spacer()
                             }
-                            .padding(.trailing, 8)
-                            .frame(height: 30)
-                            .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
-                            .overlay(alignment: .leading) {
-                                if isSelected {
-                                    Rectangle()
-                                        .fill(Color.accentColor)
-                                        .frame(width: 2.5)
+                            .padding(16)
+                        } else {
+                            let availableFieldNames = draft.fields
+                                .map { $0.name.trimmingCharacters(in: .whitespaces) }
+                                .filter { !$0.isEmpty }
+
+                            ForEach($draft.indexes) { $idx in
+                                let isSelected = selectedIndexID == idx.id
+                                VStack(spacing: 0) {
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            selectedIndexID = idx.id
+                                        } label: {
+                                            ZStack {
+                                                Color.clear
+                                                if isSelected {
+                                                    Image(systemName: "arrowtriangle.right.fill")
+                                                        .font(.system(size: 7))
+                                                        .foregroundStyle(Color.accentColor)
+                                                }
+                                            }
+                                            .frame(width: colWSelector, height: 30)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        columnDivider
+
+                                        TextField("输入索引名", text: $idx.name)
+                                            .textFieldStyle(.plain)
+                                            .font(.callout.monospaced())
+                                            .focused($focusedIndexID, equals: idx.id)
+                                            .padding(.horizontal, 8)
+                                            .frame(width: idxWName, alignment: .leading)
+
+                                        columnDivider
+
+                                        IndexColumnsPickerCell(
+                                            columnsText: $idx.columnsText,
+                                            availableFields: availableFieldNames
+                                        )
+                                        .frame(width: idxWColumns, height: 28)
+
+                                        columnDivider
+
+                                        NativeTypePopUpButton(
+                                            selection: idx.indexKind,
+                                            options: ["NORMAL", "UNIQUE", "FULLTEXT"]
+                                        ) { newKind in
+                                            idx.indexKind = newKind
+                                        }
+                                        .padding(.horizontal, 4)
+                                        .frame(width: idxWKind, height: 26)
+
+                                        columnDivider
+
+                                        NativeTypePopUpButton(
+                                            selection: idx.indexMethod,
+                                            options: ["BTREE", "HASH"]
+                                        ) { newMethod in
+                                            idx.indexMethod = newMethod
+                                        }
+                                        .padding(.horizontal, 4)
+                                        .frame(width: idxWMethod, height: 26)
+
+                                        columnDivider
+                                        Spacer()
+                                    }
+                                    .padding(.trailing, 8)
+                                    .frame(height: 30)
+                                    .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
+                                    .overlay(alignment: .leading) {
+                                        if isSelected {
+                                            Rectangle()
+                                                .fill(Color.accentColor)
+                                                .frame(width: 2.5)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        selectedIndexID = idx.id
+                                    }
+                                    Divider().opacity(0.45)
                                 }
+                                .id(idx.id)
                             }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedIndexID = idx.id
-                            }
-                            Divider().opacity(0.45)
                         }
                     }
                 }
+                .background(Color(nsColor: .textBackgroundColor))
+                .onChange(of: scrollToIndexID) { _, targetID in
+                    guard let targetID else { return }
+                    DispatchQueue.main.async {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(targetID, anchor: .bottom)
+                        }
+                        focusedIndexID = targetID
+                        scrollToIndexID = nil
+                    }
+                }
             }
-            .background(Color(nsColor: .textBackgroundColor))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
