@@ -615,6 +615,21 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     
     func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String) async throws 
     
+    /**
+     * Drains all buffered Pub/Sub messages received since the last poll.
+     */
+    func redisPubsubPoll(sessionId: String) async  -> [NativeRedisPubSubMessage]
+    
+    /**
+     * Starts a Redis Pub/Sub listener session in the background; messages are drained via `redis_pubsub_poll`.
+     */
+    func redisPubsubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws 
+    
+    /**
+     * Stops and cleans up a Redis Pub/Sub listener session.
+     */
+    func redisPubsubUnsubscribe(sessionId: String) async 
+    
     func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String) async throws 
     
     func redisScanKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws  -> NativeRedisScanPage
@@ -626,6 +641,8 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     func redisSetString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws 
     
     func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64) async throws 
+    
+    func redisStreamAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, field: String, value: String, ttl: Int64?) async throws 
     
     func redisZadd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws 
     
@@ -1191,6 +1208,68 @@ open func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRa
         )
 }
     
+    /**
+     * Drains all buffered Pub/Sub messages received since the last poll.
+     */
+open func redisPubsubPoll(sessionId: String)async  -> [NativeRedisPubSubMessage]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_pubsub_poll(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dbx_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeNativeRedisPubSubMessage.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Starts a Redis Pub/Sub listener session in the background; messages are drained via `redis_pubsub_poll`.
+     */
+open func redisPubsubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String])async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_pubsub_subscribe(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(sessionId),FfiConverterSequenceString.lower(channels),FfiConverterSequenceString.lower(patterns)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
+    /**
+     * Stops and cleans up a Redis Pub/Sub listener session.
+     */
+open func redisPubsubUnsubscribe(sessionId: String)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_pubsub_unsubscribe(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
 open func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -1283,6 +1362,23 @@ open func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, keyRaw
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_ttl(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterInt64.lower(ttl)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_void,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_void,
+            freeFunc: ffi_dbx_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
+open func redisStreamAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, field: String, value: String, ttl: Int64?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_stream_add(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(entryId),FfiConverterString.lower(field),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1551,10 +1647,14 @@ public struct NativeConnectionConfig {
     public var database: String?
     public var useTls: Bool
     public var sshTunnel: NativeSshTunnelConfig?
+    public var redisMode: NativeRedisMode?
+    public var redisNodes: String?
+    public var redisSentinelMaster: String?
+    public var redisSentinelPassword: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, engine: NativeEngineKind, host: String, port: UInt16, username: String, password: String, database: String?, useTls: Bool, sshTunnel: NativeSshTunnelConfig?) {
+    public init(id: String, name: String, engine: NativeEngineKind, host: String, port: UInt16, username: String, password: String, database: String?, useTls: Bool, sshTunnel: NativeSshTunnelConfig?, redisMode: NativeRedisMode?, redisNodes: String?, redisSentinelMaster: String?, redisSentinelPassword: String?) {
         self.id = id
         self.name = name
         self.engine = engine
@@ -1565,6 +1665,10 @@ public struct NativeConnectionConfig {
         self.database = database
         self.useTls = useTls
         self.sshTunnel = sshTunnel
+        self.redisMode = redisMode
+        self.redisNodes = redisNodes
+        self.redisSentinelMaster = redisSentinelMaster
+        self.redisSentinelPassword = redisSentinelPassword
     }
 }
 
@@ -1605,6 +1709,18 @@ extension NativeConnectionConfig: Equatable, Hashable {
         if lhs.sshTunnel != rhs.sshTunnel {
             return false
         }
+        if lhs.redisMode != rhs.redisMode {
+            return false
+        }
+        if lhs.redisNodes != rhs.redisNodes {
+            return false
+        }
+        if lhs.redisSentinelMaster != rhs.redisSentinelMaster {
+            return false
+        }
+        if lhs.redisSentinelPassword != rhs.redisSentinelPassword {
+            return false
+        }
         return true
     }
 
@@ -1619,6 +1735,10 @@ extension NativeConnectionConfig: Equatable, Hashable {
         hasher.combine(database)
         hasher.combine(useTls)
         hasher.combine(sshTunnel)
+        hasher.combine(redisMode)
+        hasher.combine(redisNodes)
+        hasher.combine(redisSentinelMaster)
+        hasher.combine(redisSentinelPassword)
     }
 }
 
@@ -1640,7 +1760,11 @@ public struct FfiConverterTypeNativeConnectionConfig: FfiConverterRustBuffer {
                 password: FfiConverterString.read(from: &buf), 
                 database: FfiConverterOptionString.read(from: &buf), 
                 useTls: FfiConverterBool.read(from: &buf), 
-                sshTunnel: FfiConverterOptionTypeNativeSshTunnelConfig.read(from: &buf)
+                sshTunnel: FfiConverterOptionTypeNativeSshTunnelConfig.read(from: &buf), 
+                redisMode: FfiConverterOptionTypeNativeRedisMode.read(from: &buf), 
+                redisNodes: FfiConverterOptionString.read(from: &buf), 
+                redisSentinelMaster: FfiConverterOptionString.read(from: &buf), 
+                redisSentinelPassword: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -1655,6 +1779,10 @@ public struct FfiConverterTypeNativeConnectionConfig: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.database, into: &buf)
         FfiConverterBool.write(value.useTls, into: &buf)
         FfiConverterOptionTypeNativeSshTunnelConfig.write(value.sshTunnel, into: &buf)
+        FfiConverterOptionTypeNativeRedisMode.write(value.redisMode, into: &buf)
+        FfiConverterOptionString.write(value.redisNodes, into: &buf)
+        FfiConverterOptionString.write(value.redisSentinelMaster, into: &buf)
+        FfiConverterOptionString.write(value.redisSentinelPassword, into: &buf)
     }
 }
 
@@ -2368,6 +2496,92 @@ public func FfiConverterTypeNativeRedisKey_lower(_ value: NativeRedisKey) -> Rus
 }
 
 
+public struct NativeRedisPubSubMessage {
+    public var channel: String
+    public var pattern: String?
+    public var payload: String
+    public var timestampMs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(channel: String, pattern: String?, payload: String, timestampMs: UInt64) {
+        self.channel = channel
+        self.pattern = pattern
+        self.payload = payload
+        self.timestampMs = timestampMs
+    }
+}
+
+#if compiler(>=6)
+extension NativeRedisPubSubMessage: Sendable {}
+#endif
+
+
+extension NativeRedisPubSubMessage: Equatable, Hashable {
+    public static func ==(lhs: NativeRedisPubSubMessage, rhs: NativeRedisPubSubMessage) -> Bool {
+        if lhs.channel != rhs.channel {
+            return false
+        }
+        if lhs.pattern != rhs.pattern {
+            return false
+        }
+        if lhs.payload != rhs.payload {
+            return false
+        }
+        if lhs.timestampMs != rhs.timestampMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(channel)
+        hasher.combine(pattern)
+        hasher.combine(payload)
+        hasher.combine(timestampMs)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRedisPubSubMessage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRedisPubSubMessage {
+        return
+            try NativeRedisPubSubMessage(
+                channel: FfiConverterString.read(from: &buf), 
+                pattern: FfiConverterOptionString.read(from: &buf), 
+                payload: FfiConverterString.read(from: &buf), 
+                timestampMs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRedisPubSubMessage, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.channel, into: &buf)
+        FfiConverterOptionString.write(value.pattern, into: &buf)
+        FfiConverterString.write(value.payload, into: &buf)
+        FfiConverterUInt64.write(value.timestampMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRedisPubSubMessage_lift(_ buf: RustBuffer) throws -> NativeRedisPubSubMessage {
+    return try FfiConverterTypeNativeRedisPubSubMessage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRedisPubSubMessage_lower(_ value: NativeRedisPubSubMessage) -> RustBuffer {
+    return FfiConverterTypeNativeRedisPubSubMessage.lower(value)
+}
+
+
 public struct NativeRedisScanPage {
     public var nextCursor: UInt64
     public var keys: [NativeRedisKey]
@@ -2945,6 +3159,83 @@ extension NativeEngineKind: Equatable, Hashable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum NativeRedisMode {
+    
+    case standalone
+    case cluster
+    case sentinel
+}
+
+
+#if compiler(>=6)
+extension NativeRedisMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRedisMode: FfiConverterRustBuffer {
+    typealias SwiftType = NativeRedisMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRedisMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .standalone
+        
+        case 2: return .cluster
+        
+        case 3: return .sentinel
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeRedisMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .standalone:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .cluster:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .sentinel:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRedisMode_lift(_ buf: RustBuffer) throws -> NativeRedisMode {
+    return try FfiConverterTypeNativeRedisMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRedisMode_lower(_ value: NativeRedisMode) -> RustBuffer {
+    return FfiConverterTypeNativeRedisMode.lower(value)
+}
+
+
+extension NativeRedisMode: Equatable, Hashable {}
+
+
+
+
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -3060,6 +3351,30 @@ fileprivate struct FfiConverterOptionTypeNativeSshTunnelConfig: FfiConverterRust
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeNativeSshTunnelConfig.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeNativeRedisMode: FfiConverterRustBuffer {
+    typealias SwiftType = NativeRedisMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeRedisMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeRedisMode.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3260,6 +3575,31 @@ fileprivate struct FfiConverterSequenceTypeNativeRedisKey: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeRedisKey.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeRedisPubSubMessage: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeRedisPubSubMessage]
+
+    public static func write(_ value: [NativeRedisPubSubMessage], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeRedisPubSubMessage.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeRedisPubSubMessage] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeRedisPubSubMessage]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeRedisPubSubMessage.read(from: &buf))
         }
         return seq
     }
@@ -3518,6 +3858,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_set() != 1121) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_pubsub_poll() != 64556) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_pubsub_subscribe() != 25755) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_pubsub_unsubscribe() != 6543) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_rename_key() != 5506) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3534,6 +3883,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_ttl() != 40225) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_stream_add() != 13163) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zadd() != 13860) {

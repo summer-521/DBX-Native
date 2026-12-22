@@ -56,7 +56,11 @@ protocol DBXBackend: Sendable {
     func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws
     func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws
     func redisZRem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws
+    func redisStreamAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, field: String, value: String, ttl: Int64?) async throws
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String
+    func redisPubSubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws
+    func redisPubSubPoll(sessionId: String) async -> [RedisPubSubMessage]
+    func redisPubSubUnsubscribe(sessionId: String) async
 }
 
 extension DBXBackend {
@@ -275,10 +279,15 @@ actor PreviewDBXBackend: DBXBackend {
     func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {}
     func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws {}
     func redisZRem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {}
+    func redisStreamAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, field: String, value: String, ttl: Int64?) async throws {}
 
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String {
         "OK (\(command))"
     }
+
+    func redisPubSubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws {}
+    func redisPubSubPoll(sessionId: String) async -> [RedisPubSubMessage] { [] }
+    func redisPubSubUnsubscribe(sessionId: String) async {}
 }
 
 enum KeychainService {

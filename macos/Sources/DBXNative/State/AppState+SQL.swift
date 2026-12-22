@@ -757,6 +757,7 @@ extension AppState {
     func runCurrentSQL(
         overrideSQL: String? = nil,
         bypassSafetyCheck: Bool = false,
+        bypassParameterPrompt: Bool = false,
         connectionIDOverride: String? = nil,
         databaseOverride: String? = nil,
         schemaOverride: String? = nil,
@@ -772,6 +773,21 @@ extension AppState {
         let sourceSQL = overrideSQL ?? (initialIdx.map { sqlTabs[$0].sqlText } ?? "")
         let trimmed = sourceSQL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        let isQueryTab = initialIdx.map { sqlTabs[$0].tableName == nil } ?? true
+        if !bypassParameterPrompt && isQueryTab {
+            let isPG = isPostgreSQL(connectionID: connID)
+            let paramNames = SQLParameterExtractor.extractNames(from: trimmed, isPostgreSQL: isPG)
+            if !paramNames.isEmpty {
+                pendingSQLParameterRequest = SQLParameterPromptRequest(
+                    rawSQL: trimmed,
+                    isPostgreSQL: isPG,
+                    targetTabID: resolvedTabID,
+                    parameterNames: paramNames
+                )
+                return
+            }
+        }
 
         let eng = engine(for: connID)
         let statements = backend.splitSQLStatements(engine: eng, sql: trimmed)

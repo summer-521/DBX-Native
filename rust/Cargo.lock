@@ -985,6 +985,7 @@ dependencies = [
  "dbx-sql-core",
  "dbx-types",
  "deadpool-postgres",
+ "futures-util",
  "percent-encoding",
  "redis",
  "russh",

@@ -337,6 +337,23 @@ struct ContentView: View {
         .sheet(item: $appState.runSQLFileTarget) { target in
             RunSQLFileSheet(appState: appState, target: target)
         }
+        .sheet(item: $appState.pendingSQLParameterRequest) { req in
+            SQLParameterPromptSheet(
+                request: req,
+                initialValues: appState.lastSQLParameterValues
+            ) { entries, substitutedSQL in
+                for entry in entries {
+                    appState.lastSQLParameterValues[entry.name] = entry.value
+                }
+                Task {
+                    await appState.runCurrentSQL(
+                        overrideSQL: substitutedSQL,
+                        bypassParameterPrompt: true,
+                        targetTabID: req.targetTabID
+                    )
+                }
+            }
+        }
         .sheet(item: $generatedSQLRequest) { req in
             GeneratedSQLSheet(request: req)
         }

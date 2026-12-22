@@ -4,6 +4,10 @@ import SwiftUI
 private enum RedisDetailTab: String, CaseIterable, Identifiable {
     case detail = "键详情"
     case cli = "命令行"
+    case pubsub = "Pub/Sub"
+    case memory = "内存分析"
+    case lua = "Lua 脚本"
+    case advancedTypes = "高级类型"
     case slowlog = "慢日志"
     case serverInfo = "服务器信息"
 
@@ -13,6 +17,10 @@ private enum RedisDetailTab: String, CaseIterable, Identifiable {
         switch self {
         case .detail: "key.fill"
         case .cli: "terminal"
+        case .pubsub: "antenna.radiowaves.left.and.right"
+        case .memory: "memorychip"
+        case .lua: "scroll"
+        case .advancedTypes: "square.stack.3d.up"
         case .slowlog: "clock.arrow.circlepath"
         case .serverInfo: "gauge.with.dots.needle.67percent"
         }
@@ -35,6 +43,7 @@ private enum RedisKeyTypeFilter: String, CaseIterable, Identifiable {
     case list = "List"
     case set = "Set"
     case zset = "ZSet"
+    case stream = "Stream"
 
     var id: String { rawValue }
 }
@@ -899,31 +908,55 @@ struct RedisWorkspaceView: View {
     private var rightWorkspacePane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(RedisDetailTab.allCases) { tab in
-                    let isSelected = activeRightTab == tab
-                    Button {
-                        activeRightTab = tab
-                        if tab == .slowlog {
-                            Task { await appState.loadRedisSlowlog() }
-                        } else if tab == .serverInfo {
-                            Task { await appState.loadRedisServerInfo() }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(RedisDetailTab.allCases) { tab in
+                            let isSelected = activeRightTab == tab
+                            Button {
+                                activeRightTab = tab
+                                if tab == .slowlog {
+                                    Task { await appState.loadRedisSlowlog() }
+                                } else if tab == .serverInfo {
+                                    Task { await appState.loadRedisServerInfo() }
+                                }
+                            } label: {
+                                Label(tab.rawValue, systemImage: tab.systemImage)
+                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(
+                                        isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+                                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        Label(tab.rawValue, systemImage: tab.systemImage)
-                            .font(.callout.weight(isSelected ? .semibold : .regular))
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(
-                                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6)
-                            )
-                            .foregroundStyle(isSelected ? Color.accentColor : .primary)
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer()
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Button {
+                        Task { await appState.exportRedisKeysJSON() }
+                    } label: {
+                        Label("导出当前已加载 Keys (JSON)…", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        Task { await appState.importRedisKeysJSON() }
+                    } label: {
+                        Label("从 JSON 批量导入 Keys…", systemImage: "square.and.arrow.down")
+                    }
+                } label: {
+                    Label("导入/导出", systemImage: "arrow.up.arrow.down.circle")
+                        .font(.system(size: 11))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("批量导入或导出当前库 Redis 键 (JSON)")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .frame(height: 34)
             .background(.bar)
 
@@ -934,6 +967,17 @@ struct RedisWorkspaceView: View {
                 keyDetailPane
             case .cli:
                 cliPane
+            case .pubsub:
+                RedisPubSubView(appState: appState)
+            case .memory:
+                RedisMemoryAnalysisView(appState: appState) { jumpedKey in
+                    activeRightTab = .detail
+                    Task { await appState.selectRedisKey(jumpedKey) }
+                }
+            case .lua:
+                RedisLuaScriptView(appState: appState)
+            case .advancedTypes:
+                RedisAdvancedTypesView(appState: appState)
             case .slowlog:
                 slowlogPane
             case .serverInfo:

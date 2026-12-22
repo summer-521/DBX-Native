@@ -350,8 +350,46 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         try await engine.redisZrem(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, member: member)
     }
 
+    func redisStreamAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, field: String, value: String, ttl: Int64?) async throws {
+        try await engine.redisStreamAdd(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            key: key,
+            keyRawBase64: keyRawBase64,
+            entryId: entryId,
+            field: field,
+            value: value,
+            ttl: ttl
+        )
+    }
+
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String {
         try await engine.redisExecuteCommand(connectionId: connectionId, dbIndex: dbIndex, command: command)
+    }
+
+    func redisPubSubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws {
+        try await engine.redisPubsubSubscribe(
+            connectionId: connectionId,
+            sessionId: sessionId,
+            channels: channels,
+            patterns: patterns
+        )
+    }
+
+    func redisPubSubPoll(sessionId: String) async -> [RedisPubSubMessage] {
+        let raw = await engine.redisPubsubPoll(sessionId: sessionId)
+        return raw.map {
+            RedisPubSubMessage(
+                channel: $0.channel,
+                pattern: $0.pattern,
+                payload: $0.payload,
+                timestampMs: $0.timestampMs
+            )
+        }
+    }
+
+    func redisPubSubUnsubscribe(sessionId: String) async {
+        await engine.redisPubsubUnsubscribe(sessionId: sessionId)
     }
 
     private func toNativeEngineKind(_ engine: DatabaseEngine) -> NativeEngineKind {
@@ -360,6 +398,14 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         case .mariadb: .mariaDb
         case .postgresql: .postgreSql
         case .redis: .redis
+        }
+    }
+
+    private func toNativeRedisMode(_ mode: RedisConnectionMode) -> NativeRedisMode {
+        switch mode {
+        case .standalone: .standalone
+        case .cluster: .cluster
+        case .sentinel: .sentinel
         }
     }
 
@@ -383,6 +429,10 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             nativeSSH = nil
         }
 
+        let sentinelPassword = profile.engine == .redis && profile.redisMode == .sentinel
+            ? KeychainService.loadPassword(account: "\(profile.id)::redis_sentinel")
+            : ""
+
         return NativeConnectionConfig(
             id: profile.id,
             name: profile.name,
@@ -393,7 +443,11 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             password: password,
             database: profile.database.isEmpty ? nil : profile.database,
             useTls: profile.useTLS,
-            sshTunnel: nativeSSH
+            sshTunnel: nativeSSH,
+            redisMode: profile.engine == .redis ? toNativeRedisMode(profile.redisMode) : nil,
+            redisNodes: profile.redisNodes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisNodes,
+            redisSentinelMaster: profile.redisSentinelMaster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisSentinelMaster,
+            redisSentinelPassword: sentinelPassword.isEmpty ? nil : sentinelPassword
         )
     }
 }

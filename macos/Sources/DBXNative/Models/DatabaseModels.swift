@@ -98,6 +98,30 @@ enum ConnectionEnvironment: String, CaseIterable, Identifiable, Codable, Hashabl
     }
 }
 
+enum RedisConnectionMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case standalone
+    case cluster
+    case sentinel
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .standalone: "单机 (Standalone)"
+        case .cluster: "集群 (Cluster)"
+        case .sentinel: "哨兵 (Sentinel)"
+        }
+    }
+}
+
+struct RedisPubSubMessage: Identifiable, Hashable, Sendable {
+    let id: UUID = UUID()
+    let channel: String
+    let pattern: String?
+    let payload: String
+    let timestampMs: UInt64
+}
+
 struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var id: String = UUID().uuidString
     var name: String
@@ -111,9 +135,13 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var groupID: String? = nil
     var environment: ConnectionEnvironment = .none
     var isReadOnly: Bool = false
+    var redisMode: RedisConnectionMode = .standalone
+    var redisNodes: String = ""
+    var redisSentinelMaster: String = ""
 
     enum CodingKeys: String, CodingKey {
         case id, name, engine, host, port, username, database, useTLS, sshTunnel, groupID, environment, isReadOnly
+        case redisMode, redisNodes, redisSentinelMaster
     }
 
     init(
@@ -128,7 +156,10 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         sshTunnel: SSHTunnelProfile? = nil,
         groupID: String? = nil,
         environment: ConnectionEnvironment = .none,
-        isReadOnly: Bool = false
+        isReadOnly: Bool = false,
+        redisMode: RedisConnectionMode = .standalone,
+        redisNodes: String = "",
+        redisSentinelMaster: String = ""
     ) {
         self.id = id
         self.name = name
@@ -142,6 +173,9 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         self.groupID = groupID
         self.environment = environment
         self.isReadOnly = isReadOnly
+        self.redisMode = redisMode
+        self.redisNodes = redisNodes
+        self.redisSentinelMaster = redisSentinelMaster
     }
 
     init(from decoder: Decoder) throws {
@@ -158,6 +192,9 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         groupID = try c.decodeIfPresent(String.self, forKey: .groupID)
         environment = try c.decodeIfPresent(ConnectionEnvironment.self, forKey: .environment) ?? .none
         isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
+        redisMode = try c.decodeIfPresent(RedisConnectionMode.self, forKey: .redisMode) ?? .standalone
+        redisNodes = try c.decodeIfPresent(String.self, forKey: .redisNodes) ?? ""
+        redisSentinelMaster = try c.decodeIfPresent(String.self, forKey: .redisSentinelMaster) ?? ""
     }
 }
 

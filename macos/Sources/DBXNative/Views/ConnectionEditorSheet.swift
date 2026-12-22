@@ -62,6 +62,12 @@ struct ConnectionEditorSheet: View {
     @State private var uriParseHint: String? = nil
     @State private var suppressEngineDefaults: Bool = false
 
+    // Redis 集群 / 哨兵配置
+    @State private var redisMode: RedisConnectionMode = .standalone
+    @State private var redisNodes: String = ""
+    @State private var redisSentinelMaster: String = ""
+    @State private var redisSentinelPassword: String = ""
+
     // SSH 跳板机配置
     @State private var sshEnabled: Bool = false
     @State private var sshHost: String = ""
@@ -169,6 +175,27 @@ struct ConnectionEditorSheet: View {
                         engine == .redis ? "库编号（0-15）" : "默认数据库",
                         text: $database
                     )
+                    if engine == .redis {
+                        Picker("Redis 部署模式", selection: $redisMode) {
+                            ForEach(RedisConnectionMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        if redisMode == .cluster || redisMode == .sentinel {
+                            TextField(
+                                redisMode == .cluster ? "集群节点列表" : "哨兵节点列表",
+                                text: $redisNodes,
+                                prompt: Text(redisMode == .cluster ? "10.0.0.1:7000,10.0.0.2:7001" : "10.0.0.1:26379,10.0.0.2:26379")
+                            )
+                        }
+                        if redisMode == .sentinel {
+                            TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
+                            LabeledContent("Sentinel 密码") {
+                                PlainSecureField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
+                                    .frame(minWidth: 180)
+                            }
+                        }
+                    }
                     Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
                 }
 
@@ -285,6 +312,10 @@ struct ConnectionEditorSheet: View {
                 selectedGroupID = existing.groupID ?? ""
                 environment = existing.environment
                 isReadOnly = existing.isReadOnly
+                redisMode = existing.redisMode
+                redisNodes = existing.redisNodes
+                redisSentinelMaster = existing.redisSentinelMaster
+                redisSentinelPassword = KeychainService.loadPassword(account: "\(existing.id)::redis_sentinel")
                 if let ssh = existing.sshTunnel {
                     sshEnabled = ssh.enabled
                     sshHost = ssh.host
@@ -355,8 +386,12 @@ struct ConnectionEditorSheet: View {
                 privateKeyPath: sshPrivateKeyPath
             )
             : nil
+        let profileID = appState.editingProfile?.id ?? UUID().uuidString
+        if engine == .redis && redisMode == .sentinel {
+            KeychainService.savePassword(redisSentinelPassword, account: "\(profileID)::redis_sentinel")
+        }
         return ConnectionProfile(
-            id: appState.editingProfile?.id ?? UUID().uuidString,
+            id: profileID,
             name: name.isEmpty ? "\(engine.displayName) @ \(host)" : name,
             engine: engine,
             host: host,
@@ -367,7 +402,10 @@ struct ConnectionEditorSheet: View {
             sshTunnel: ssh,
             groupID: selectedGroupID.isEmpty ? nil : selectedGroupID,
             environment: environment,
-            isReadOnly: isReadOnly
+            isReadOnly: isReadOnly,
+            redisMode: engine == .redis ? redisMode : .standalone,
+            redisNodes: engine == .redis ? redisNodes : "",
+            redisSentinelMaster: engine == .redis ? redisSentinelMaster : ""
         )
     }
 

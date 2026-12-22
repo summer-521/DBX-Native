@@ -310,6 +310,18 @@ struct SQLTextEditor: NSViewRepresentable {
                 onToggleComment?()
                 return true
             }
+            // Cmd + D -> Duplicate current line or selection
+            if flags == .command && chars == "d" {
+                onDismissCompletion?()
+                duplicateCurrentLineOrSelection()
+                return true
+            }
+            // Option + Up / Down -> Move current line up or down
+            if flags == .option && (event.keyCode == 126 || event.keyCode == 125) {
+                onDismissCompletion?()
+                moveCurrentLine(up: event.keyCode == 126)
+                return true
+            }
             // Cmd + E -> Explain
             if flags == .command && chars == "e" {
                 onDismissCompletion?()
@@ -626,6 +638,81 @@ struct SQLTextEditor: NSViewRepresentable {
 
         @objc private func contextOpenFindReplace() {
             onOpenFind?(true)
+        }
+
+        func duplicateCurrentLineOrSelection() {
+            let ns = string as NSString
+            let sel = selectedRange()
+            if sel.length > 0 {
+                let selectedText = ns.substring(with: sel)
+                let insertLoc = sel.location + sel.length
+                let insertRange = NSRange(location: insertLoc, length: 0)
+                if shouldChangeText(in: insertRange, replacementString: selectedText) {
+                    replaceCharacters(in: insertRange, with: selectedText)
+                    didChangeText()
+                    setSelectedRange(NSRange(location: insertLoc, length: (selectedText as NSString).length))
+                }
+                return
+            }
+            let lineRange = ns.lineRange(for: sel)
+            let lineText = ns.substring(with: lineRange)
+            let hasTrailingNewline = lineText.hasSuffix("\n")
+            let insertText = hasTrailingNewline ? lineText : "\n" + lineText
+            let insertLoc = lineRange.location + lineRange.length
+            let insertRange = NSRange(location: insertLoc, length: 0)
+            if shouldChangeText(in: insertRange, replacementString: insertText) {
+                replaceCharacters(in: insertRange, with: insertText)
+                didChangeText()
+                let newCursor = sel.location + (insertText as NSString).length
+                setSelectedRange(NSRange(location: min(newCursor, (string as NSString).length), length: 0))
+            }
+        }
+
+        func moveCurrentLine(up: Bool) {
+            let ns = string as NSString
+            guard ns.length > 0 else { return }
+            let sel = selectedRange()
+            let curRange = ns.lineRange(for: sel)
+
+            if up {
+                guard curRange.location > 0 else { return }
+                let prevRange = ns.lineRange(for: NSRange(location: curRange.location - 1, length: 0))
+                let curText = ns.substring(with: curRange)
+                let prevText = ns.substring(with: prevRange)
+                let curHasNL = curText.hasSuffix("\n")
+                let prevHasNL = prevText.hasSuffix("\n")
+                let curBody = curHasNL ? String(curText.dropLast()) : curText
+                let prevBody = prevHasNL ? String(prevText.dropLast()) : prevText
+                let combined = curBody + "\n" + prevBody + (curHasNL ? "\n" : "")
+                let replaceRange = NSRange(location: prevRange.location, length: prevRange.length + curRange.length)
+                if shouldChangeText(in: replaceRange, replacementString: combined) {
+                    replaceCharacters(in: replaceRange, with: combined)
+                    didChangeText()
+                    let offsetInLine = sel.location - curRange.location
+                    let nextLoc = prevRange.location + min(offsetInLine, (curBody as NSString).length)
+                    setSelectedRange(NSRange(location: nextLoc, length: sel.length))
+                }
+            } else {
+                let nextLineStart = curRange.location + curRange.length
+                guard nextLineStart < ns.length else { return }
+                let nextRange = ns.lineRange(for: NSRange(location: nextLineStart, length: 0))
+                let curText = ns.substring(with: curRange)
+                let nextText = ns.substring(with: nextRange)
+                let curHasNL = curText.hasSuffix("\n")
+                let nextHasNL = nextText.hasSuffix("\n")
+                let curBody = curHasNL ? String(curText.dropLast()) : curText
+                let nextBody = nextHasNL ? String(nextText.dropLast()) : nextText
+                let combined = nextBody + "\n" + curBody + (nextHasNL ? "\n" : "")
+                let replaceRange = NSRange(location: curRange.location, length: curRange.length + nextRange.length)
+                if shouldChangeText(in: replaceRange, replacementString: combined) {
+                    replaceCharacters(in: replaceRange, with: combined)
+                    didChangeText()
+                    let offsetInLine = sel.location - curRange.location
+                    let movedLineStart = curRange.location + (nextBody as NSString).length + 1
+                    let nextLoc = movedLineStart + min(offsetInLine, (curBody as NSString).length)
+                    setSelectedRange(NSRange(location: nextLoc, length: sel.length))
+                }
+            }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -1416,10 +1503,87 @@ struct SQLTextEditor: NSViewRepresentable {
             }
         }
 
+        private var lastBracketRanges: [NSRange] = []
+
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.controller?.updateSelection(from: textView)
             parent.onSelectionChange?(parent.controller?.selectedText ?? "")
+            updateBracketMatching(in: textView)
+        }
+
+        private func updateBracketMatching(in textView: NSTextView) {
+            guard let layoutManager = textView.layoutManager else { return }
+            let totalLen = (textView.string as NSString).length
+
+            for range in lastBracketRanges where range.location + range.length <= totalLen {
+                layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+            }
+            lastBracketRanges.removeAll(keepingCapacity: true)
+
+            let sel = textView.selectedRange()
+            guard sel.length == 0, totalLen > 0, totalLen <= 200_000 else { return }
+
+            let utf16 = Array(textView.string.utf16)
+            let n = utf16.count
+            let pairs: [(UInt16, UInt16)] = [(40, 41), (91, 93), (123, 125)] // (), [], {}
+
+            func isBracket(_ code: UInt16) -> Bool {
+                pairs.contains { $0.0 == code || $0.1 == code }
+            }
+
+            let candidatePos: Int? = {
+                if sel.location > 0 && sel.location - 1 < n && isBracket(utf16[sel.location - 1]) {
+                    return sel.location - 1
+                }
+                if sel.location < n && isBracket(utf16[sel.location]) {
+                    return sel.location
+                }
+                return nil
+            }()
+
+            guard let pos = candidatePos else { return }
+            let target = utf16[pos]
+
+            let matchPos: Int?
+            if let pair = pairs.first(where: { $0.0 == target }) {
+                var depth = 0
+                var found: Int? = nil
+                var i = pos
+                while i < n {
+                    if utf16[i] == pair.0 { depth += 1 }
+                    else if utf16[i] == pair.1 {
+                        depth -= 1
+                        if depth == 0 { found = i; break }
+                    }
+                    i += 1
+                }
+                matchPos = found
+            } else if let pair = pairs.first(where: { $0.1 == target }) {
+                var depth = 0
+                var found: Int? = nil
+                var i = pos
+                while i >= 0 {
+                    if utf16[i] == pair.1 { depth += 1 }
+                    else if utf16[i] == pair.0 {
+                        depth -= 1
+                        if depth == 0 { found = i; break }
+                    }
+                    if i == 0 { break }
+                    i -= 1
+                }
+                matchPos = found
+            } else {
+                matchPos = nil
+            }
+
+            guard let partner = matchPos else { return }
+            let r1 = NSRange(location: pos, length: 1)
+            let r2 = NSRange(location: partner, length: 1)
+            let bg = NSColor.controlAccentColor.withAlphaComponent(0.26)
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: bg, forCharacterRange: r1)
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: bg, forCharacterRange: r2)
+            lastBracketRanges = [r1, r2]
         }
 
         private enum PositionalTriggerKind {

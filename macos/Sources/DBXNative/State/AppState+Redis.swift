@@ -828,4 +828,177 @@ extension AppState {
             errorMessage = errText
         }
     }
+
+    // MARK: - 批量导出 / 导入 Redis Keys (JSON)
+
+    func exportRedisKeysJSON(keys: [RedisKeyItem]? = nil) async {
+        guard let id = selectedProfileID else { return }
+        let targets = keys ?? redisKeys
+        guard !targets.isEmpty else {
+            statusMessage = "当前没有可导出的 Redis 键"
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "redis_db\(currentRedisDBIndex)_keys.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        do {
+            var exported: [[String: Any]] = []
+            for (idx, item) in targets.enumerated() {
+                let detail = try await backend.getRedisValue(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    key: item.key,
+                    keyRawBase64: item.keyRawBase64
+                )
+                var record: [String: Any] = [
+                    "key": detail.key,
+                    "type": detail.redisType,
+                    "ttl": detail.ttl,
+                ]
+                switch detail.redisType.lowercased() {
+                case "string":
+                    record["value"] = detail.valueText
+                case "hash":
+                    var dict: [String: String] = [:]
+                    for e in detail.entries {
+                        if let f = e.field { dict[f] = e.value }
+                    }
+                    record["entries"] = dict
+                case "list", "set":
+                    record["entries"] = detail.entries.map(\.value)
+                case "zset":
+                    record["entries"] = detail.entries.map { ["member": $0.value, "score": $0.score ?? 0] }
+                default:
+                    record["value"] = detail.valueText
+                }
+                exported.append(record)
+                if (idx + 1) % 25 == 0 || idx + 1 == targets.count {
+                    statusMessage = "正在导出 Redis 键：\(idx + 1)/\(targets.count)…"
+                }
+            }
+
+            let data = try JSONSerialization.data(withJSONObject: exported, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: url, options: .atomic)
+            statusMessage = "已导出 \(exported.count) 个 Redis 键至 \(url.lastPathComponent)"
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "导出 Redis 键失败"
+        }
+    }
+
+    func importRedisKeysJSON() async {
+        guard let id = selectedProfileID else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        do {
+            let data = try Data(contentsOf: url)
+            guard let items = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                errorMessage = "JSON 格式无效：根节点应为键对象数组。"
+                return
+            }
+
+            var imported = 0
+            for item in items {
+                guard let key = item["key"] as? String, !key.isEmpty else { continue }
+                let type = (item["type"] as? String ?? "string").lowercased()
+                let ttlRaw = (item["ttl"] as? NSNumber)?.int64Value ?? -1
+                let ttl: Int64? = ttlRaw > 0 ? ttlRaw : nil
+
+                switch type {
+                case "hash":
+                    if let dict = item["entries"] as? [String: Any] {
+                        for (field, val) in dict {
+                            try await backend.redisHashSet(
+                                connectionId: id,
+                                dbIndex: dbIndex,
+                                key: key,
+                                keyRawBase64: nil,
+                                field: field,
+                                value: "\(val)",
+                                ttl: ttl
+                            )
+                        }
+                    }
+                case "list":
+                    if let arr = item["entries"] as? [Any] {
+                        for val in arr {
+                            try await backend.redisListPush(
+                                connectionId: id,
+                                dbIndex: dbIndex,
+                                key: key,
+                                keyRawBase64: nil,
+                                value: "\(val)",
+                                ttl: ttl
+                            )
+                        }
+                    }
+                case "set":
+                    if let arr = item["entries"] as? [Any] {
+                        for val in arr {
+                            try await backend.redisSetAdd(
+                                connectionId: id,
+                                dbIndex: dbIndex,
+                                key: key,
+                                keyRawBase64: nil,
+                                member: "\(val)",
+                                ttl: ttl
+                            )
+                        }
+                    }
+                case "zset":
+                    if let arr = item["entries"] as? [[String: Any]] {
+                        for entry in arr {
+                            guard let member = entry["member"] as? String else { continue }
+                            let score = (entry["score"] as? NSNumber)?.doubleValue ?? 0
+                            try await backend.redisZAdd(
+                                connectionId: id,
+                                dbIndex: dbIndex,
+                                key: key,
+                                keyRawBase64: nil,
+                                member: member,
+                                score: score,
+                                ttl: ttl
+                            )
+                        }
+                    }
+                default:
+                    let val = item["value"] as? String ?? ""
+                    try await backend.setRedisString(
+                        connectionId: id,
+                        dbIndex: dbIndex,
+                        key: key,
+                        keyRawBase64: nil,
+                        value: val,
+                        ttl: ttl
+                    )
+                }
+                imported += 1
+            }
+
+            statusMessage = "已从 \(url.lastPathComponent) 导入 \(imported) 个 Redis 键"
+            await loadRedisKeys(reset: true)
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "导入 Redis 键失败"
+        }
+    }
 }

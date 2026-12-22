@@ -70,6 +70,8 @@ final class AppState {
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
     var runSQLFileTarget: RunSQLFileTarget?
+    var pendingSQLParameterRequest: SQLParameterPromptRequest?
+    var lastSQLParameterValues: [String: String] = [:]
 
     // 高危 SQL 确认拦截
     var pendingDangerousSQL: String?
