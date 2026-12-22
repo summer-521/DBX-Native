@@ -337,6 +337,9 @@ struct ContentView: View {
         .sheet(item: $appState.runSQLFileTarget) { target in
             RunSQLFileSheet(appState: appState, target: target)
         }
+        .sheet(item: $appState.databaseDocTarget) { target in
+            DatabaseDocExportSheet(appState: appState, target: target)
+        }
         .sheet(item: $appState.pendingSQLParameterRequest) { req in
             SQLParameterPromptSheet(
                 request: req,
@@ -972,6 +975,13 @@ struct ContentView: View {
                             Task { await appState.dumpSQLFile(connectionID: profile.id, database: db.name, schema: targetSchema, tableName: nil, includeData: false) }
                         }
                     }
+                    Button("生成数据库文档 (Markdown / HTML)…") {
+                        appState.databaseDocTarget = DatabaseDocTarget(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: targetSchema
+                        )
+                    }
                     Divider()
                     Button("刷新对象列表") {
                         Task {
@@ -1136,6 +1146,13 @@ struct ContentView: View {
                     Button("仅结构…") {
                         Task { await appState.dumpSQLFile(connectionID: profile.id, database: db.name, schema: schema, tableName: nil, includeData: false) }
                     }
+                }
+                Button("生成数据库文档 (Markdown / HTML)…") {
+                    appState.databaseDocTarget = DatabaseDocTarget(
+                        connectionID: profile.id,
+                        database: db.name,
+                        schema: schema
+                    )
                 }
                 Divider()
                 Button("刷新 Schema 对象") {
@@ -1437,6 +1454,13 @@ struct ContentView: View {
                         Button("仅结构…") {
                             Task { await appState.dumpSQLFile(connectionID: connectionID, database: database, schema: schema, tableName: nil, includeData: false) }
                         }
+                    }
+                    Button("生成数据库文档 (Markdown / HTML)…") {
+                        appState.databaseDocTarget = DatabaseDocTarget(
+                            connectionID: connectionID,
+                            database: database,
+                            schema: schema
+                        )
                     }
                 }
             }

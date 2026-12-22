@@ -206,6 +206,19 @@ struct DBXNativeApp: App {
                 }
                 .keyboardShortcut("k", modifiers: .command)
 
+                Button("生成数据库文档 (Markdown / HTML)…") {
+                    if let connID = appState.selectedProfileID,
+                       let db = appState.selectedDatabase, !db.isEmpty
+                    {
+                        appState.databaseDocTarget = DatabaseDocTarget(
+                            connectionID: connID,
+                            database: db,
+                            schema: appState.selectedSchema
+                        )
+                    }
+                }
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.selectedDatabase == nil)
+
                 Button("活动进程与慢查询监控…") {
                     if let active = appState.activeProfile {
                         appState.processMonitorConnection = active

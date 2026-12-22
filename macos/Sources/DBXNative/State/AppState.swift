@@ -70,6 +70,7 @@ final class AppState {
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
     var runSQLFileTarget: RunSQLFileTarget?
+    var databaseDocTarget: DatabaseDocTarget?
     var pendingSQLParameterRequest: SQLParameterPromptRequest?
     var lastSQLParameterValues: [String: String] = [:]
 
