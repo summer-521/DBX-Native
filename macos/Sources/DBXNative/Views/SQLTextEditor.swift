@@ -52,10 +52,11 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.font = Coordinator.baseFont
+        let initialFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        textView.font = initialFont
         textView.textColor = .labelColor
         textView.typingAttributes = [
-            .font: Coordinator.baseFont,
+            .font: initialFont,
             .foregroundColor: NSColor.labelColor,
         ]
         textView.drawsBackground = true
@@ -111,6 +112,14 @@ struct SQLTextEditor: NSViewRepresentable {
         )
 
         return container
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.dismissCompletion()
+        NotificationCenter.default.removeObserver(coordinator)
+        if coordinator.parent.controller?.textView === coordinator.textView {
+            coordinator.parent.controller?.textView = nil
+        }
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
@@ -1724,30 +1733,39 @@ struct SQLTextEditor: NSViewRepresentable {
             }
             if let regex = Self.stringRegex {
                 for match in regex.matches(in: fullString, range: fullRange) {
-                    storage.addAttribute(.foregroundColor, value: Self.stringColor, range: match.range)
+                    storage.addAttributes([
+                        .font: activeBaseFont,
+                        .foregroundColor: Self.stringColor,
+                    ], range: match.range)
                 }
             }
             if let regex = Self.lineCommentRegex {
                 for match in regex.matches(in: fullString, range: fullRange) {
-                    storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: match.range)
+                    storage.addAttributes([
+                        .font: activeBaseFont,
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                    ], range: match.range)
                 }
             }
             if let regex = Self.blockCommentRegex {
                 for match in regex.matches(in: fullString, range: fullRange) {
-                    storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: match.range)
+                    storage.addAttributes([
+                        .font: activeBaseFont,
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                    ], range: match.range)
                 }
             }
             storage.endEditing()
 
             textView.typingAttributes = [
-                .font: Self.baseFont,
+                .font: activeBaseFont,
                 .foregroundColor: NSColor.labelColor,
             ]
         }
     }
 }
 
-/// 轻量级 SQL 格式化器（用于一键整理常见 SELECT / UPDATE / DELETE / INSERT 语句）
+/// 轻量级 SQL 格式化器（保留字符串字面量、引号标识符与注释原样）
 enum SQLFormatter {
     private static let majorClauses = [
         "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN",
@@ -1755,28 +1773,144 @@ enum SQLFormatter {
         "SELECT", "FROM", "WHERE", "HAVING", "LIMIT", "OFFSET", "VALUES", "SET", "JOIN", "UNION",
     ]
 
+    private enum Token {
+        case literal(String)
+        case comment(String)
+        case code(String)
+    }
+
     static func format(_ raw: String) -> String {
-        let collapsed = raw
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return raw }
+        let tokens = tokenize(raw)
+        var out = ""
+        out.reserveCapacity(raw.count + 32)
+
+        for token in tokens {
+            switch token {
+            case .literal(let s):
+                out.append(s)
+            case .comment(let s):
+                out.append(s)
+            case .code(let s):
+                out.append(formatCodeSegment(s, atStart: out.isEmpty))
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    private static func formatCodeSegment(_ segment: String, atStart: Bool) -> String {
+        let hadLeadingWS = segment.first?.isWhitespace == true
+        let hadTrailingWS = segment.last?.isWhitespace == true
+        var collapsed = segment
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\t", with: " ")
             .split(separator: " ", omittingEmptySubsequences: true)
             .joined(separator: " ")
 
-        guard !collapsed.isEmpty else { return raw }
-        var result = collapsed
+        guard !collapsed.isEmpty else {
+            return segment.contains("\n") ? "\n" : " "
+        }
 
         for clause in majorClauses {
-            let pattern = "(?i)\\s+\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
+            let pattern = "(?i)(^|\\s+)\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
             if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(location: 0, length: (result as NSString).length)
-                result = regex.stringByReplacingMatches(
-                    in: result,
+                let range = NSRange(location: 0, length: (collapsed as NSString).length)
+                collapsed = regex.stringByReplacingMatches(
+                    in: collapsed,
                     range: range,
                     withTemplate: "\n\(clause)"
                 )
             }
         }
-        return result.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+
+        if atStart, collapsed.hasPrefix("\n") {
+            collapsed.removeFirst()
+        } else if !atStart && hadLeadingWS && !collapsed.hasPrefix("\n") {
+            collapsed = " " + collapsed
+        }
+        if hadTrailingWS && !collapsed.hasSuffix("\n") {
+            collapsed.append(" ")
+        }
+        return collapsed
+    }
+
+    private static func tokenize(_ raw: String) -> [Token] {
+        var tokens: [Token] = []
+        let chars = Array(raw)
+        var i = 0
+        var codeStart = 0
+
+        func flushCode(upTo end: Int) {
+            if end > codeStart {
+                tokens.append(.code(String(chars[codeStart..<end])))
+            }
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            // Single-line comment -- ...
+            if ch == "-", i + 1 < chars.count, chars[i + 1] == "-" {
+                flushCode(upTo: i)
+                let start = i
+                i += 2
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+                if i < chars.count && chars[i] == "\n" { i += 1 }
+                tokens.append(.comment(String(chars[start..<i])))
+                codeStart = i
+                continue
+            }
+            // MySQL single-line comment # ...
+            if ch == "#" {
+                flushCode(upTo: i)
+                let start = i
+                i += 1
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+                if i < chars.count && chars[i] == "\n" { i += 1 }
+                tokens.append(.comment(String(chars[start..<i])))
+                codeStart = i
+                continue
+            }
+            // Block comment /* ... */
+            if ch == "/", i + 1 < chars.count, chars[i + 1] == "*" {
+                flushCode(upTo: i)
+                let start = i
+                i += 2
+                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i = (i + 1 < chars.count) ? (i + 2) : chars.count
+                tokens.append(.comment(String(chars[start..<i])))
+                codeStart = i
+                continue
+            }
+            // Quoted string / identifier: '...', "...", `...`
+            if ch == "'" || ch == "\"" || ch == "`" {
+                let quote = ch
+                flushCode(upTo: i)
+                let start = i
+                i += 1
+                while i < chars.count {
+                    let cur = chars[i]
+                    if cur == "\\" && quote != "`" && i + 1 < chars.count {
+                        i += 2
+                        continue
+                    }
+                    if cur == quote {
+                        if i + 1 < chars.count && chars[i + 1] == quote {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(.literal(String(chars[start..<i])))
+                codeStart = i
+                continue
+            }
+            i += 1
+        }
+        flushCode(upTo: chars.count)
+        return tokens
     }
 }

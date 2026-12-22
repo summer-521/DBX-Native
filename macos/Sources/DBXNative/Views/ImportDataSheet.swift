@@ -310,6 +310,7 @@ struct ImportDataSheet: View {
             footerBar
         }
         .frame(width: 790, height: 540)
+        .interactiveDismissDisabled(isImporting)
         .task {
             targetColumns = await appState.loadTargetColumnsForImport(
                 connectionID: target.connectionID,
@@ -364,8 +365,14 @@ struct ImportDataSheet: View {
                             parseError = nil
                             if fmt == .txt {
                                 fieldDelimiter = .tab
+                                if hasHeaderRow && dataStartRowText == "1" { dataStartRowText = "2" }
                             } else if fmt == .csv {
                                 fieldDelimiter = .comma
+                                if hasHeaderRow && dataStartRowText == "1" { dataStartRowText = "2" }
+                            } else if fmt == .json {
+                                dataStartRowText = "1"
+                            } else if hasHeaderRow && dataStartRowText == "1" {
+                                dataStartRowText = "2"
                             }
                         }
                     }
@@ -551,23 +558,25 @@ struct ImportDataSheet: View {
                 .font(.callout.weight(.semibold))
 
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Toggle("字段名称行:", isOn: $hasHeaderRow)
-                        .toggleStyle(.checkbox)
-                        .onChange(of: hasHeaderRow) { _, _ in reparseCurrentSource() }
-                    Text("行")
-                        .foregroundStyle(.secondary)
-                    TextField("1", text: $headerRowText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 72)
-                        .disabled(!hasHeaderRow)
-                        .onChange(of: headerRowText) { _, _ in reparseCurrentSource() }
+                if sourceFormat != .json {
+                    HStack(spacing: 10) {
+                        Toggle("字段名称行:", isOn: $hasHeaderRow)
+                            .toggleStyle(.checkbox)
+                            .onChange(of: hasHeaderRow) { _, _ in reparseCurrentSource() }
+                        Text("行")
+                            .foregroundStyle(.secondary)
+                        TextField("1", text: $headerRowText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 72)
+                            .disabled(!hasHeaderRow)
+                            .onChange(of: headerRowText) { _, _ in reparseCurrentSource() }
+                    }
                 }
 
                 HStack(spacing: 10) {
                     Text("数据行: 行")
                         .foregroundStyle(.secondary)
-                    TextField("2", text: $dataStartRowText)
+                    TextField(sourceFormat == .json ? "1" : "2", text: $dataStartRowText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 72)
                         .onChange(of: dataStartRowText) { _, _ in reparseCurrentSource() }
@@ -1013,12 +1022,30 @@ struct ImportDataSheet: View {
                     }
                 }
                 parsedColumns = orderedKeys
-                let startOffset = max(0, (Int(dataStartRowText) ?? 2) - 2)
-                let endOffset = Int(dataEndRowText).map { max(startOffset, $0 - 1) } ?? array.count
+                let startRow1Based = max(1, Int(dataStartRowText) ?? 1)
+                let startOffset = startRow1Based - 1
+                let endOffset = Int(dataEndRowText).map { max(startOffset, $0) } ?? array.count
                 let slice = array[min(startOffset, array.count)..<min(endOffset, array.count)]
                 parsedRows = slice.map { dict in
                     orderedKeys.map { key -> String? in
                         guard let v = dict[key], !(v is NSNull) else { return nil }
+                        if let b = v as? Bool {
+                            return b ? "true" : "false"
+                        }
+                        if let num = v as? NSNumber {
+                            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                                return num.boolValue ? "true" : "false"
+                            }
+                            return num.stringValue
+                        }
+                        if let s = v as? String {
+                            return s
+                        }
+                        if JSONSerialization.isValidJSONObject(v),
+                           let nestedData = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
+                           let nestedStr = String(data: nestedData, encoding: .utf8) {
+                            return nestedStr
+                        }
                         return "\(v)"
                     }
                 }
@@ -1172,6 +1199,7 @@ struct ImportDataSheet: View {
         var currentRow: [String?] = []
         var currentField = ""
         var inQuotes = false
+        var fieldWasQuoted = false
         let chars = Array(normalizedContent)
         var i = 0
 
@@ -1182,26 +1210,29 @@ struct ImportDataSheet: View {
                     currentField.append(q)
                     i += 1
                 } else {
+                    if !inQuotes { fieldWasQuoted = true }
                     inQuotes.toggle()
                 }
             } else if ch == delimiterChar && !inQuotes {
-                currentRow.append(currentField.isEmpty ? nil : currentField)
+                currentRow.append((!fieldWasQuoted && currentField.isEmpty) ? nil : currentField)
                 currentField = ""
+                fieldWasQuoted = false
             } else if ch == "\n" && !inQuotes {
-                currentRow.append(currentField.isEmpty ? nil : currentField)
+                currentRow.append((!fieldWasQuoted && currentField.isEmpty) ? nil : currentField)
                 if currentRow.contains(where: { $0 != nil }) {
                     rows.append(currentRow)
                 }
                 currentRow = []
                 currentField = ""
+                fieldWasQuoted = false
             } else {
                 currentField.append(ch)
             }
             i += 1
         }
 
-        if !currentField.isEmpty || !currentRow.isEmpty {
-            currentRow.append(currentField.isEmpty ? nil : currentField)
+        if fieldWasQuoted || !currentField.isEmpty || !currentRow.isEmpty {
+            currentRow.append((!fieldWasQuoted && currentField.isEmpty) ? nil : currentField)
             if currentRow.contains(where: { $0 != nil }) {
                 rows.append(currentRow)
             }

@@ -207,19 +207,37 @@ final class SQLEditorController {
     }
 
     func replaceAll() {
-        guard let tv = textView, !matchRanges.isEmpty else { return }
-        let ranges = matchRanges
-        let nsText = tv.string as NSString
-        tv.undoManager?.beginUndoGrouping()
-        for range in ranges.reversed() {
-            guard NSMaxRange(range) <= nsText.length else { continue }
-            let replacement = resolvedReplacement(in: tv.string as NSString, range: range)
-            if tv.shouldChangeText(in: range, replacementString: replacement) {
-                tv.replaceCharacters(in: range, with: replacement)
-                tv.didChangeText()
-            }
+        guard let tv = textView, !findQuery.isEmpty else { return }
+        let source = tv.string
+        let nsSource = source as NSString
+        let fullRange = NSRange(location: 0, length: nsSource.length)
+        guard fullRange.length > 0 else { return }
+
+        let pattern = useRegex
+            ? (wholeWord ? "\\b(?:\(findQuery))\\b" : findQuery)
+            : (wholeWord ? "\\b\(NSRegularExpression.escapedPattern(for: findQuery))\\b" : NSRegularExpression.escapedPattern(for: findQuery))
+        var options: NSRegularExpression.Options = []
+        if !matchCase { options.insert(.caseInsensitive) }
+
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return }
+        let matches = regex.matches(in: source, options: [], range: fullRange)
+        guard !matches.isEmpty else {
+            recomputeMatches(selectNearest: false)
+            return
         }
-        tv.undoManager?.endUndoGrouping()
+
+        let mutable = NSMutableString(string: source)
+        for match in matches.reversed() {
+            let replacement = useRegex
+                ? regex.replacementString(for: match, in: source, offset: 0, template: replaceText)
+                : replaceText
+            mutable.replaceCharacters(in: match.range, with: replacement)
+        }
+        let newString = mutable as String
+        if tv.shouldChangeText(in: fullRange, replacementString: newString) {
+            tv.textStorage?.replaceCharacters(in: fullRange, with: newString)
+            tv.didChangeText()
+        }
         recomputeMatches(selectNearest: false)
     }
 
@@ -411,14 +429,17 @@ final class SQLEditorController {
 
         let transformed = lines.map { line -> String in
             if allCommented {
-                if let range = line.range(of: "-- ") {
-                    var copy = line
-                    copy.removeSubrange(range)
-                    return copy
-                } else if let range = line.range(of: "--") {
-                    var copy = line
-                    copy.removeSubrange(range)
-                    return copy
+                if let firstNonSpace = line.firstIndex(where: { !$0.isWhitespace }) {
+                    let rest = line[firstNonSpace...]
+                    if rest.hasPrefix("-- ") {
+                        var copy = line
+                        copy.removeSubrange(firstNonSpace..<line.index(firstNonSpace, offsetBy: 3))
+                        return copy
+                    } else if rest.hasPrefix("--") {
+                        var copy = line
+                        copy.removeSubrange(firstNonSpace..<line.index(firstNonSpace, offsetBy: 2))
+                        return copy
+                    }
                 }
                 return line
             } else {

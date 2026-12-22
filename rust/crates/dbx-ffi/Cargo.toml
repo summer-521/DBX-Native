@@ -24,6 +24,7 @@ deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 redis = { version = "1.7.1", features = ["tokio-comp", "tls-rustls", "tls-rustls-insecure", "tokio-rustls-comp", "sentinel", "cluster-async"] }
 uniffi = { version = "0.29", features = ["cli", "tokio"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 serde_json = "1.0"
 base64 = "0.22"
 percent-encoding = "2"

@@ -300,7 +300,7 @@ struct ProcessMonitorSheet: View {
                     database: nil,
                     schema: nil
                 )
-                let colMap = Dictionary(uniqueKeysWithValues: res.columns.enumerated().map { ($0.element.lowercased(), $0.offset) })
+                let colMap = Dictionary(res.columns.enumerated().map { ($0.element.lowercased(), $0.offset) }, uniquingKeysWith: { first, _ in first })
                 entries = res.rows.map { row in
                     func val(_ key: String) -> String {
                         guard let idx = colMap[key], idx < row.count else { return "" }
@@ -354,7 +354,8 @@ struct ProcessMonitorSheet: View {
                 entries = raw
                     .components(separatedBy: .newlines)
                     .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                    .map { line in
+                    .enumerated()
+                    .map { idx, line in
                         var kv: [String: String] = [:]
                         for part in line.split(separator: " ") {
                             let pair = part.split(separator: "=", maxSplits: 1)
@@ -363,7 +364,7 @@ struct ProcessMonitorSheet: View {
                             }
                         }
                         return ProcessEntry(
-                            id: kv["id"] ?? "-",
+                            id: kv["id"] ?? "client-\(idx)",
                             user: kv["user"] ?? "default",
                             host: kv["addr"] ?? "",
                             database: "db\(kv["db"] ?? "0")",
@@ -376,7 +377,7 @@ struct ProcessMonitorSheet: View {
             }
             statusText = "已刷新 · 共 \(entries.count) 个连接"
         } catch {
-            errorText = error.localizedDescription
+            errorText = appState.formatError(error)
             statusText = "获取失败"
         }
     }
@@ -396,13 +397,13 @@ struct ProcessMonitorSheet: View {
             _ = try await appState.backend.executeSQL(
                 connectionId: connection.id,
                 sql: killSQL,
-                database: nil,
+                database: connection.engine == .postgresql ? (appState.selectedDatabase ?? connection.database) : nil,
                 schema: nil
             )
             statusText = "已中止会话 #\(pid)"
             await reloadProcesses()
         } catch {
-            errorText = "中止会话失败：\(error.localizedDescription)"
+            errorText = "中止会话失败：\(appState.formatError(error))"
         }
     }
 }

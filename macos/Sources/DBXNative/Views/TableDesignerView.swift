@@ -14,12 +14,22 @@ enum DesignerSubTab: String, CaseIterable, Identifiable {
 struct DesignerForeignKeyRow: Identifiable, Hashable {
     let id: UUID = UUID()
     var originalName: String?
+    var originalSnapshot: String? = nil
     var name: String
     var columnName: String
     var referencedTable: String
     var referencedColumn: String
     var onDelete: String = "RESTRICT"
     var onUpdate: String = "RESTRICT"
+
+    var snapshotKey: String {
+        "\(name.trimmingCharacters(in: .whitespaces))|\(columnName.trimmingCharacters(in: .whitespaces))|\(referencedTable.trimmingCharacters(in: .whitespaces))|\(referencedColumn.trimmingCharacters(in: .whitespaces))|\(onDelete)|\(onUpdate)"
+    }
+
+    var isModified: Bool {
+        guard let originalSnapshot else { return true }
+        return snapshotKey != originalSnapshot
+    }
 }
 
 /// 字段类型与长度/小数点/无符号/自增的联动规则（对齐 DBX / Navicat）
@@ -193,8 +203,16 @@ struct TableDesignerDraft: Identifiable {
     var tableName: String
     var originalTableComment: String = ""
     var tableComment: String = ""
+    static let collationsByCharset: [String: [String]] = [
+        "utf8mb4": ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin"],
+        "utf8mb3": ["utf8mb3_general_ci", "utf8mb3_unicode_ci", "utf8mb3_bin"],
+        "latin1": ["latin1_swedish_ci", "latin1_general_ci", "latin1_bin"],
+        "gbk": ["gbk_chinese_ci", "gbk_bin"],
+    ]
+
     var originalStorageEngine: String = "InnoDB"
     var storageEngine: String = "InnoDB"
+    var originalCharset: String = "utf8mb4"
     var charset: String = "utf8mb4"
     var originalCollation: String = "utf8mb4_general_ci"
     var collation: String = "utf8mb4_general_ci"
@@ -218,7 +236,15 @@ struct TableDesignerDraft: Identifiable {
     func generateSQLStatements() -> [String] {
         let isPG = engine == .postgresql
         let q: (String) -> String = { isPG ? "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" : "`\($0.replacingOccurrences(of: "`", with: "``"))`" }
-        let escStr: (String) -> String = { $0.replacingOccurrences(of: "'", with: "''") }
+        let escStr: (String) -> String = { raw in
+            if isPG {
+                return raw.replacingOccurrences(of: "\0", with: "")
+                    .replacingOccurrences(of: "'", with: "''")
+            }
+            return raw.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\0", with: "\\0")
+                .replacingOccurrences(of: "'", with: "''")
+        }
         let tblName = tableName.trimmingCharacters(in: .whitespaces).isEmpty ? "untitled_table" : tableName.trimmingCharacters(in: .whitespaces)
         let scopeName = isPG ? (schema ?? "public") : database
         let target = "\(q(scopeName)).\(q(tblName))"
@@ -408,10 +434,18 @@ struct TableDesignerDraft: Identifiable {
                     stmts.append("ALTER TABLE \(origTarget) DROP FOREIGN KEY \(q(delFK));")
                 }
             }
-            for fk in foreignKeys where fk.originalName == nil
-                && !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
+            for fk in foreignKeys where !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
                 && !fk.referencedTable.trimmingCharacters(in: .whitespaces).isEmpty
                 && !fk.referencedColumn.trimmingCharacters(in: .whitespaces).isEmpty {
+                let isNew = fk.originalName == nil
+                guard isNew || fk.isModified else { continue }
+                if let origFKName = fk.originalName {
+                    if isPG {
+                        stmts.append("ALTER TABLE \(origTarget) DROP CONSTRAINT IF EXISTS \(q(origFKName));")
+                    } else {
+                        stmts.append("ALTER TABLE \(origTarget) DROP FOREIGN KEY \(q(origFKName));")
+                    }
+                }
                 let fkName = fk.name.trimmingCharacters(in: .whitespaces).isEmpty
                     ? "fk_\(origName)_\(fk.columnName.trimmingCharacters(in: .whitespaces))"
                     : fk.name.trimmingCharacters(in: .whitespaces)
@@ -437,7 +471,7 @@ struct TableDesignerDraft: Identifiable {
                 if storageEngine != originalStorageEngine {
                     tableOpts.append("ENGINE=\(storageEngine)")
                 }
-                if collation != originalCollation {
+                if charset != originalCharset || collation != originalCollation {
                     tableOpts.append("CONVERT TO CHARACTER SET \(charset) COLLATE \(collation)")
                 }
                 if !tableOpts.isEmpty {
@@ -479,7 +513,9 @@ struct TableDesignerDraft: Identifiable {
         }
         let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
         if !isPG && !comTrim.isEmpty {
-            let esc = comTrim.replacingOccurrences(of: "'", with: "''")
+            let esc = comTrim.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\0", with: "\\0")
+                .replacingOccurrences(of: "'", with: "''")
             line += " COMMENT '\(esc)'"
         }
         return line
@@ -877,12 +913,45 @@ struct TableDesignerView: View {
             .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
 
             VStack(alignment: .leading, spacing: 10) {
-                if let idx = selectedFieldIndex {
+                if let fieldID = selectedFieldID,
+                   let field = draft.fields.first(where: { $0.id == fieldID }) {
+                    let spec = SQLTypeSpec.spec(for: field.baseType)
+                    let defaultBinding = Binding<String>(
+                        get: {
+                            draft.fields.first(where: { $0.id == fieldID })?.defaultValue ?? ""
+                        },
+                        set: { newValue in
+                            if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                draft.fields[idx].defaultValue = newValue
+                            }
+                        }
+                    )
+                    let autoIncBinding = Binding<Bool>(
+                        get: {
+                            draft.fields.first(where: { $0.id == fieldID })?.autoIncrement ?? false
+                        },
+                        set: { newValue in
+                            if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                draft.fields[idx].autoIncrement = newValue
+                            }
+                        }
+                    )
+                    let unsignedBinding = Binding<Bool>(
+                        get: {
+                            draft.fields.first(where: { $0.id == fieldID })?.unsigned ?? false
+                        },
+                        set: { newValue in
+                            if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                draft.fields[idx].unsigned = newValue
+                            }
+                        }
+                    )
+
                     HStack(spacing: 8) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("字段属性：\(draft.fields[idx].name)")
+                        Text("字段属性：\(field.name)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -895,20 +964,22 @@ struct TableDesignerView: View {
                             Text("默认值")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
-                            TextField("例如：''、0、CURRENT_TIMESTAMP", text: $draft.fields[idx].defaultValue)
+                            TextField("例如：''、0、CURRENT_TIMESTAMP", text: defaultBinding)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
                                 .frame(width: 240)
                         }
 
-                        Toggle("自动递增", isOn: $draft.fields[idx].autoIncrement)
+                        Toggle("自动递增", isOn: autoIncBinding)
                             .toggleStyle(.checkbox)
                             .controlSize(.small)
+                            .disabled(!spec.supportsAutoIncrement)
 
                         if draft.engine != .postgresql {
-                            Toggle("无符号 (UNSIGNED)", isOn: $draft.fields[idx].unsigned)
+                            Toggle("无符号 (UNSIGNED)", isOn: unsignedBinding)
                                 .toggleStyle(.checkbox)
                                 .controlSize(.small)
+                                .disabled(!spec.supportsUnsigned)
                         }
                         Spacer()
                     }
@@ -1248,17 +1319,24 @@ struct TableDesignerView: View {
                             Text("utf8mb4").tag("utf8mb4")
                             Text("utf8mb3").tag("utf8mb3")
                             Text("latin1").tag("latin1")
+                            Text("gbk").tag("gbk")
                         }
                         .labelsHidden()
                         .frame(width: 200, alignment: .leading)
+                        .onChange(of: draft.charset) { _, newCharset in
+                            let valid = TableDesignerDraft.collationsByCharset[newCharset] ?? []
+                            if !valid.contains(draft.collation), let first = valid.first {
+                                draft.collation = first
+                            }
+                        }
                     }
 
                     optionRow("排序规则") {
+                        let options = TableDesignerDraft.collationsByCharset[draft.charset] ?? ["utf8mb4_general_ci"]
                         Picker("", selection: $draft.collation) {
-                            Text("utf8mb4_general_ci").tag("utf8mb4_general_ci")
-                            Text("utf8mb4_unicode_ci").tag("utf8mb4_unicode_ci")
-                            Text("utf8mb4_0900_ai_ci").tag("utf8mb4_0900_ai_ci")
-                            Text("utf8mb4_bin").tag("utf8mb4_bin")
+                            ForEach(options, id: \.self) { coll in
+                                Text(coll).tag(coll)
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 240, alignment: .leading)

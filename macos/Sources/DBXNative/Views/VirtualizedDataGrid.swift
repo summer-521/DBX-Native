@@ -7,6 +7,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     let result: QueryResultSet
     let pendingEdits: [CellCoordinate: String?]
     let isEditable: Bool
+    var isPostgreSQL: Bool = false
     let tableName: String?
     let sortColumn: String?
     let sortAscending: Bool
@@ -67,7 +68,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         let editsChanged = coordinator.lastPendingEdits != pendingEdits
 
         if resultChanged {
-            if coordinator.lastColumns != result.columns {
+            if coordinator.lastColumns != result.columns || coordinator.lastColumnTypes != result.columnTypes {
                 coordinator.rebuildColumns(for: tableView, result: result)
             } else {
                 coordinator.updateRowNumberColumnWidth(for: tableView, rowCount: result.rows.count)
@@ -75,21 +76,19 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastResultID = result.id
             coordinator.lastPendingEdits = pendingEdits
             tableView.reloadData()
-        } else if editsChanged {
+        } else if editsChanged && tableView.editedRow == -1 {
             let changedCoords = Set(coordinator.lastPendingEdits.keys).symmetricDifference(pendingEdits.keys)
                 .union(pendingEdits.keys.filter { coordinator.lastPendingEdits[$0] != pendingEdits[$0] })
             coordinator.lastPendingEdits = pendingEdits
 
-            if tableView.editedRow == -1 {
-                if !changedCoords.isEmpty && changedCoords.count <= 20 {
-                    let rows = IndexSet(changedCoords.map(\.row))
-                    let cols = IndexSet(changedCoords.compactMap { coordinator.tableColumnIndex(forDataCol: $0.col, in: tableView) })
-                    if !cols.isEmpty {
-                        tableView.reloadData(forRowIndexes: rows, columnIndexes: cols)
-                    }
-                } else {
-                    tableView.reloadData()
+            if !changedCoords.isEmpty && changedCoords.count <= 20 {
+                let rows = IndexSet(changedCoords.map(\.row))
+                let cols = IndexSet(changedCoords.compactMap { coordinator.tableColumnIndex(forDataCol: $0.col, in: tableView) })
+                if !cols.isEmpty {
+                    tableView.reloadData(forRowIndexes: rows, columnIndexes: cols)
                 }
+            } else {
+                tableView.reloadData()
             }
         }
 
@@ -99,6 +98,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             if tableView.selectedRowIndexes.count <= 1 && tableView.selectedRow != row {
                 tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             }
+        } else if selectedRowIndex == nil && !tableView.selectedRowIndexes.isEmpty {
+            tableView.deselectAll(nil)
         }
     }
 
@@ -143,6 +144,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         var parent: VirtualizedDataGrid
         var lastColumns: [String] = []
+        var lastColumnTypes: [String] = []
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
         var lastSortColumn: String? = nil
@@ -197,6 +199,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 tableView.addTableColumn(col)
             }
             lastColumns = result.columns
+            lastColumnTypes = result.columnTypes
+            lastSortColumn = nil
         }
 
         func syncSortIndicatorsIfNeeded(on tableView: NSTableView) {
@@ -406,7 +410,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 parent.onCellEdited(tf.rowIndex, tf.colIndex, nil)
                 return
             }
-            let newValue: String? = (raw == "NULL") ? nil : raw
+            let newValue: String? = (tf.wasNullBeforeEdit && raw.isEmpty) ? nil : raw
             parent.onCellEdited(tf.rowIndex, tf.colIndex, newValue)
         }
 
@@ -576,7 +580,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 if isNumericCol && Double(val) != nil {
                     token = val
                 } else {
-                    let escaped = val.replacingOccurrences(of: "'", with: "''")
+                    let escaped: String
+                    if parent.isPostgreSQL {
+                        escaped = val.replacingOccurrences(of: "\0", with: "")
+                            .replacingOccurrences(of: "'", with: "''")
+                    } else {
+                        escaped = val.replacingOccurrences(of: "\\", with: "\\\\")
+                            .replacingOccurrences(of: "\0", with: "\\0")
+                            .replacingOccurrences(of: "'", with: "''")
+                    }
                     token = "'\(escaped)'"
                 }
                 if seen.insert(token).inserted {

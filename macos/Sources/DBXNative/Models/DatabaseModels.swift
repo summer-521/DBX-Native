@@ -472,6 +472,26 @@ struct RedisValueDetail: Sendable {
     let ttl: Int64
     let valueText: String
     let entries: [RedisEntryItem]
+    let isBinary: Bool
+    let rawBase64: String?
+
+    init(
+        key: String,
+        redisType: String,
+        ttl: Int64,
+        valueText: String,
+        entries: [RedisEntryItem],
+        isBinary: Bool = false,
+        rawBase64: String? = nil
+    ) {
+        self.key = key
+        self.redisType = redisType
+        self.ttl = ttl
+        self.valueText = valueText
+        self.entries = entries
+        self.isBinary = isBinary
+        self.rawBase64 = rawBase64
+    }
 }
 
 enum ExportFormat {
@@ -619,4 +639,16 @@ struct ConnectionBackupPayload: Codable, Sendable {
     let exportedAt: Date
     let groups: [ConnectionGroup]
     let profiles: [ConnectionProfile]
+}
+
+struct SSHHostKeyPrompt: Identifiable, Sendable {
+    let id = UUID()
+    let host: String
+    let port: UInt16
+    let algorithm: String
+    let fingerprint: String
+    let publicKeyOpenSSH: String
+    let previousFingerprint: String?
+
+    var isChanged: Bool { previousFingerprint != nil }
 }

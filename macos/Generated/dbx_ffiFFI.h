@@ -267,6 +267,11 @@ void*_Nonnull uniffi_dbx_ffi_fn_constructor_dbxnativeengine_new(RustCallStatus *
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_CANCEL_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_CANCEL_QUERY
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_cancel_query(void*_Nonnull ptr, RustBuffer query_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_CONNECT
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_CONNECT
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_connect(void*_Nonnull ptr, RustBuffer config
@@ -280,6 +285,11 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_disconnect(void*_Nonnull ptr, 
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer sql, RustBuffer database, RustBuffer schema
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer query_id, RustBuffer sql, RustBuffer database, RustBuffer schema
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_TRANSACTION
@@ -417,9 +427,19 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(void*_Nonnull ptr, 
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_test_connection(void*_Nonnull ptr, RustBuffer config
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_TRUST_SSH_HOST_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_TRUST_SSH_HOST_KEY
+void uniffi_dbx_ffi_fn_method_dbxnativeengine_trust_ssh_host_key(void*_Nonnull ptr, RustBuffer host, uint16_t port, RustBuffer public_key_openssh, int8_t replace_existing, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_CHECK_SQL_RISK
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_CHECK_SQL_RISK
 RustBuffer uniffi_dbx_ffi_fn_func_check_sql_risk(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_WRITE_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_WRITE_SQL
+int8_t uniffi_dbx_ffi_fn_func_is_write_sql(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_SPLIT_SQL_STATEMENTS
@@ -713,9 +733,21 @@ uint16_t uniffi_dbx_ffi_checksum_func_check_sql_risk(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_WRITE_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_WRITE_SQL
+uint16_t uniffi_dbx_ffi_checksum_func_is_write_sql(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_SPLIT_SQL_STATEMENTS
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_SPLIT_SQL_STATEMENTS
 uint16_t uniffi_dbx_ffi_checksum_func_split_sql_statements(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_CANCEL_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_CANCEL_QUERY
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_cancel_query(void
     
 );
 #endif
@@ -734,6 +766,12 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_disconnect(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_cancellable(void
     
 );
 #endif
@@ -896,6 +934,12 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zrem(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_TEST_CONNECTION
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_TEST_CONNECTION
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_test_connection(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_TRUST_SSH_HOST_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_TRUST_SSH_HOST_KEY
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_trust_ssh_host_key(void
     
 );
 #endif

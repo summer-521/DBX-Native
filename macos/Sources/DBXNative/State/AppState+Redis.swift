@@ -102,10 +102,11 @@ extension AppState {
     }
 
     func loadRedisKeys(reset: Bool = true, patternOverride: String? = nil) async {
-        guard let id = selectedProfileID, selectedDatabase != nil else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         let cursor: UInt64 = reset ? 0 : redisNextCursor
         if !reset && cursor == 0 {
@@ -123,11 +124,12 @@ extension AppState {
         do {
             let page = try await backend.scanRedisKeys(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 cursor: cursor,
                 pattern: effectivePattern,
                 count: 200
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             redisNextCursor = page.nextCursor
             if reset {
                 redisKeys = page.keys
@@ -144,38 +146,52 @@ extension AppState {
                 let appended = page.keys.filter { !existing.contains($0.key) }
                 redisKeys.append(contentsOf: appended)
             }
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = redisNextCursor == 0
                 ? "共扫描到 \(redisKeys.count) 个键"
                 : "已加载 \(redisKeys.count) 个键（还有更多）"
             saveCurrentRedisSnapshot()
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func selectRedisKey(_ item: RedisKeyItem) async {
         selectedRedisKey = item
-        guard let id = selectedProfileID else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        let dbIndex = currentRedisDBIndex
+        let requestedKey = item.key
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let detail = try await backend.getRedisValue(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
-                key: item.key
+                dbIndex: dbIndex,
+                key: requestedKey
             )
+            guard selectedProfileID == id,
+                  selectedDatabase == targetDB,
+                  selectedRedisKey?.key == requestedKey
+            else { return }
             redisValueDetail = detail
             redisValueText = detail.valueText
             redisTTLInput = String(detail.ttl)
-            if let idx = redisKeys.firstIndex(where: { $0.key == item.key }) {
+            if let idx = redisKeys.firstIndex(where: { $0.key == requestedKey }) {
                 redisKeys[idx].ttl = detail.ttl
-                redisKeys[idx].valuePreview = detail.valueText
+                redisKeys[idx].valuePreview = detail.isBinary
+                    ? "[Binary] \(String(detail.valueText.prefix(120)))"
+                    : String(detail.valueText.prefix(256))
                 selectedRedisKey = redisKeys[idx]
             }
             saveCurrentRedisSnapshot()
         } catch {
+            guard selectedProfileID == id,
+                  selectedDatabase == targetDB,
+                  selectedRedisKey?.key == requestedKey
+            else { return }
             errorMessage = formatError(error)
         }
     }
@@ -200,52 +216,165 @@ extension AppState {
         return true
     }
 
-    func saveCurrentRedisString() async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
+    func isReadOnlyRedisCommand(_ raw: String) -> Bool {
+        let tokens = tokenizeRedisCommand(raw).map { $0.uppercased() }
+        guard let cmd = tokens.first, !cmd.isEmpty else { return true }
 
+        let singleReadCommands: Set<String> = [
+            "GET", "MGET", "STRLEN", "GETRANGE", "SUBSTR", "EXISTS", "TYPE",
+            "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "KEYS", "SCAN", "RANDOMKEY",
+            "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HSTRLEN", "HRANDFIELD", "HSCAN",
+            "LRANGE", "LLEN", "LINDEX", "LPOS",
+            "SMEMBERS", "SCARD", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SDIFF", "SINTER", "SINTERCARD", "SUNION", "SSCAN",
+            "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX",
+            "ZCARD", "ZCOUNT", "ZLEXCOUNT", "ZSCORE", "ZMSCORE", "ZRANK", "ZREVRANK", "ZRANDMEMBER", "ZSCAN",
+            "INFO", "DBSIZE", "PING", "ECHO", "TIME", "ROLE", "LASTSAVE",
+            "XLEN", "XRANGE", "XREVRANGE", "XPENDING",
+            "PFCOUNT", "GEOPOS", "GEODIST", "GEOHASH", "GEOSEARCH",
+            "BITCOUNT", "GETBIT", "BITPOS",
+            "JSON.GET", "JSON.MGET", "JSON.TYPE", "JSON.STRLEN", "JSON.ARRLEN", "JSON.OBJKEYS", "JSON.OBJLEN",
+            "SELECT"
+        ]
+        if singleReadCommands.contains(cmd) {
+            return true
+        }
+
+        let sub = tokens.count > 1 ? tokens[1] : ""
+        switch cmd {
+        case "CONFIG":
+            return sub == "GET"
+        case "CLIENT":
+            return ["LIST", "ID", "INFO", "GETNAME", "TRACKINGINFO"].contains(sub)
+        case "SLOWLOG":
+            return sub == "GET" || sub == "LEN"
+        case "MEMORY":
+            return ["USAGE", "STATS", "DOCTOR", "MALLOC-STATS"].contains(sub)
+        case "OBJECT":
+            return ["ENCODING", "FREQ", "IDLETIME", "REFCOUNT"].contains(sub)
+        case "XINFO":
+            return ["STREAM", "GROUPS", "CONSUMERS"].contains(sub)
+        case "CLUSTER":
+            return ["INFO", "NODES", "SLOTS", "SHARDS", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT", "MYID", "MYSHARDID"].contains(sub)
+        case "ACL":
+            if ["LIST", "WHOAMI", "USERS", "GETUSER", "CAT"].contains(sub) { return true }
+            if sub == "LOG" { return tokens.count < 3 || tokens[2] != "RESET" }
+            return false
+        case "COMMAND":
+            return sub.isEmpty || ["COUNT", "INFO", "DOCS", "LIST", "GETKEYS", "GETKEYSANDFLAGS"].contains(sub)
+        case "LATENCY":
+            return ["LATEST", "HISTORY", "DOCTOR", "GRAPH", "HISTOGRAM"].contains(sub)
+        case "MODULE":
+            return sub == "LIST"
+        case "FUNCTION":
+            return sub == "LIST" || sub == "STATS"
+        case "SCRIPT":
+            return sub == "EXISTS"
+        default:
+            return false
+        }
+    }
+
+    private func tokenizeRedisCommand(_ raw: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character? = nil
+        var escaping = false
+
+        for ch in raw {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if ch == "\\" && quote != "'" {
+                escaping = true
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                quote = ch
+                continue
+            }
+            if ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    func saveCurrentRedisString() async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        if redisValueDetail?.key == item.key && redisValueDetail?.isBinary == true {
+            errorMessage = "当前键包含二进制数据，暂不支持纯文本覆盖保存，避免破坏原始字节。"
+            statusMessage = "二进制键只读保护"
+            return
+        }
+        let dbIndex = currentRedisDBIndex
+        let valueToSave = redisValueText
         let ttlVal = Int64(redisTTLInput.trimmingCharacters(in: .whitespaces))
         let effectiveTTL: Int64? = (ttlVal ?? -1) > 0 ? ttlVal : nil
+
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
 
         do {
             try await backend.setRedisString(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 key: item.key,
-                value: redisValueText,
+                value: valueToSave,
                 ttl: effectiveTTL
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已保存键 \(item.key)"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func updateCurrentRedisTTL() async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         guard let ttl = Int64(redisTTLInput.trimmingCharacters(in: .whitespaces)) else {
             errorMessage = "TTL 必须为整数（-1 表示永不过期）"
             return
         }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             try await backend.setRedisTTL(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 key: item.key,
                 ttl: ttl
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 TTL：\(ttl < 0 ? "永不过期" : "\(ttl) 秒")"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
@@ -258,166 +387,192 @@ extension AppState {
         score: Double = 0,
         ttl: Int64?
     ) async {
-        guard let id = selectedProfileID, !key.isEmpty else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, !key.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             switch type.lowercased() {
             case "hash":
                 let f = field.isEmpty ? "field1" : field
-                try await backend.redisHashSet(connectionId: id, dbIndex: currentRedisDBIndex, key: key, field: f, value: value, ttl: ttl)
+                try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: key, field: f, value: value, ttl: ttl)
             case "list":
-                try await backend.redisListPush(connectionId: id, dbIndex: currentRedisDBIndex, key: key, value: value, ttl: ttl)
+                try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
             case "set":
-                try await backend.redisSetAdd(connectionId: id, dbIndex: currentRedisDBIndex, key: key, member: value, ttl: ttl)
+                try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: key, member: value, ttl: ttl)
             case "zset":
-                try await backend.redisZAdd(connectionId: id, dbIndex: currentRedisDBIndex, key: key, member: value, score: score, ttl: ttl)
+                try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: key, member: value, score: score, ttl: ttl)
             default:
-                try await backend.setRedisString(connectionId: id, dbIndex: currentRedisDBIndex, key: key, value: value, ttl: ttl)
+                try await backend.setRedisString(connectionId: id, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
             }
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已创建键 \(key)"
             await loadRedisKeys(reset: true)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             if let created = redisKeys.first(where: { $0.key == key }) {
                 await selectRedisKey(created)
             }
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func renameSelectedRedisKey(to newKey: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != item.key else { return }
+        let dbIndex = currentRedisDBIndex
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
-            try await backend.renameRedisKey(connectionId: id, dbIndex: currentRedisDBIndex, oldKey: item.key, newKey: trimmed)
+            try await backend.renameRedisKey(connectionId: id, dbIndex: dbIndex, oldKey: item.key, newKey: trimmed)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已重命名键：\(item.key) -> \(trimmed)"
             await loadRedisKeys(reset: true)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             if let renamed = redisKeys.first(where: { $0.key == trimmed }) {
                 await selectRedisKey(renamed)
             }
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func deleteSelectedRedisKey() async {
-        guard let id = selectedProfileID, let keyItem = selectedRedisKey else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let keyItem = selectedRedisKey else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
-            try await backend.deleteRedisKey(connectionId: id, dbIndex: currentRedisDBIndex, key: keyItem.key)
+            try await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: keyItem.key)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已删除键 \(keyItem.key)"
             await loadRedisKeys(reset: true)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func deleteRedisKeys(_ keys: [String]) async {
-        guard let id = selectedProfileID, !keys.isEmpty else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keys.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         var deleted = 0
         do {
             for key in keys {
-                try await backend.deleteRedisKey(connectionId: id, dbIndex: currentRedisDBIndex, key: key)
+                try await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key)
                 deleted += 1
             }
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已删除 \(deleted) 个键"
             await loadRedisKeys(reset: true)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func batchUpdateRedisTTL(keys: [String], ttl: Int64) async {
-        guard let id = selectedProfileID, !keys.isEmpty else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, !keys.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         var updated = 0
         do {
             for key in keys {
-                try await backend.setRedisTTL(connectionId: id, dbIndex: currentRedisDBIndex, key: key, ttl: ttl)
+                try await backend.setRedisTTL(connectionId: id, dbIndex: dbIndex, key: key, ttl: ttl)
                 updated += 1
             }
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已批量更新 \(updated) 个键的 TTL（\(ttl < 0 ? "永不过期" : "\(ttl) 秒")）"
             await loadRedisKeys(reset: true)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func loadRedisServerInfo() async {
-        guard let id = selectedProfileID else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let output = try await backend.executeRedisCommand(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 command: "INFO"
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             redisServerInfoRaw = output
             statusMessage = "已刷新 Redis 服务器信息"
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
             redisServerInfoRaw = "获取 INFO 失败：\(formatError(error))"
         }
     }
 
     func loadRedisSlowlog() async {
-        guard let id = selectedProfileID else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let output = try await backend.executeRedisCommand(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 command: "SLOWLOG GET 30"
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             redisSlowlogText = output
             statusMessage = "已获取慢日志"
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
             redisSlowlogText = "获取慢日志失败：\(formatError(error))"
         }
     }
 
     func flushCurrentRedisDB() async {
-        guard let id = selectedProfileID else { return }
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        isBusy = true
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
-            try await backend.flushRedisDB(connectionId: id, dbIndex: currentRedisDBIndex)
-            statusMessage = "已清空 \(selectedDatabase ?? "db0")"
+            try await backend.flushRedisDB(connectionId: id, dbIndex: dbIndex)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已清空 \(targetDB)"
             await loadRedisKeys(reset: true)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
@@ -425,135 +580,182 @@ extension AppState {
     // MARK: - Hash / List / Set / ZSet 结构化操作
 
     func setRedisHashField(field: String, value: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey, !field.isEmpty else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey, !field.isEmpty else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisHashSet(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, field: field, value: value, ttl: nil)
+            try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: item.key, field: field, value: value, ttl: nil)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 Hash 字段 \(field)"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func deleteRedisHashField(field: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisHashDel(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, field: field)
+            try await backend.redisHashDel(connectionId: id, dbIndex: dbIndex, key: item.key, field: field)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已删除 Hash 字段 \(field)"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func pushRedisListItem(value: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisListPush(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, value: value, ttl: nil)
+            try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: item.key, value: value, ttl: nil)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已追加 List 元素"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func updateRedisListItem(index: Int64, value: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisListSet(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, index: index, value: value)
+            try await backend.redisListSet(connectionId: id, dbIndex: dbIndex, key: item.key, index: index, value: value)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 List[\(index)]"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func removeRedisListItem(index: Int64) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisListRemove(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, index: index)
+            try await backend.redisListRemove(connectionId: id, dbIndex: dbIndex, key: item.key, index: index)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 List[\(index)]"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func addRedisSetMember(member: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisSetAdd(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, member: member, ttl: nil)
+            try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: item.key, member: member, ttl: nil)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已添加 Set 成员"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func removeRedisSetMember(member: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisSetRemove(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, member: member)
+            try await backend.redisSetRemove(connectionId: id, dbIndex: dbIndex, key: item.key, member: member)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 Set 成员"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func addRedisZSetMember(member: String, score: Double) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisZAdd(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, member: member, score: score, ttl: nil)
+            try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: item.key, member: member, score: score, ttl: nil)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 ZSet 成员"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func removeRedisZSetMember(member: String) async {
-        guard let id = selectedProfileID, let item = selectedRedisKey else { return }
-        isBusy = true
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
         do {
-            try await backend.redisZRem(connectionId: id, dbIndex: currentRedisDBIndex, key: item.key, member: member)
+            try await backend.redisZRem(connectionId: id, dbIndex: dbIndex, key: item.key, member: member)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 ZSet 成员"
             await selectRedisKey(item)
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
         }
     }
 
     func runRedisCLI() async {
         guard let id = selectedProfileID else { return }
+        let targetDB = selectedDatabase
+        let dbIndex = currentRedisDBIndex
         let cmd = redisCLIInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty else { return }
+
+        if isReadOnlyConnection(id) && !isReadOnlyRedisCommand(cmd) {
+            let roMsg = "只读模式已拦截非只读 Redis 命令：\(cmd)"
+            let entry = "redis> \(cmd)\n(blocked) \(roMsg)"
+            redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"
+            errorMessage = roMsg
+            statusMessage = "只读模式已拦截"
+            return
+        }
 
         if redisCLIHistory.last != cmd {
             redisCLIHistory.append(cmd)
@@ -562,21 +764,23 @@ extension AppState {
             }
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let output = try await backend.executeRedisCommand(
                 connectionId: id,
-                dbIndex: currentRedisDBIndex,
+                dbIndex: dbIndex,
                 command: cmd
             )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             let entry = "redis> \(cmd)\n\(output)"
             redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"
             redisCLIInput = ""
             statusMessage = "Redis 命令已执行"
         } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             let errText = formatError(error)
             let entry = "redis> \(cmd)\n(error) \(errText)"
             redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"

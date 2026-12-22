@@ -39,11 +39,74 @@ struct ContentView: View {
     @State private var dropTargetGroupID: String? = nil
     @State private var cellDetailRequest: CellDetailRequest? = nil
     @State private var resultSearchText: String = ""
+    @State private var filteredGridCache: FilteredGridCache? = nil
     @State private var selectedGridRows: [Int] = []
     @State private var selectedGridCol: Int? = nil
     @State private var explainPlanRequest: ExplainPlanRequest? = nil
     @State private var renameTableTarget: RenameTableTarget? = nil
     @State private var renameTableInput: String = ""
+
+    private struct FilteredGridCache {
+        let sourceResultID: UUID
+        let query: String
+        let displayResult: QueryResultSet
+        let sourceRowIndices: [Int]
+    }
+
+    private var activeDisplayResult: QueryResultSet? {
+        guard let result = appState.queryResult else { return nil }
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return result }
+        if let cache = filteredGridCache, cache.sourceResultID == result.id, cache.query == q {
+            return cache.displayResult
+        }
+        return result
+    }
+
+    private func sourceRowIndex(forDisplayRow displayRow: Int) -> Int {
+        guard let result = appState.queryResult else { return displayRow }
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty,
+              let cache = filteredGridCache,
+              cache.sourceResultID == result.id,
+              cache.query == q,
+              displayRow >= 0, displayRow < cache.sourceRowIndices.count
+        else { return displayRow }
+        return cache.sourceRowIndices[displayRow]
+    }
+
+    private func refreshFilteredGridCache() {
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let result = appState.queryResult else {
+            filteredGridCache = nil
+            return
+        }
+        if let existing = filteredGridCache, existing.sourceResultID == result.id, existing.query == q {
+            return
+        }
+        let lower = q.lowercased()
+        var matchedRows: [[String?]] = []
+        var sourceIndices: [Int] = []
+        for (idx, row) in result.rows.enumerated() {
+            if row.contains(where: { $0?.lowercased().contains(lower) == true }) {
+                matchedRows.append(row)
+                sourceIndices.append(idx)
+            }
+        }
+        let display = QueryResultSet(
+            columns: result.columns,
+            columnTypes: result.columnTypes,
+            rows: matchedRows,
+            affectedRows: result.affectedRows,
+            executionTimeMs: result.executionTimeMs
+        )
+        filteredGridCache = FilteredGridCache(
+            sourceResultID: result.id,
+            query: q,
+            displayResult: display,
+            sourceRowIndices: sourceIndices
+        )
+    }
 
     private var windowTitle: String {
         appState.activeProfile?.name ?? "DBX Native"
@@ -88,14 +151,14 @@ struct ContentView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 if appState.activeProfile?.engine.isSQL == true {
                     Button {
-                        let override = editorController.hasSelection ? editorController.selectedText : nil
+                        let override = (appState.activeTab?.tableName == nil && editorController.hasSelection) ? editorController.selectedText : nil
                         Task { await appState.runCurrentSQL(overrideSQL: override) }
                     } label: {
-                        Label(editorController.hasSelection ? "执行选中" : "执行", systemImage: "play.fill")
+                        Label((appState.activeTab?.tableName == nil && editorController.hasSelection) ? "执行选中" : "执行", systemImage: "play.fill")
                     }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(appState.isBusy || appState.activeTab == nil)
-                    .help(editorController.hasSelection ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
+                    .disabled(appState.isBusy || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+                    .help((appState.activeTab?.tableName == nil && editorController.hasSelection) ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
 
                     Button {
                         showExportPopover.toggle()
@@ -208,7 +271,9 @@ struct ContentView: View {
         .sheet(isPresented: $appState.showQuickSwitcher) {
             QuickSwitcherSheet(appState: appState) {
                 if let active = appState.activeProfile {
-                    appState.processMonitorConnection = active
+                    DispatchQueue.main.async {
+                        appState.processMonitorConnection = active
+                    }
                 }
             }
         }
@@ -304,6 +369,30 @@ struct ContentView: View {
             }
         } message: {
             Text(appState.dangerousSQLReason ?? "该 SQL 语句可能会修改或删除大量数据，确认继续执行吗？")
+        }
+        .alert(
+            appState.pendingSSHHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
+            isPresented: Binding(
+                get: { appState.pendingSSHHostKeyPrompt != nil },
+                set: { if !$0 { appState.cancelPendingSSHHostKey() } }
+            ),
+            presenting: appState.pendingSSHHostKeyPrompt
+        ) { prompt in
+            Button("取消", role: .cancel) {
+                appState.cancelPendingSSHHostKey()
+            }
+            Button(
+                prompt.isChanged ? "更新指纹并继续" : "信任并继续",
+                role: prompt.isChanged ? .destructive : nil
+            ) {
+                Task { await appState.confirmPendingSSHHostKey() }
+            }
+        } message: { prompt in
+            if let prev = prompt.previousFingerprint {
+                Text("警告：服务器 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(prompt.fingerprint)")
+            } else {
+                Text("首次连接 SSH 主机 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）。\nSHA-256 指纹：\(prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
+            }
         }
     }
 
@@ -1478,8 +1567,18 @@ struct ContentView: View {
             if appState.showingObjectBrowser {
                 ObjectBrowserView(appState: appState)
             } else if let designerID = appState.activeDesignerID,
-                      let dIdx = appState.designerTabs.firstIndex(where: { $0.id == designerID }) {
-                TableDesignerView(appState: appState, draft: $appState.designerTabs[dIdx])
+                      let currentDraft = appState.designerTabs.first(where: { $0.id == designerID }) {
+                let safeDraftBinding = Binding<TableDesignerDraft>(
+                    get: {
+                        appState.designerTabs.first(where: { $0.id == designerID }) ?? currentDraft
+                    },
+                    set: { newValue in
+                        if let idx = appState.designerTabs.firstIndex(where: { $0.id == designerID }) {
+                            appState.designerTabs[idx] = newValue
+                        }
+                    }
+                )
+                TableDesignerView(appState: appState, draft: safeDraftBinding)
             } else if let tab = appState.activeTab {
                 if tab.tableName != nil {
                     tableModeStrip(tab: tab)
@@ -1563,6 +1662,23 @@ struct ContentView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .onChange(of: appState.activeTabID) { _, _ in
+            resultSearchText = ""
+            selectedGridRows = []
+            selectedGridCol = nil
+            filteredGridCache = nil
+            refreshFilteredGridCache()
+        }
+        .onChange(of: resultSearchText) { _, _ in
+            selectedGridRows = []
+            selectedGridCol = nil
+            refreshFilteredGridCache()
+        }
+        .onChange(of: appState.queryResult?.id) { _, _ in
+            selectedGridRows = []
+            selectedGridCol = nil
+            refreshFilteredGridCache()
         }
     }
 
@@ -1943,17 +2059,17 @@ struct ContentView: View {
                         executionLogsView(tab: tab)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let result = appState.queryResult {
+                } else if let displayResult = activeDisplayResult {
                     let isFiltering = !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let displayResult = filteredResultSet(from: result, query: resultSearchText)
                     VStack(spacing: 0) {
-                        resultHeaderBar(tab: tab, currentResult: result)
+                        resultHeaderBar(tab: tab, currentResult: displayResult)
                         Divider()
 
                         VirtualizedDataGrid(
                             result: displayResult,
                             pendingEdits: isFiltering ? [:] : appState.pendingEdits,
                             isEditable: appState.canEditCurrentGrid && !isFiltering,
+                            isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             tableName: tab.tableName,
                             sortColumn: tab.sortColumn,
                             sortAscending: tab.sortAscending,
@@ -1962,17 +2078,17 @@ struct ContentView: View {
                                 appState.recordCellEdit(row: row, col: col, newValue: newValue)
                             },
                             onDeleteRows: { rows in
-                                Task { await appState.deleteRows(at: rows) }
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                Task { await appState.deleteRows(at: mapped) }
                             },
                             onGenerateSQL: { kind, rowIndices in
                                 let selectedRows: [[String?]] = rowIndices.compactMap { rowIdx in
                                     guard rowIdx >= 0, rowIdx < displayResult.rows.count else { return nil }
                                     return (0..<displayResult.columns.count).map { colIdx in
-                                        if !isFiltering {
-                                            let coord = CellCoordinate(row: rowIdx, col: colIdx)
-                                            if appState.pendingEdits.keys.contains(coord) {
-                                                return appState.pendingEdits[coord] ?? nil
-                                            }
+                                        let srcRow = sourceRowIndex(forDisplayRow: rowIdx)
+                                        let coord = CellCoordinate(row: srcRow, col: colIdx)
+                                        if appState.pendingEdits.keys.contains(coord) {
+                                            return appState.pendingEdits[coord] ?? nil
                                         }
                                         return colIdx < displayResult.rows[rowIdx].count ? displayResult.rows[rowIdx][colIdx] : nil
                                     }
@@ -1996,7 +2112,7 @@ struct ContentView: View {
                             } : nil,
                             onInspectCell: { row, col, colName, colType, value in
                                 cellDetailRequest = CellDetailRequest(
-                                    rowIndex: row,
+                                    rowIndex: sourceRowIndex(forDisplayRow: row),
                                     colIndex: col,
                                     columnName: colName,
                                     columnType: colType,
@@ -2078,23 +2194,6 @@ struct ContentView: View {
             }
             .padding(14)
         }
-    }
-
-    private func filteredResultSet(from result: QueryResultSet, query: String) -> QueryResultSet {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return result }
-        let matched = result.rows.filter { row in
-            row.contains { cell in
-                cell?.lowercased().contains(q) == true
-            }
-        }
-        return QueryResultSet(
-            columns: result.columns,
-            columnTypes: result.columnTypes,
-            rows: matched,
-            affectedRows: result.affectedRows,
-            executionTimeMs: result.executionTimeMs
-        )
     }
 
     private func selectionStatsText(result: QueryResultSet) -> String? {
@@ -2653,13 +2752,16 @@ struct ContentView: View {
 
     @ViewBuilder
     private var inspectorRowDetailView: some View {
-        if let result = appState.queryResult,
+        if let result = activeDisplayResult,
            let rowIdx = appState.selectedRowIndex,
-           rowIdx < result.rows.count {
+           rowIdx >= 0, rowIdx < result.rows.count {
+            let srcRow = sourceRowIndex(forDisplayRow: rowIdx)
             List {
-                Section("第 #\(rowIdx + 1) 行（共 \(result.columns.count) 列）") {
+                Section("第 #\(srcRow + 1) 行（共 \(result.columns.count) 列）") {
                     ForEach(Array(result.columns.enumerated()), id: \.offset) { idx, colName in
-                        let rawVal = idx < result.rows[rowIdx].count ? result.rows[rowIdx][idx] : nil
+                        let coord = CellCoordinate(row: srcRow, col: idx)
+                        let baseVal = idx < result.rows[rowIdx].count ? result.rows[rowIdx][idx] : nil
+                        let rawVal = appState.pendingEdits.keys.contains(coord) ? (appState.pendingEdits[coord] ?? nil) : baseVal
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(colName)

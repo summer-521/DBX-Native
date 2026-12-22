@@ -3,13 +3,15 @@ mod ssh_tunnel;
 use dbx_driver_mysql::mysql as mysql_driver;
 use dbx_driver_postgres as pg_driver;
 use dbx_driver_redis as redis_driver;
-use dbx_sql_core::{sql as sql_core, sql_risk};
+use dbx_driver_support::execution;
+use dbx_sql_core::{query_execution_sql, sql as sql_core, sql_risk};
 use dbx_types::models::connection::DatabaseType;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 uniffi::setup_scaffolding!();
 
@@ -23,6 +25,15 @@ pub enum DbxError {
     Unsupported { message: String },
     #[error("Not connected: {connection_id}")]
     NotConnected { connection_id: String },
+    #[error("SSH host key verification required for {host}:{port} ({fingerprint})")]
+    SshHostKeyUntrusted {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        public_key_openssh: String,
+        previous_fingerprint: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -143,6 +154,8 @@ pub struct NativeRedisValueDetail {
     pub ttl: i64,
     pub value_text: String,
     pub entries: Vec<NativeRedisEntry>,
+    pub is_binary: bool,
+    pub raw_base64: Option<String>,
 }
 
 enum ActivePool {
@@ -150,6 +163,7 @@ enum ActivePool {
     PostgreSql {
         default_db: String,
         pools: RwLock<HashMap<String, deadpool_postgres::Pool>>,
+        init_lock: tokio::sync::Mutex<()>,
     },
     Redis(tokio::sync::Mutex<redis::aio::MultiplexedConnection>),
 }
@@ -165,10 +179,96 @@ struct ActiveConnectionEntry {
 #[derive(uniffi::Object)]
 pub struct DbxNativeEngine {
     pools: RwLock<HashMap<String, Arc<ActiveConnectionEntry>>>,
+    active_queries: std::sync::Mutex<HashMap<String, (String, CancellationToken)>>,
+}
+
+struct CleanupGuard<T, F: FnOnce(T)> {
+    value: Option<T>,
+    on_drop: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> CleanupGuard<T, F> {
+    fn new(value: T, on_drop: F) -> Self {
+        Self {
+            value: Some(value),
+            on_drop: Some(on_drop),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut T> {
+        self.value.as_mut()
+    }
+
+    fn as_ref(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    fn disarm(mut self) -> Option<T> {
+        self.on_drop = None;
+        self.value.take()
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for CleanupGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(value), Some(on_drop)) = (self.value.take(), self.on_drop.take()) {
+            on_drop(value);
+        }
+    }
+}
+
+struct ActiveQueryGuard<'a> {
+    map: &'a std::sync::Mutex<HashMap<String, (String, CancellationToken)>>,
+    query_id: String,
+    token: CancellationToken,
+    completed: bool,
+}
+
+impl<'a> Drop for ActiveQueryGuard<'a> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.token.cancel();
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.query_id);
+        }
+    }
+}
+
+async fn close_connection_entry(entry: Arc<ActiveConnectionEntry>) {
+    if let ActivePool::PostgreSql { pools, .. } = &entry.pool {
+        let guard = pools.read().await;
+        for pool in guard.values() {
+            pool.close();
+        }
+    }
+    if let Ok(owned) = Arc::try_unwrap(entry) {
+        if let ActivePool::MySql(pool) = owned.pool {
+            let _ = tokio::time::timeout(Duration::from_secs(3), pool.disconnect()).await;
+        }
+    }
 }
 
 fn encode_uri_component(input: &str) -> String {
     utf8_percent_encode(input, NON_ALPHANUMERIC).to_string()
+}
+
+fn format_url_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_redis_db_index(raw: Option<&str>) -> u32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let lower = s.to_ascii_lowercase();
+    let numeric = lower.strip_prefix("db").unwrap_or(lower.as_str());
+    numeric.parse::<u32>().unwrap_or(0)
 }
 
 fn build_connection_url(
@@ -179,25 +279,32 @@ fn build_connection_url(
 ) -> String {
     let user = encode_uri_component(&config.username);
     let pass = encode_uri_component(&config.password);
+    let host = format_url_host(effective_host);
     let raw_db = database_override
-        .or(config.database.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     let db = raw_db.map(encode_uri_component).unwrap_or_default();
 
     match config.engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
             let tls_query = if config.use_tls { "?ssl-mode=required" } else { "" };
             if db.is_empty() {
-                format!("mysql://{user}:{pass}@{effective_host}:{effective_port}{tls_query}")
+                format!("mysql://{user}:{pass}@{host}:{effective_port}{tls_query}")
             } else {
-                format!("mysql://{user}:{pass}@{effective_host}:{effective_port}/{db}{tls_query}")
+                format!("mysql://{user}:{pass}@{host}:{effective_port}/{db}{tls_query}")
             }
         }
         NativeEngineKind::PostgreSql => {
             let target_db = if db.is_empty() { "postgres".to_string() } else { db };
             let ssl = if config.use_tls { "?sslmode=require" } else { "?sslmode=prefer" };
-            format!("postgres://{user}:{pass}@{effective_host}:{effective_port}/{target_db}{ssl}")
+            format!("postgres://{user}:{pass}@{host}:{effective_port}/{target_db}{ssl}")
         }
         NativeEngineKind::Redis => {
             let scheme = if config.use_tls { "rediss" } else { "redis" };
@@ -207,8 +314,8 @@ fn build_connection_url(
                 (false, true) => format!("{user}@"),
                 (false, false) => format!("{user}:{pass}@"),
             };
-            let db_num = raw_db.unwrap_or("0");
-            format!("{scheme}://{auth}{effective_host}:{effective_port}/{db_num}")
+            let db_num = parse_redis_db_index(raw_db);
+            format!("{scheme}://{auth}{host}:{effective_port}/{db_num}")
         }
     }
 }
@@ -228,7 +335,24 @@ async fn resolve_endpoint(
             target_port: config.port,
         })
         .await
-        .map_err(|e| DbxError::Connection { message: e })?;
+        .map_err(|e| match e {
+            ssh_tunnel::SshTunnelError::HostKeyUntrusted {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                public_key_openssh,
+                previous_fingerprint,
+            } => DbxError::SshHostKeyUntrusted {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                public_key_openssh,
+                previous_fingerprint,
+            },
+            ssh_tunnel::SshTunnelError::Connection(message) => DbxError::Connection { message },
+        })?;
         let local_port = tunnel.local_port;
         Ok(("127.0.0.1".to_string(), local_port, Some(tunnel)))
     } else {
@@ -246,6 +370,16 @@ fn json_cell_to_display(val: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn json_cell_into_display(val: serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
 fn json_cell_to_i64(val: &serde_json::Value) -> Option<i64> {
     match val {
         serde_json::Value::Number(n) => n
@@ -257,21 +391,35 @@ fn json_cell_to_i64(val: &serde_json::Value) -> Option<i64> {
     }
 }
 
-fn escape_sql_str(input: &str) -> String {
-    input.replace('\'', "''")
+fn escape_mysql_str(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('\0', "\\0")
+        .replace('\'', "''")
+}
+
+fn escape_pg_str(input: &str) -> String {
+    input.replace('\0', "").replace('\'', "''")
 }
 
 fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn decode_redis_blob(blob: &redis_driver::RedisBlob) -> String {
+fn decode_redis_blob_with_flag(blob: &redis_driver::RedisBlob) -> (String, bool) {
     use base64::Engine;
     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&blob.raw_base64) {
-        String::from_utf8(bytes).unwrap_or_else(|_| blob.raw_base64.clone())
+        match String::from_utf8(bytes) {
+            Ok(s) => (s, false),
+            Err(_) => (blob.raw_base64.clone(), true),
+        }
     } else {
-        blob.raw_base64.clone()
+        (blob.raw_base64.clone(), true)
     }
+}
+
+fn decode_redis_blob(blob: &redis_driver::RedisBlob) -> String {
+    decode_redis_blob_with_flag(blob).0
 }
 
 fn to_dbx_database_type(engine: NativeEngineKind) -> DatabaseType {
@@ -282,25 +430,36 @@ fn to_dbx_database_type(engine: NativeEngineKind) -> DatabaseType {
     }
 }
 
-fn leading_keyword_upper(stmt: &str) -> String {
+fn strip_leading_sql_comments<'a>(stmt: &'a str, allow_hash_comment: bool) -> &'a str {
     let mut rest = stmt.trim_start();
     loop {
         if rest.starts_with("--") {
             if let Some(pos) = rest.find('\n') {
                 rest = rest[pos + 1..].trim_start();
             } else {
-                return String::new();
+                return "";
+            }
+        } else if allow_hash_comment && rest.starts_with('#') {
+            if let Some(pos) = rest.find('\n') {
+                rest = rest[pos + 1..].trim_start();
+            } else {
+                return "";
             }
         } else if rest.starts_with("/*") {
             if let Some(pos) = rest.find("*/") {
                 rest = rest[pos + 2..].trim_start();
             } else {
-                return String::new();
+                return "";
             }
         } else {
             break;
         }
     }
+    rest
+}
+
+fn leading_keyword_upper(stmt: &str) -> String {
+    let rest = strip_leading_sql_comments(stmt, true);
     rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or("")
@@ -316,6 +475,24 @@ pub fn split_sql_statements(engine: NativeEngineKind, sql: String) -> Vec<String
         return vec![];
     }
     sql_core::split_sql_statements_for_database(&sql, to_dbx_database_type(engine))
+}
+
+#[uniffi::export]
+pub fn is_write_sql(engine: NativeEngineKind, sql: String) -> bool {
+    if matches!(engine, NativeEngineKind::Redis) {
+        return false;
+    }
+    let allow_hash = matches!(engine, NativeEngineKind::MySql | NativeEngineKind::MariaDb);
+    let normalized = strip_leading_sql_comments(&sql, allow_hash).trim();
+    if normalized.is_empty() {
+        return false;
+    }
+    let db_type = to_dbx_database_type(engine);
+    let classify_write = match sql_risk::classify_sql_risk_for_database(normalized, db_type) {
+        Ok(sql_risk::SqlRisk::ReadOnly) => false,
+        Ok(_) | Err(_) => true,
+    };
+    classify_write || query_execution_sql::is_write_sql_for_database(normalized, db_type)
 }
 
 #[uniffi::export]
@@ -385,7 +562,12 @@ impl DbxNativeEngine {
         entry: &ActiveConnectionEntry,
         database: Option<&str>,
     ) -> Result<deadpool_postgres::Pool, DbxError> {
-        let ActivePool::PostgreSql { default_db, pools } = &entry.pool else {
+        let ActivePool::PostgreSql {
+            default_db,
+            pools,
+            init_lock,
+        } = &entry.pool
+        else {
             return Err(DbxError::Unsupported {
                 message: "Expected PostgreSQL connection".into(),
             });
@@ -396,11 +578,13 @@ impl DbxNativeEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_db.as_str());
 
-        {
-            let guard = pools.read().await;
-            if let Some(pool) = guard.get(target_db) {
-                return Ok(pool.clone());
-            }
+        if let Some(pool) = pools.read().await.get(target_db).cloned() {
+            return Ok(pool);
+        }
+
+        let _init_guard = init_lock.lock().await;
+        if let Some(pool) = pools.read().await.get(target_db).cloned() {
+            return Ok(pool);
         }
 
         let url = build_connection_url(
@@ -413,9 +597,220 @@ impl DbxNativeEngine {
             .await
             .map_err(|e| DbxError::Connection { message: e })?;
 
-        let mut guard = pools.write().await;
-        let pool = guard.entry(target_db.to_string()).or_insert(new_pool).clone();
-        Ok(pool)
+        pools
+            .write()
+            .await
+            .insert(target_db.to_string(), new_pool.clone());
+        Ok(new_pool)
+    }
+
+    fn cancel_queries_for_connection(&self, connection_id: &str) {
+        if let Ok(guard) = self.active_queries.lock() {
+            for (conn_id, token) in guard.values() {
+                if conn_id == connection_id {
+                    token.cancel();
+                }
+            }
+        }
+    }
+
+    async fn execute_sql_inner(
+        &self,
+        connection_id: &str,
+        sql: String,
+        database: Option<String>,
+        schema: Option<String>,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<NativeQueryResult, DbxError> {
+        let entry = self.get_entry(connection_id).await?;
+
+        let result = match &entry.pool {
+            ActivePool::MySql(p) => {
+                let effective_db = database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        entry
+                            .config
+                            .database
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+
+                let conn = mysql_driver::get_conn_with_health_check_with_cancel(
+                    p,
+                    p.checkout_timeout(),
+                    Duration::from_secs(3),
+                    cancel_token.as_ref(),
+                )
+                .await
+                .map_err(|e| DbxError::Connection { message: e })?;
+
+                let conn_id = conn.id();
+                let opts = conn.opts().clone();
+                let rt_handle = tokio::runtime::Handle::current();
+                let mut guard = CleanupGuard::new(conn, move |conn| {
+                    rt_handle.spawn(async move {
+                        let _ = mysql_driver::kill_query_with_opts(
+                            opts,
+                            conn_id,
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                    });
+                });
+
+                if let Some(db) = effective_db {
+                    let Some(conn) = guard.as_mut() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing MySQL connection".into(),
+                        });
+                    };
+                    if let Err(e) = mysql_driver::select_session_database(conn, db).await {
+                        if let Some(conn) = guard.disarm() {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(3), conn.disconnect())
+                                    .await;
+                        }
+                        return Err(DbxError::Query { message: e });
+                    }
+                }
+
+                let query_res = {
+                    let Some(conn) = guard.as_mut() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing MySQL connection".into(),
+                        });
+                    };
+                    if let Some(ref token) = cancel_token {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => None,
+                            res = mysql_driver::execute_query_on_conn_with_max_rows(
+                                conn,
+                                &sql,
+                                false,
+                                Some(10_000),
+                                mysql_driver::MySqlQueryDialect::default(),
+                            ) => Some(res),
+                        }
+                    } else {
+                        Some(
+                            mysql_driver::execute_query_on_conn_with_max_rows(
+                                conn,
+                                &sql,
+                                false,
+                                Some(10_000),
+                                mysql_driver::MySqlQueryDialect::default(),
+                            )
+                            .await,
+                        )
+                    }
+                };
+
+                match query_res {
+                    Some(Ok(res)) => {
+                        let _ = guard.disarm();
+                        res
+                    }
+                    Some(Err(e)) => {
+                        let _ = guard.disarm();
+                        return Err(DbxError::Query { message: e });
+                    }
+                    None => {
+                        let kill_opts = guard.as_ref().map(|c| c.opts().clone());
+                        let kill_conn_id = guard.as_ref().map(|c| c.id());
+                        if let Some(conn) = guard.disarm() {
+                            if let (Some(opts), Some(cid)) = (kill_opts, kill_conn_id) {
+                                let _ = mysql_driver::kill_query_with_opts(
+                                    opts,
+                                    cid,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                            }
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(3), conn.disconnect())
+                                    .await;
+                        }
+                        return Err(DbxError::Query {
+                            message: execution::QUERY_CANCELED.to_string(),
+                        });
+                    }
+                }
+            }
+            ActivePool::PostgreSql { default_db, .. } => {
+                let target_db = database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_db.as_str());
+                let p = Self::get_pg_pool(&entry, Some(target_db)).await?;
+                let url = build_connection_url(
+                    &entry.config,
+                    &entry.effective_host,
+                    entry.effective_port,
+                    Some(target_db),
+                );
+                let cancel_context = pg_driver::build_postgres_cancel_context(&url);
+                let budget = execution::DbOperationBudget {
+                    checkout_timeout: Duration::from_secs(10),
+                    connect_timeout: Duration::from_secs(10),
+                    recycle_timeout: Duration::from_secs(10),
+                    query_timeout: None,
+                    cancel_timeout: Duration::from_secs(5),
+                    cleanup_timeout: Duration::from_secs(3),
+                };
+
+                if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    pg_driver::execute_query_with_schema_and_max_rows_and_cancel(
+                        &p,
+                        Some(DatabaseType::Postgres),
+                        s,
+                        &sql,
+                        Some(10_000),
+                        cancel_token,
+                        budget,
+                        cancel_context,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+                } else {
+                    pg_driver::execute_query_with_max_rows_and_cancel(
+                        &p,
+                        &sql,
+                        Some(10_000),
+                        cancel_token,
+                        budget,
+                        cancel_context,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+                }
+            }
+            ActivePool::Redis(_) => {
+                return Err(DbxError::Unsupported {
+                    message: "Use redis_execute_command for Redis connections".into(),
+                })
+            }
+        };
+
+        Ok(NativeQueryResult {
+            columns: result.columns,
+            column_types: result.column_types,
+            rows_json: result
+                .rows
+                .into_iter()
+                .map(|r| r.into_iter().map(json_cell_into_display).collect())
+                .collect(),
+            affected_rows: result.affected_rows,
+            execution_time_ms: result.execution_time_ms as u64,
+        })
     }
 }
 
@@ -425,6 +820,7 @@ impl DbxNativeEngine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             pools: RwLock::new(HashMap::new()),
+            active_queries: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -456,6 +852,7 @@ impl DbxNativeEngine {
                 ActivePool::PostgreSql {
                     default_db,
                     pools: RwLock::new(map),
+                    init_lock: tokio::sync::Mutex::new(()),
                 }
             }
             NativeEngineKind::Redis => {
@@ -474,12 +871,20 @@ impl DbxNativeEngine {
             _tunnel: tunnel,
         });
 
-        self.pools.write().await.insert(config.id.clone(), entry);
+        let previous = self.pools.write().await.insert(config.id.clone(), entry);
+        if let Some(prev) = previous {
+            self.cancel_queries_for_connection(&config.id);
+            close_connection_entry(prev).await;
+        }
         Ok(format!("Connected to {}", config.name))
     }
 
     pub async fn disconnect(&self, connection_id: String) {
-        self.pools.write().await.remove(&connection_id);
+        self.cancel_queries_for_connection(&connection_id);
+        let removed = self.pools.write().await.remove(&connection_id);
+        if let Some(entry) = removed {
+            close_connection_entry(entry).await;
+        }
     }
 
     pub async fn test_connection(&self, config: NativeConnectionConfig) -> Result<String, DbxError> {
@@ -488,21 +893,21 @@ impl DbxNativeEngine {
         let timeout = Duration::from_secs(8);
         match config.engine {
             NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
-                let pool = mysql_driver::connect(&url, timeout)
+                let pool = mysql_driver::connect_with_ca_cert_and_pool_limit(&url, None, timeout, 1)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
-                let dbs = mysql_driver::list_databases(&pool)
-                    .await
-                    .map_err(|e| DbxError::Connection { message: e })?;
+                let res = mysql_driver::list_databases(&pool).await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), pool.disconnect()).await;
+                let dbs = res.map_err(|e| DbxError::Connection { message: e })?;
                 Ok(format!("OK ({} databases)", dbs.len()))
             }
             NativeEngineKind::PostgreSql => {
-                let pool = pg_driver::connect(&url, timeout)
+                let pool = pg_driver::connect_with_max_connections(&url, timeout, 1)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
-                let dbs = pg_driver::list_databases(&pool)
-                    .await
-                    .map_err(|e| DbxError::Connection { message: e })?;
+                let res = pg_driver::list_databases(&pool).await;
+                pool.close();
+                let dbs = res.map_err(|e| DbxError::Connection { message: e })?;
                 Ok(format!("OK ({} databases)", dbs.len()))
             }
             NativeEngineKind::Redis => {
@@ -630,7 +1035,7 @@ impl DbxNativeEngine {
 
         match &entry.pool {
             ActivePool::MySql(p) => {
-                let db_esc = escape_sql_str(&database);
+                let db_esc = escape_mysql_str(&database);
                 // 1. Tables & Views
                 let tables_sql = format!(
                     "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, TABLE_COMMENT, \
@@ -642,30 +1047,31 @@ impl DbxNativeEngine {
                      WHERE TABLE_SCHEMA = '{db_esc}' \
                      ORDER BY TABLE_NAME"
                 );
-                if let Ok(res) = mysql_driver::execute_query(p, &tables_sql, false).await {
-                    for row in &res.rows {
-                        let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let raw_type = row
-                            .get(1)
-                            .and_then(json_cell_to_display)
-                            .unwrap_or_default()
-                            .to_uppercase();
-                        let obj_type = if raw_type.contains("VIEW") { "VIEW" } else { "TABLE" }.to_string();
-                        objects.push(NativeDatabaseObject {
-                            name,
-                            object_type: obj_type,
-                            engine: row.get(2).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                            row_count: row.get(3).and_then(json_cell_to_i64),
-                            comment: row.get(4).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                            size_bytes: row.get(5).and_then(json_cell_to_i64),
-                            created_at: row.get(6).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                            updated_at: row.get(7).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                            collation: row.get(8).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                        });
+                let res = mysql_driver::execute_query(p, &tables_sql, false)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                for row in &res.rows {
+                    let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
                     }
+                    let raw_type = row
+                        .get(1)
+                        .and_then(json_cell_to_display)
+                        .unwrap_or_default()
+                        .to_uppercase();
+                    let obj_type = if raw_type.contains("VIEW") { "VIEW" } else { "TABLE" }.to_string();
+                    objects.push(NativeDatabaseObject {
+                        name,
+                        object_type: obj_type,
+                        engine: row.get(2).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                        row_count: row.get(3).and_then(json_cell_to_i64),
+                        comment: row.get(4).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                        size_bytes: row.get(5).and_then(json_cell_to_i64),
+                        created_at: row.get(6).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                        updated_at: row.get(7).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                        collation: row.get(8).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                    });
                 }
 
                 // 2. Procedures & Functions
@@ -768,63 +1174,89 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let schema_esc = escape_sql_str(target_schema);
+                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
 
                 // 1. Tables & Views
-                let tables_sql = format!(
-                    "SELECT c.relname, c.relkind::text, \
+                let tables_sql = "SELECT c.relname::text, c.relkind::text, \
                      CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END AS row_count, \
-                     obj_description(c.oid, 'pg_class') AS comment, \
-                     pg_total_relation_size(c.oid) AS size_bytes \
+                     obj_description(c.oid, 'pg_class')::text AS comment, \
+                     pg_total_relation_size(c.oid)::bigint AS size_bytes \
                      FROM pg_class c \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = '{schema_esc}' AND c.relkind IN ('r', 'p', 'v', 'm') \
-                     ORDER BY c.relname"
-                );
-                if let Ok(res) = pg_driver::execute_query(&p, &tables_sql).await {
-                    for row in &res.rows {
-                        let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let relkind = row.get(1).and_then(json_cell_to_display).unwrap_or_default();
-                        let obj_type = if relkind == "v" || relkind == "m" { "VIEW" } else { "TABLE" }.to_string();
-                        objects.push(NativeDatabaseObject {
-                            name,
-                            object_type: obj_type,
-                            engine: Some("PostgreSQL".to_string()),
-                            row_count: row.get(2).and_then(json_cell_to_i64),
-                            comment: row.get(3).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
-                            size_bytes: row.get(4).and_then(json_cell_to_i64),
-                            created_at: None,
-                            updated_at: None,
-                            collation: None,
-                        });
+                     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') \
+                     ORDER BY c.relname";
+                let rows = client
+                    .query(tables_sql, &[&target_schema])
+                    .await
+                    .map_err(|e| DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })?;
+                for row in rows {
+                    let name = row
+                        .try_get::<_, Option<String>>(0)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
                     }
+                    let relkind = row
+                        .try_get::<_, Option<String>>(1)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let obj_type = if relkind == "v" || relkind == "m" { "VIEW" } else { "TABLE" }.to_string();
+                    objects.push(NativeDatabaseObject {
+                        name,
+                        object_type: obj_type,
+                        engine: Some("PostgreSQL".to_string()),
+                        row_count: row.try_get::<_, Option<i64>>(2).ok().flatten(),
+                        comment: row
+                            .try_get::<_, Option<String>>(3)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty()),
+                        size_bytes: row.try_get::<_, Option<i64>>(4).ok().flatten(),
+                        created_at: None,
+                        updated_at: None,
+                        collation: None,
+                    });
                 }
 
                 // 2. Functions & Procedures
-                let procs_sql = format!(
-                    "SELECT p.proname, p.prokind::text, obj_description(p.oid, 'pg_proc') \
+                let procs_sql = "SELECT p.proname::text, p.prokind::text, obj_description(p.oid, 'pg_proc')::text \
                      FROM pg_proc p \
                      JOIN pg_namespace n ON n.oid = p.pronamespace \
-                     WHERE n.nspname = '{schema_esc}' \
-                     ORDER BY p.proname"
-                );
-                if let Ok(res) = pg_driver::execute_query(&p, &procs_sql).await {
-                    for row in &res.rows {
-                        let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
+                     WHERE n.nspname = $1 \
+                     ORDER BY p.proname";
+                if let Ok(rows) = client.query(procs_sql, &[&target_schema]).await {
+                    for row in rows {
+                        let name = row
+                            .try_get::<_, Option<String>>(0)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
                         if name.is_empty() {
                             continue;
                         }
-                        let kind = row.get(1).and_then(json_cell_to_display).unwrap_or_default();
+                        let kind = row
+                            .try_get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
                         let obj_type = if kind == "p" { "PROCEDURE" } else { "FUNCTION" }.to_string();
                         objects.push(NativeDatabaseObject {
                             name,
                             object_type: obj_type,
                             engine: None,
                             row_count: None,
-                            comment: row.get(2).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                            comment: row
+                                .try_get::<_, Option<String>>(2)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.is_empty()),
                             size_bytes: None,
                             created_at: None,
                             updated_at: None,
@@ -834,15 +1266,18 @@ impl DbxNativeEngine {
                 }
 
                 // 3. Triggers
-                let triggers_sql = format!(
-                    "SELECT trigger_name, action_timing || ' ' || event_manipulation || ' ON ' || event_object_table \
+                let triggers_sql = "SELECT trigger_name::text, \
+                     (action_timing::text || ' ' || event_manipulation::text || ' ON ' || event_object_table::text)::text \
                      FROM information_schema.triggers \
-                     WHERE trigger_schema = '{schema_esc}' \
-                     ORDER BY trigger_name"
-                );
-                if let Ok(res) = pg_driver::execute_query(&p, &triggers_sql).await {
-                    for row in &res.rows {
-                        let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
+                     WHERE trigger_schema = $1 \
+                     ORDER BY trigger_name";
+                if let Ok(rows) = client.query(triggers_sql, &[&target_schema]).await {
+                    for row in rows {
+                        let name = row
+                            .try_get::<_, Option<String>>(0)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
                         if name.is_empty() {
                             continue;
                         }
@@ -851,7 +1286,11 @@ impl DbxNativeEngine {
                             object_type: "TRIGGER".to_string(),
                             engine: None,
                             row_count: None,
-                            comment: row.get(1).and_then(json_cell_to_display).filter(|s| !s.is_empty()),
+                            comment: row
+                                .try_get::<_, Option<String>>(1)
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.is_empty()),
                             size_bytes: None,
                             created_at: None,
                             updated_at: None,
@@ -918,8 +1357,8 @@ impl DbxNativeEngine {
 
         match &entry.pool {
             ActivePool::MySql(p) => {
-                let db_esc = escape_sql_str(&database);
-                let tbl_esc = escape_sql_str(&table);
+                let db_esc = escape_mysql_str(&database);
+                let tbl_esc = escape_mysql_str(&table);
                 let sql = format!(
                     "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS COLS \
                      FROM information_schema.STATISTICS \
@@ -959,11 +1398,11 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let schema_esc = escape_sql_str(target_schema);
-                let tbl_esc = escape_sql_str(&table);
-                let sql = format!(
-                    "SELECT i.relname AS index_name, ix.indisunique, ix.indisprimary, am.amname AS index_type, \
-                     array_to_string(array_agg(a.attname ORDER BY x.n), ',') AS cols \
+                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                let sql = "SELECT i.relname::text AS index_name, ix.indisunique, ix.indisprimary, am.amname::text AS index_type, \
+                     array_to_string(array_agg(a.attname ORDER BY x.n), ',')::text AS cols \
                      FROM pg_class t \
                      JOIN pg_namespace n ON n.oid = t.relnamespace \
                      JOIN pg_index ix ON t.oid = ix.indrelid \
@@ -971,24 +1410,26 @@ impl DbxNativeEngine {
                      JOIN pg_am am ON i.relam = am.oid \
                      JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS x(attnum, n) ON true \
                      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum \
-                     WHERE n.nspname = '{schema_esc}' AND t.relname = '{tbl_esc}' \
+                     WHERE n.nspname = $1 AND t.relname = $2 \
                      GROUP BY i.relname, ix.indisunique, ix.indisprimary, am.amname \
-                     ORDER BY i.relname"
-                );
-                let res = pg_driver::execute_query(&p, &sql)
+                     ORDER BY i.relname";
+                let rows = client
+                    .query(sql, &[&target_schema, &table.as_str()])
                     .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                Ok(res
-                    .rows
-                    .iter()
+                    .map_err(|e| DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })?;
+                Ok(rows
+                    .into_iter()
                     .filter_map(|row| {
-                        let name = row.first().and_then(json_cell_to_display)?;
-                        let is_unique = row.get(1).and_then(json_cell_to_display).as_deref() == Some("true");
-                        let is_primary = row.get(2).and_then(json_cell_to_display).as_deref() == Some("true");
-                        let index_type = row.get(3).and_then(json_cell_to_display);
+                        let name = row.try_get::<_, Option<String>>(0).ok().flatten()?;
+                        let is_unique = row.try_get::<_, bool>(1).unwrap_or(false);
+                        let is_primary = row.try_get::<_, bool>(2).unwrap_or(false);
+                        let index_type = row.try_get::<_, Option<String>>(3).ok().flatten();
                         let cols = row
-                            .get(4)
-                            .and_then(json_cell_to_display)
+                            .try_get::<_, Option<String>>(4)
+                            .ok()
+                            .flatten()
                             .map(|s| s.split(',').map(|c| c.to_string()).collect())
                             .unwrap_or_default();
                         Some(NativeIndexInfo {
@@ -1063,23 +1504,25 @@ impl DbxNativeEngine {
                 let qualified_table = format!("{}.{}", quote_pg_ident(target_schema), quote_pg_ident(&table));
                 let mut ddl = format!("CREATE TABLE {qualified_table} (\n{}\n);", lines.join(",\n"));
 
-                let schema_esc = escape_sql_str(target_schema);
-                let tbl_esc = escape_sql_str(&table);
-
                 // Include non-primary index definitions
-                let idx_sql = format!(
-                    "SELECT pg_get_indexdef(i.oid) \
+                let idx_sql = "SELECT pg_get_indexdef(i.oid)::text \
                      FROM pg_class t \
                      JOIN pg_namespace n ON n.oid = t.relnamespace \
                      JOIN pg_index ix ON t.oid = ix.indrelid \
                      JOIN pg_class i ON i.oid = ix.indexrelid \
-                     WHERE n.nspname = '{schema_esc}' AND t.relname = '{tbl_esc}' AND NOT ix.indisprimary \
-                     ORDER BY i.relname"
-                );
-                if let Ok(idx_res) = pg_driver::execute_query(&p, &idx_sql).await {
-                    for row in &idx_res.rows {
-                        if let Some(def) = row.first().and_then(json_cell_to_display) {
-                            ddl.push_str(&format!("\n\n{def};"));
+                     WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary \
+                     ORDER BY i.relname";
+                if let Ok(client) =
+                    pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10)).await
+                {
+                    if let Ok(rows) = client
+                        .query(idx_sql, &[&target_schema, &table.as_str()])
+                        .await
+                    {
+                        for row in rows {
+                            if let Some(def) = row.try_get::<_, Option<String>>(0).ok().flatten() {
+                                ddl.push_str(&format!("\n\n{def};"));
+                            }
                         }
                     }
                 }
@@ -1089,7 +1532,7 @@ impl DbxNativeEngine {
                     if !tbl_comment.is_empty() {
                         ddl.push_str(&format!(
                             "\n\nCOMMENT ON TABLE {qualified_table} IS '{}';",
-                            escape_sql_str(&tbl_comment)
+                            escape_pg_str(&tbl_comment)
                         ));
                     }
                 }
@@ -1100,7 +1543,7 @@ impl DbxNativeEngine {
                         ddl.push_str(&format!(
                             "\nCOMMENT ON COLUMN {qualified_table}.{} IS '{}';",
                             quote_pg_ident(&c.name),
-                            escape_sql_str(com)
+                            escape_pg_str(com)
                         ));
                     }
                 }
@@ -1159,47 +1602,49 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let schema_esc = escape_sql_str(target_schema);
-                let obj_esc = escape_sql_str(&object_name);
+                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
 
                 let sql = match kind.as_str() {
-                    "VIEW" => format!(
-                        "SELECT CASE WHEN c.relkind = 'm' THEN 'CREATE MATERIALIZED VIEW ' ELSE 'CREATE OR REPLACE VIEW ' END \
-                         || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E' AS\\n' || pg_get_viewdef(c.oid, true) \
+                    "VIEW" => {
+                        "SELECT (CASE WHEN c.relkind = 'm' THEN 'CREATE MATERIALIZED VIEW ' ELSE 'CREATE OR REPLACE VIEW ' END \
+                         || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E' AS\\n' || pg_get_viewdef(c.oid, true))::text \
                          FROM pg_class c \
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
-                         WHERE n.nspname = '{schema_esc}' AND c.relname = '{obj_esc}' \
+                         WHERE n.nspname = $1 AND c.relname = $2 \
                          LIMIT 1"
-                    ),
-                    "FUNCTION" | "PROCEDURE" => format!(
-                        "SELECT pg_get_functiondef(p.oid) \
+                    }
+                    "FUNCTION" | "PROCEDURE" => {
+                        "SELECT pg_get_functiondef(p.oid)::text \
                          FROM pg_proc p \
                          JOIN pg_namespace n ON n.oid = p.pronamespace \
-                         WHERE n.nspname = '{schema_esc}' AND p.proname = '{obj_esc}' \
+                         WHERE n.nspname = $1 AND p.proname = $2 \
                          LIMIT 1"
-                    ),
-                    "TRIGGER" => format!(
-                        "SELECT pg_get_triggerdef(t.oid, true) \
+                    }
+                    "TRIGGER" => {
+                        "SELECT pg_get_triggerdef(t.oid, true)::text \
                          FROM pg_trigger t \
                          JOIN pg_class c ON c.oid = t.tgrelid \
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
-                         WHERE n.nspname = '{schema_esc}' AND t.tgname = '{obj_esc}' AND NOT t.tgisinternal \
+                         WHERE n.nspname = $1 AND t.tgname = $2 AND NOT t.tgisinternal \
                          LIMIT 1"
-                    ),
+                    }
                     _ => {
                         return Err(DbxError::Unsupported {
                             message: format!("Unsupported PostgreSQL object type: {object_type}"),
                         })
                     }
                 };
-                let res = pg_driver::execute_query(&p, &sql)
+                let rows = client
+                    .query(sql, &[&target_schema, &object_name.as_str()])
                     .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                Ok(res
-                    .rows
+                    .map_err(|e| DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })?;
+                Ok(rows
                     .first()
-                    .and_then(|r| r.first())
-                    .and_then(json_cell_to_display)
+                    .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
                     .unwrap_or_default())
             }
             ActivePool::Redis(_) => Ok(String::new()),
@@ -1213,63 +1658,60 @@ impl DbxNativeEngine {
         database: Option<String>,
         schema: Option<String>,
     ) -> Result<NativeQueryResult, DbxError> {
-        let entry = self.get_entry(&connection_id).await?;
+        self.execute_sql_inner(&connection_id, sql, database, schema, None)
+            .await
+    }
 
-        let result = match &entry.pool {
-            ActivePool::MySql(p) => {
-                if let Some(db) = database.as_deref().filter(|s| !s.is_empty()) {
-                    let mut conn = p
-                        .get_conn()
-                        .await
-                        .map_err(|e| DbxError::Connection { message: e.to_string() })?;
-                    mysql_driver::select_session_database(&mut conn, db)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?;
-                    mysql_driver::execute_query_on_conn_with_max_rows(
-                        &mut conn,
-                        &sql,
-                        false,
-                        Some(10_000),
-                        mysql_driver::MySqlQueryDialect::default(),
-                    )
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?
-                } else {
-                    mysql_driver::execute_query(p, &sql, false)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?
-                }
+    pub async fn execute_sql_cancellable(
+        &self,
+        connection_id: String,
+        query_id: String,
+        sql: String,
+        database: Option<String>,
+        schema: Option<String>,
+    ) -> Result<NativeQueryResult, DbxError> {
+        let token = CancellationToken::new();
+        {
+            if let Ok(mut guard) = self.active_queries.lock() {
+                guard.insert(query_id.clone(), (connection_id.clone(), token.clone()));
             }
-            ActivePool::PostgreSql { .. } => {
-                let p = Self::get_pg_pool(&entry, database.as_deref()).await?;
-                if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    pg_driver::execute_query_with_schema(&p, s, &sql)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?
-                } else {
-                    pg_driver::execute_query(&p, &sql)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?
-                }
-            }
-            ActivePool::Redis(_) => {
-                return Err(DbxError::Unsupported {
-                    message: "Use redis_execute_command for Redis connections".into(),
-                })
-            }
+        }
+        let mut active_guard = ActiveQueryGuard {
+            map: &self.active_queries,
+            query_id,
+            token: token.clone(),
+            completed: false,
         };
+        let res = self
+            .execute_sql_inner(&connection_id, sql, database, schema, Some(token))
+            .await;
+        active_guard.completed = true;
+        res
+    }
 
-        Ok(NativeQueryResult {
-            columns: result.columns,
-            column_types: result.column_types,
-            rows_json: result
-                .rows
-                .iter()
-                .map(|r| r.iter().map(json_cell_to_display).collect())
-                .collect(),
-            affected_rows: result.affected_rows,
-            execution_time_ms: result.execution_time_ms as u64,
-        })
+    pub async fn cancel_query(&self, query_id: String) -> bool {
+        let token = self
+            .active_queries
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&query_id).map(|(_, token)| token.clone()));
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn trust_ssh_host_key(
+        &self,
+        host: String,
+        port: u16,
+        public_key_openssh: String,
+        replace_existing: bool,
+    ) -> Result<(), DbxError> {
+        ssh_tunnel::trust_host_key(&host, port, &public_key_openssh, replace_existing)
+            .map_err(|message| DbxError::Connection { message })
     }
 
     pub async fn execute_sql_transaction(
@@ -1291,29 +1733,84 @@ impl DbxNativeEngine {
         let entry = self.get_entry(&connection_id).await?;
         match &entry.pool {
             ActivePool::MySql(p) => {
-                let mut conn = p
-                    .get_conn()
+                let effective_db = database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        entry
+                            .config
+                            .database
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let mut conn = mysql_driver::get_conn_with_health_check(p)
                     .await
-                    .map_err(|e| DbxError::Connection { message: e.to_string() })?;
-                if let Some(db) = database.as_deref().filter(|s| !s.is_empty()) {
-                    mysql_driver::select_session_database(&mut conn, db)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?;
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                if let Some(db) = effective_db {
+                    if let Err(e) = mysql_driver::select_session_database(&mut conn, db).await {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                        return Err(DbxError::Query { message: e });
+                    }
                 }
-                mysql_driver::execute_transaction_statement_on_conn(&mut conn, "START TRANSACTION", None)
+                let rt_handle = tokio::runtime::Handle::current();
+                let mut guard = CleanupGuard::new(conn, move |conn| {
+                    rt_handle.spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                    });
+                });
+                {
+                    let Some(conn) = guard.as_mut() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing MySQL connection".into(),
+                        });
+                    };
+                    if let Err(e) = mysql_driver::execute_transaction_statement_on_conn(
+                        conn,
+                        "START TRANSACTION",
+                        None,
+                    )
                     .await
-                    .map_err(|e| DbxError::Query {
-                        message: format_mysql_tx_error(e),
-                    })?;
+                    {
+                        if let Some(conn) = guard.disarm() {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(3), conn.disconnect())
+                                    .await;
+                        }
+                        return Err(DbxError::Query {
+                            message: format_mysql_tx_error(e),
+                        });
+                    }
+                }
 
                 let mut total_affected = 0u64;
                 for stmt in &non_empty {
-                    match mysql_driver::execute_transaction_statement_on_conn(&mut conn, stmt, Some(10_000)).await {
+                    let exec_res = {
+                        let Some(conn) = guard.as_mut() else {
+                            return Err(DbxError::Connection {
+                                message: "Internal error: missing MySQL connection".into(),
+                            });
+                        };
+                        mysql_driver::execute_transaction_statement_on_conn(conn, stmt, Some(10_000))
+                            .await
+                    };
+                    match exec_res {
                         Ok(exec) => {
                             total_affected = total_affected.saturating_add(exec.result.affected_rows);
                         }
                         Err(err) => {
-                            let _ = mysql_driver::rollback_open_transaction(&mut conn).await;
+                            let rb_res = match guard.as_mut() {
+                                Some(conn) => mysql_driver::rollback_open_transaction(conn).await,
+                                None => Err("missing connection".into()),
+                            };
+                            if rb_res.is_ok() {
+                                let _ = guard.disarm();
+                            } else if let Some(conn) = guard.disarm() {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(3), conn.disconnect())
+                                        .await;
+                            }
                             return Err(DbxError::Query {
                                 message: format_mysql_tx_error(err),
                             });
@@ -1321,12 +1818,30 @@ impl DbxNativeEngine {
                     }
                 }
 
-                if let Err(err) = mysql_driver::execute_transaction_statement_on_conn(&mut conn, "COMMIT", None).await {
-                    let _ = mysql_driver::rollback_open_transaction(&mut conn).await;
+                let commit_res = {
+                    let Some(conn) = guard.as_mut() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing MySQL connection".into(),
+                        });
+                    };
+                    mysql_driver::execute_transaction_statement_on_conn(conn, "COMMIT", None).await
+                };
+                if let Err(err) = commit_res {
+                    let rb_res = match guard.as_mut() {
+                        Some(conn) => mysql_driver::rollback_open_transaction(conn).await,
+                        None => Err("missing connection".into()),
+                    };
+                    if rb_res.is_ok() {
+                        let _ = guard.disarm();
+                    } else if let Some(conn) = guard.disarm() {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(3), conn.disconnect()).await;
+                    }
                     return Err(DbxError::Query {
                         message: format_mysql_tx_error(err),
                     });
                 }
+                let _ = guard.disarm();
                 Ok(total_affected)
             }
             ActivePool::PostgreSql { .. } => {
@@ -1335,20 +1850,45 @@ impl DbxNativeEngine {
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
 
-                client
-                    .batch_execute("BEGIN")
-                    .await
-                    .map_err(|e| DbxError::Query {
-                        message: pg_driver::pg_error_to_string_plain(e),
-                    })?;
+                let guard = CleanupGuard::new(client, |client| {
+                    let _ = deadpool_postgres::Object::take(client);
+                });
+
+                {
+                    let Some(client) = guard.as_ref() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing PostgreSQL client".into(),
+                        });
+                    };
+                    if let Err(e) = client.batch_execute("BEGIN").await {
+                        // Guard drops and takes client out of the pool because BEGIN state may be uncertain.
+                        return Err(DbxError::Query {
+                            message: pg_driver::pg_error_to_string_plain(e),
+                        });
+                    }
+                }
 
                 if let Some(s) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let set_path = pg_driver::postgres_set_search_path_sql(
                         s,
                         pg_driver::PostgresSearchPathContext::LocalTransaction,
                     );
-                    if let Err(err) = client.batch_execute(&set_path).await {
-                        let _ = client.batch_execute("ROLLBACK").await;
+                    let set_res = {
+                        let Some(client) = guard.as_ref() else {
+                            return Err(DbxError::Connection {
+                                message: "Internal error: missing PostgreSQL client".into(),
+                            });
+                        };
+                        client.batch_execute(&set_path).await
+                    };
+                    if let Err(err) = set_res {
+                        let rb_ok = match guard.as_ref() {
+                            Some(client) => client.batch_execute("ROLLBACK").await.is_ok(),
+                            None => false,
+                        };
+                        if rb_ok {
+                            let _ = guard.disarm();
+                        }
                         return Err(DbxError::Query {
                             message: pg_driver::pg_error_to_string_plain(err),
                         });
@@ -1357,12 +1897,26 @@ impl DbxNativeEngine {
 
                 let mut total_affected = 0u64;
                 for stmt in &non_empty {
-                    match client.execute(stmt.as_str(), &[]).await {
+                    let exec_res = {
+                        let Some(client) = guard.as_ref() else {
+                            return Err(DbxError::Connection {
+                                message: "Internal error: missing PostgreSQL client".into(),
+                            });
+                        };
+                        client.execute(stmt.as_str(), &[]).await
+                    };
+                    match exec_res {
                         Ok(affected) => {
                             total_affected = total_affected.saturating_add(affected);
                         }
                         Err(err) => {
-                            let _ = client.batch_execute("ROLLBACK").await;
+                            let rb_ok = match guard.as_ref() {
+                                Some(client) => client.batch_execute("ROLLBACK").await.is_ok(),
+                                None => false,
+                            };
+                            if rb_ok {
+                                let _ = guard.disarm();
+                            }
                             return Err(DbxError::Query {
                                 message: pg_driver::pg_error_to_string_plain(err),
                             });
@@ -1370,12 +1924,27 @@ impl DbxNativeEngine {
                     }
                 }
 
-                if let Err(err) = client.batch_execute("COMMIT").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
+                let commit_res = {
+                    let Some(client) = guard.as_ref() else {
+                        return Err(DbxError::Connection {
+                            message: "Internal error: missing PostgreSQL client".into(),
+                        });
+                    };
+                    client.batch_execute("COMMIT").await
+                };
+                if let Err(err) = commit_res {
+                    let rb_ok = match guard.as_ref() {
+                        Some(client) => client.batch_execute("ROLLBACK").await.is_ok(),
+                        None => false,
+                    };
+                    if rb_ok {
+                        let _ = guard.disarm();
+                    }
                     return Err(DbxError::Query {
                         message: pg_driver::pg_error_to_string_plain(err),
                     });
                 }
+                let _ = guard.disarm();
                 Ok(total_affected)
             }
             ActivePool::Redis(_) => Err(DbxError::Unsupported {
@@ -1509,8 +2078,15 @@ impl DbxNativeEngine {
                     .map_err(|e| DbxError::Query { message: e })?;
 
                 let mut entries = Vec::new();
+                let mut is_binary = false;
+                let mut raw_base64: Option<String> = None;
                 let value_text = match &val.data {
-                    redis_driver::RedisValueData::String { content, .. } => decode_redis_blob(content),
+                    redis_driver::RedisValueData::String { content, .. } => {
+                        let (decoded, binary) = decode_redis_blob_with_flag(content);
+                        is_binary = binary;
+                        raw_base64 = Some(content.raw_base64.clone());
+                        decoded
+                    }
                     redis_driver::RedisValueData::Json { value } => value.clone(),
                     redis_driver::RedisValueData::Hash { items, .. } => {
                         let mut obj = serde_json::Map::new();
@@ -1582,6 +2158,8 @@ impl DbxNativeEngine {
                     ttl: val.ttl,
                     value_text,
                     entries,
+                    is_binary,
+                    raw_base64,
                 })
             }
             _ => Err(DbxError::Unsupported {
@@ -1951,5 +2529,235 @@ mod tests {
         assert!(check_sql_risk(NativeEngineKind::PostgreSql, "UPDATE users SET active = false".to_string()).is_some());
         assert!(check_sql_risk(NativeEngineKind::MySql, "DROP TABLE users;".to_string()).is_some());
         assert!(check_sql_risk(NativeEngineKind::PostgreSql, "TRUNCATE TABLE logs;".to_string()).is_some());
+    }
+
+    #[test]
+    fn escape_mysql_str_escapes_backslashes_quotes_and_nul() {
+        assert_eq!(escape_mysql_str("plain"), "plain");
+        assert_eq!(escape_mysql_str(r"a\b"), r"a\\b");
+        assert_eq!(escape_mysql_str("a'b"), "a''b");
+        assert_eq!(escape_mysql_str(r"a\'b"), r"a\\''b");
+        assert_eq!(escape_mysql_str(r"trail\"), r"trail\\");
+        assert_eq!(escape_mysql_str("n\0x"), r"n\0x");
+    }
+
+    #[test]
+    fn escape_pg_str_escapes_quotes_and_strips_nul() {
+        assert_eq!(escape_pg_str("a'b"), "a''b");
+        assert_eq!(escape_pg_str(r"a\b"), r"a\b");
+        assert_eq!(escape_pg_str("n\0x"), "nx");
+    }
+
+    #[test]
+    fn cleanup_guard_runs_on_drop_only_when_armed() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&called);
+            let _g = CleanupGuard::new(42, move |_| {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        {
+            let c = Arc::clone(&called);
+            let g = CleanupGuard::new(42, move |_| {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert_eq!(g.disarm(), Some(42));
+        }
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn active_queries_cancel_and_cleanup_work() {
+        let engine = DbxNativeEngine::new();
+        let token_a = CancellationToken::new();
+        let token_b = CancellationToken::new();
+        {
+            let mut map = engine.active_queries.lock().unwrap();
+            map.insert("q-1".to_string(), ("conn-a".to_string(), token_a.clone()));
+            map.insert("q-2".to_string(), ("conn-b".to_string(), token_b.clone()));
+        }
+
+        assert!(!engine.cancel_query("missing".to_string()).await);
+        assert!(engine.cancel_query("q-1".to_string()).await);
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
+
+        engine.cancel_queries_for_connection("conn-b");
+        assert!(token_b.is_cancelled());
+
+        let token_c = CancellationToken::new();
+        {
+            let mut map = engine.active_queries.lock().unwrap();
+            map.insert("q-3".to_string(), ("conn-c".to_string(), token_c.clone()));
+        }
+        {
+            let _guard = ActiveQueryGuard {
+                map: &engine.active_queries,
+                query_id: "q-3".to_string(),
+                token: token_c.clone(),
+                completed: false,
+            };
+        }
+        assert!(token_c.is_cancelled());
+        assert!(!engine.active_queries.lock().unwrap().contains_key("q-3"));
+
+        let token_d = CancellationToken::new();
+        {
+            let mut map = engine.active_queries.lock().unwrap();
+            map.insert("q-4".to_string(), ("conn-d".to_string(), token_d.clone()));
+        }
+        {
+            let mut guard = ActiveQueryGuard {
+                map: &engine.active_queries,
+                query_id: "q-4".to_string(),
+                token: token_d.clone(),
+                completed: false,
+            };
+            guard.completed = true;
+        }
+        assert!(!token_d.is_cancelled());
+        assert!(!engine.active_queries.lock().unwrap().contains_key("q-4"));
+    }
+
+    fn test_config(engine: NativeEngineKind, database: Option<&str>) -> NativeConnectionConfig {
+        NativeConnectionConfig {
+            id: "test".to_string(),
+            name: "test".to_string(),
+            engine,
+            host: "::1".to_string(),
+            port: 3306,
+            username: "root".to_string(),
+            password: "pw".to_string(),
+            database: database.map(|s| s.to_string()),
+            use_tls: false,
+            ssh_tunnel: None,
+        }
+    }
+
+    #[test]
+    fn build_connection_url_handles_ipv6_and_redis_db_prefix() {
+        let mysql_cfg = test_config(NativeEngineKind::MySql, Some("app"));
+        assert_eq!(
+            build_connection_url(&mysql_cfg, "::1", 3306, None),
+            "mysql://root:pw@[::1]:3306/app"
+        );
+        assert_eq!(
+            build_connection_url(&mysql_cfg, "[::1]", 3306, None),
+            "mysql://root:pw@[::1]:3306/app"
+        );
+
+        let pg_cfg = test_config(NativeEngineKind::PostgreSql, None);
+        assert_eq!(
+            build_connection_url(&pg_cfg, "fe80::1", 5432, None),
+            "postgres://root:pw@[fe80::1]:5432/postgres?sslmode=prefer"
+        );
+
+        let redis_cfg = test_config(NativeEngineKind::Redis, Some("db3"));
+        assert_eq!(
+            build_connection_url(&redis_cfg, "::1", 6379, None),
+            "redis://root:pw@[::1]:6379/3"
+        );
+        assert_eq!(
+            build_connection_url(&redis_cfg, "::1", 6379, Some("DB12")),
+            "redis://root:pw@[::1]:6379/12"
+        );
+        assert_eq!(
+            build_connection_url(&redis_cfg, "::1", 6379, Some("2")),
+            "redis://root:pw@[::1]:6379/2"
+        );
+        assert_eq!(
+            build_connection_url(&redis_cfg, "::1", 6379, Some("")),
+            "redis://root:pw@[::1]:6379/3"
+        );
+        assert_eq!(
+            build_connection_url(&redis_cfg, "::1", 6379, Some("abc")),
+            "redis://root:pw@[::1]:6379/0"
+        );
+    }
+
+    #[test]
+    fn check_sql_risk_skips_mysql_hash_comments() {
+        assert!(check_sql_risk(
+            NativeEngineKind::MySql,
+            "# leading comment\nDROP TABLE users".to_string()
+        )
+        .is_some());
+        assert!(check_sql_risk(
+            NativeEngineKind::MySql,
+            "# leading comment\nDELETE FROM users".to_string()
+        )
+        .is_some());
+        assert!(check_sql_risk(
+            NativeEngineKind::MySql,
+            "-- leading comment\nSELECT 1".to_string()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn is_write_sql_classifies_read_write_ddl_and_comments() {
+        assert!(!is_write_sql(NativeEngineKind::MySql, "SELECT 1".to_string()));
+        assert!(!is_write_sql(NativeEngineKind::MySql, "SHOW TABLES".to_string()));
+        assert!(!is_write_sql(NativeEngineKind::MySql, "EXPLAIN SELECT 1".to_string()));
+        assert!(!is_write_sql(
+            NativeEngineKind::PostgreSql,
+            "WITH cte AS (SELECT 1) SELECT * FROM cte".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::PostgreSql,
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::PostgreSql,
+            "EXPLAIN ANALYZE DELETE FROM t".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::MySql,
+            "# comment\nDELETE FROM t".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::PostgreSql,
+            "DO $$ BEGIN PERFORM 1; END $$;".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::MySql,
+            "INSERT INTO t VALUES (1)".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::MySql,
+            "TRUNCATE TABLE t".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::MySql,
+            "SET @x = 1".to_string()
+        ));
+        assert!(!is_write_sql(
+            NativeEngineKind::MySql,
+            "-- comment only".to_string()
+        ));
+        assert!(!is_write_sql(
+            NativeEngineKind::Redis,
+            "DELETE FROM t".to_string()
+        ));
+    }
+
+    #[test]
+    fn decode_redis_blob_detects_binary_bytes() {
+        use base64::Engine;
+        let text_blob = redis_driver::RedisBlob {
+            raw_base64: base64::engine::general_purpose::STANDARD.encode("hello"),
+            encoding: redis_driver::RedisBlobEncoding::Utf8,
+        };
+        assert_eq!(decode_redis_blob_with_flag(&text_blob), ("hello".to_string(), false));
+
+        let raw_bin = base64::engine::general_purpose::STANDARD.encode([0xffu8, 0xfe, 0x00, 0x01]);
+        let bin_blob = redis_driver::RedisBlob {
+            raw_base64: raw_bin.clone(),
+            encoding: redis_driver::RedisBlobEncoding::Binary,
+        };
+        assert_eq!(decode_redis_blob_with_flag(&bin_blob), (raw_bin, true));
     }
 }

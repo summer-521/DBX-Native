@@ -31,20 +31,19 @@ struct ExplainPlanSheet: View {
     @Environment(\.dismiss) private var dismiss
     let result: QueryResultSet
     let isPostgreSQL: Bool
+    private let steps: [ExplainPlanStep]
+    private let maxRows: Int64
+    private let warningCount: Int
 
-    private var steps: [ExplainPlanStep] {
-        if isPostgreSQL {
-            return parsePostgreSQLExplain()
-        }
-        return parseMySQLExplain()
-    }
-
-    private var maxRows: Int64 {
-        max(1, steps.map(\.estimatedRows).max() ?? 1)
-    }
-
-    private var warningCount: Int {
-        steps.filter { $0.severity == .warning || $0.severity == .critical }.count
+    init(result: QueryResultSet, isPostgreSQL: Bool) {
+        self.result = result
+        self.isPostgreSQL = isPostgreSQL
+        let parsed = isPostgreSQL
+            ? Self.parsePostgreSQLExplain(result: result)
+            : Self.parseMySQLExplain(result: result)
+        self.steps = parsed
+        self.maxRows = max(1, parsed.map(\.estimatedRows).max() ?? 1)
+        self.warningCount = parsed.filter { $0.severity == .warning || $0.severity == .critical }.count
     }
 
     var body: some View {
@@ -187,8 +186,8 @@ struct ExplainPlanSheet: View {
         }
     }
 
-    private func parseMySQLExplain() -> [ExplainPlanStep] {
-        let colMap = Dictionary(uniqueKeysWithValues: result.columns.enumerated().map { ($0.element.lowercased(), $0.offset) })
+    private static func parseMySQLExplain(result: QueryResultSet) -> [ExplainPlanStep] {
+        let colMap = Dictionary(result.columns.enumerated().map { ($0.element.lowercased(), $0.offset) }, uniquingKeysWith: { first, _ in first })
         return result.rows.map { row in
             func val(_ key: String) -> String {
                 guard let idx = colMap[key], idx < row.count else { return "" }
@@ -238,7 +237,7 @@ struct ExplainPlanSheet: View {
         }
     }
 
-    private func parsePostgreSQLExplain() -> [ExplainPlanStep] {
+    private static func parsePostgreSQLExplain(result: QueryResultSet) -> [ExplainPlanStep] {
         let rowsRegex = try? NSRegularExpression(pattern: #"rows=(\d+)"#)
         return result.rows.compactMap { row in
             let line = row.first.flatMap { $0 } ?? ""

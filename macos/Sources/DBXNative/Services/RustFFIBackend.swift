@@ -114,19 +114,43 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet {
-        let res = try await engine.executeSql(
-            connectionId: connectionId,
-            sql: sql,
-            database: database,
-            schema: schema
-        )
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet {
+        let res: NativeQueryResult
+        if let queryId, !queryId.isEmpty {
+            res = try await engine.executeSqlCancellable(
+                connectionId: connectionId,
+                queryId: queryId,
+                sql: sql,
+                database: database,
+                schema: schema
+            )
+        } else {
+            res = try await engine.executeSql(
+                connectionId: connectionId,
+                sql: sql,
+                database: database,
+                schema: schema
+            )
+        }
         return QueryResultSet(
             columns: res.columns,
             columnTypes: res.columnTypes,
             rows: res.rowsJson,
             affectedRows: res.affectedRows,
             executionTimeMs: res.executionTimeMs
+        )
+    }
+
+    func cancelQuery(queryId: String) async {
+        _ = await engine.cancelQuery(queryId: queryId)
+    }
+
+    func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws {
+        try engine.trustSshHostKey(
+            host: host,
+            port: port,
+            publicKeyOpenssh: publicKeyOpenSSH,
+            replaceExisting: replaceExisting
         )
     }
 
@@ -141,6 +165,10 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
 
     func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String] {
         DBXFFI.splitSqlStatements(engine: toNativeEngineKind(engine), sql: sql)
+    }
+
+    func isWriteSQL(engine: DatabaseEngine, sql: String) -> Bool {
+        DBXFFI.isWriteSql(engine: toNativeEngineKind(engine), sql: sql)
     }
 
     func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String? {
@@ -177,7 +205,9 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             valueText: detail.valueText,
             entries: detail.entries.map {
                 RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index)
-            }
+            },
+            isBinary: detail.isBinary,
+            rawBase64: detail.rawBase64
         )
     }
 

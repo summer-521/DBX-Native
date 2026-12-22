@@ -26,9 +26,12 @@ protocol DBXBackend: Sendable {
     func listTableIndexes(connectionId: String, database: String, schema: String?, table: String) async throws -> [IndexMetadata]
     func getTableDDL(connectionId: String, database: String, schema: String?, table: String) async throws -> String
     func getObjectDDL(connectionId: String, database: String, schema: String?, objectName: String, objectType: String) async throws -> String
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet
+    func cancelQuery(queryId: String) async
+    func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64
     func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String]
+    func isWriteSQL(engine: DatabaseEngine, sql: String) -> Bool
     func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String?
 
     func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage
@@ -48,6 +51,12 @@ protocol DBXBackend: Sendable {
     func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws
     func redisZRem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String
+}
+
+extension DBXBackend {
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet {
+        try await executeSQL(connectionId: connectionId, sql: sql, database: database, schema: schema, queryId: nil)
+    }
 }
 
 /// Built-in interactive preview backend for SwiftUI Previews and offline testing.
@@ -119,9 +128,13 @@ actor PreviewDBXBackend: DBXBackend {
         "-- \(objectType) \(objectName)"
     }
 
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet {
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet {
         QueryResultSet(columns: ["id", "email"], columnTypes: ["BIGINT", "VARCHAR"], rows: [["1", "alice@dbx.dev"]], affectedRows: 1, executionTimeMs: 4)
     }
+
+    func cancelQuery(queryId: String) async {}
+
+    nonisolated func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws {}
 
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64 {
         UInt64(statements.count)
@@ -129,6 +142,38 @@ actor PreviewDBXBackend: DBXBackend {
 
     nonisolated func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String] {
         sql.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    nonisolated func isWriteSQL(engine: DatabaseEngine, sql: String) -> Bool {
+        if engine == .redis { return false }
+        var s = sql.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            if s.hasPrefix("--") || (engine != .postgresql && s.hasPrefix("#")) {
+                if let nl = s.firstIndex(of: "\n") {
+                    s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                return false
+            }
+            if s.hasPrefix("/*"), let endRange = s.range(of: "*/") {
+                s = String(s[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+        guard !s.isEmpty else { return false }
+        let readKeywords: Set<String> = ["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"]
+        let upperTokens = s.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+        guard let first = upperTokens.first else { return false }
+        if first == "WITH" {
+            let mutating: Set<String> = ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE"]
+            return upperTokens.dropFirst().contains { mutating.contains(String($0)) }
+        }
+        if first == "EXPLAIN" && upperTokens.dropFirst().contains("ANALYZE") {
+            let mutating: Set<String> = ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE"]
+            return upperTokens.contains { mutating.contains(String($0)) }
+        }
+        return !readKeywords.contains(String(first))
     }
 
     nonisolated func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String? {
@@ -192,63 +237,105 @@ enum KeychainService {
     private nonisolated(unsafe) static var cachedVault: [String: String]?
     private nonisolated(unsafe) static var checkedLegacyAccounts: Set<String> = []
 
-    static func savePassword(_ password: String, account: String) {
+    private enum VaultLoadResult {
+        case loaded([String: String])
+        case unavailable(OSStatus)
+    }
+
+    private enum LegacyLoadResult {
+        case found(String)
+        case notFound
+        case unavailable(OSStatus)
+    }
+
+    @discardableResult
+    static func savePassword(_ password: String, account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
-        var vault = loadVaultLocked()
+        guard case .loaded(var vault) = loadVaultLocked() else {
+            return false
+        }
         if password.isEmpty {
             vault.removeValue(forKey: account)
         } else {
             vault[account] = password
         }
+        guard saveVaultLocked(vault) else {
+            return false
+        }
         cachedVault = vault
         checkedLegacyAccounts.insert(account)
-        saveVaultLocked(vault)
         deleteLegacyItemLocked(account: account)
+        return true
     }
 
-    static func deletePassword(account: String) {
+    @discardableResult
+    static func deletePassword(account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
-        var vault = loadVaultLocked()
+        guard case .loaded(var vault) = loadVaultLocked() else {
+            return false
+        }
         if vault.removeValue(forKey: account) != nil {
+            guard saveVaultLocked(vault) else {
+                return false
+            }
             cachedVault = vault
-            saveVaultLocked(vault)
         }
         checkedLegacyAccounts.insert(account)
         deleteLegacyItemLocked(account: account)
+        return true
     }
 
     static func loadPassword(account: String) -> String {
         lock.lock()
         defer { lock.unlock() }
 
-        var vault = loadVaultLocked()
-        if let hit = vault[account] {
-            return hit
-        }
+        switch loadVaultLocked() {
+        case .loaded(var vault):
+            if let hit = vault[account] {
+                return hit
+            }
 
-        // 自动迁移旧版按连接独立存储的钥匙串记录（每个旧项最多迁移一次，迁移后删除旧记录）
-        if !checkedLegacyAccounts.contains(account) {
-            checkedLegacyAccounts.insert(account)
-            if let legacy = loadLegacyItemLocked(account: account), !legacy.isEmpty {
-                vault[account] = legacy
-                cachedVault = vault
-                saveVaultLocked(vault)
-                deleteLegacyItemLocked(account: account)
+            // 自动迁移旧版按连接独立存储的钥匙串记录（仅在写入 vault 成功后才删除旧记录）
+            if !checkedLegacyAccounts.contains(account) {
+                switch loadLegacyItemLocked(account: account) {
+                case .notFound:
+                    checkedLegacyAccounts.insert(account)
+                    return ""
+                case .unavailable:
+                    return ""
+                case .found(let legacy):
+                    if legacy.isEmpty {
+                        checkedLegacyAccounts.insert(account)
+                        return ""
+                    }
+                    vault[account] = legacy
+                    if saveVaultLocked(vault) {
+                        cachedVault = vault
+                        checkedLegacyAccounts.insert(account)
+                        deleteLegacyItemLocked(account: account)
+                    }
+                    return legacy
+                }
+            }
+            return ""
+        case .unavailable:
+            // Vault 不可用时仅只读回退旧条目，绝不覆写 vault 或删除旧条目
+            if case .found(let legacy) = loadLegacyItemLocked(account: account) {
                 return legacy
             }
+            return ""
         }
-        return ""
     }
 
     // MARK: - 单条聚合钥匙串底层读写（优先 SecItemUpdate 以保留授权记录）
 
-    private static func loadVaultLocked() -> [String: String] {
+    private static func loadVaultLocked() -> VaultLoadResult {
         if let cachedVault {
-            return cachedVault
+            return .loaded(cachedVault)
         }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -259,19 +346,25 @@ enum KeychainService {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess,
-           let data = item as? Data,
-           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-            cachedVault = decoded
-            return decoded
+        if status == errSecItemNotFound {
+            let empty: [String: String] = [:]
+            cachedVault = empty
+            return .loaded(empty)
         }
-        let empty: [String: String] = [:]
-        cachedVault = empty
-        return empty
+        if status == errSecSuccess {
+            guard let data = item as? Data,
+                  let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+            else {
+                return .unavailable(errSecDecode)
+            }
+            cachedVault = decoded
+            return .loaded(decoded)
+        }
+        return .unavailable(status)
     }
 
-    private static func saveVaultLocked(_ vault: [String: String]) {
-        guard let data = try? JSONEncoder().encode(vault) else { return }
+    private static func saveVaultLocked(_ vault: [String: String]) -> Bool {
+        guard let data = try? JSONEncoder().encode(vault) else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -281,14 +374,18 @@ enum KeychainService {
             query as CFDictionary,
             [kSecValueData as String: data] as CFDictionary
         )
+        if updateStatus == errSecSuccess {
+            return true
+        }
         if updateStatus == errSecItemNotFound {
             var attributes = query
             attributes[kSecValueData as String] = data
-            SecItemAdd(attributes as CFDictionary, nil)
+            return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
         }
+        return false
     }
 
-    private static func loadLegacyItemLocked(account: String) -> String? {
+    private static func loadLegacyItemLocked(account: String) -> LegacyLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -298,10 +395,16 @@ enum KeychainService {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
+        if status == errSecItemNotFound {
+            return .notFound
         }
-        return String(data: data, encoding: .utf8)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8)
+        else {
+            return .unavailable(status == errSecSuccess ? errSecDecode : status)
+        }
+        return .found(value)
     }
 
     private static func deleteLegacyItemLocked(account: String) {

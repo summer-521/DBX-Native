@@ -318,6 +318,12 @@ struct RedisWorkspaceView: View {
         } message: {
             Text("确认清空「\(appState.selectedDatabase ?? "db0")」中的所有键吗？此操作不可恢复。")
         }
+        .onChange(of: appState.selectedDatabase) { _, _ in
+            checkedKeys.removeAll()
+        }
+        .onChange(of: appState.selectedProfileID) { _, _ in
+            checkedKeys.removeAll()
+        }
         .onChange(of: appState.selectedRedisKey?.key) { _, _ in
             selectedDecoder = .none
             autoSelectStringViewerFormat()
@@ -331,6 +337,10 @@ struct RedisWorkspaceView: View {
         guard let keyItem = appState.selectedRedisKey,
               keyItem.keyType.lowercased() == "string"
         else { return }
+        if appState.redisValueDetail?.isBinary == true {
+            stringViewFormat = .hex
+            return
+        }
         if isValidJSONString(appState.redisValueText) {
             stringViewFormat = .json
         } else {
@@ -347,6 +357,7 @@ struct RedisWorkspaceView: View {
                     let isActive = dbName == currentDB
                     HStack(spacing: 6) {
                         Button {
+                            checkedKeys.removeAll()
                             Task { await appState.openRedisDatabase(connectionID: connectionID, database: dbName) }
                         } label: {
                             HStack(spacing: 5) {
@@ -1032,7 +1043,25 @@ struct RedisWorkspaceView: View {
                                 .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                                 .foregroundStyle(.green)
 
-                            Text("大小: \(formattedByteCount(appState.redisValueText.utf8.count))")
+                            if appState.redisValueDetail?.isBinary == true {
+                                Text("二进制 (只读保护)")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                    .foregroundStyle(.orange)
+                            }
+
+                            let byteSize: Int = {
+                                if let detail = appState.redisValueDetail,
+                                   detail.isBinary,
+                                   let b64 = detail.rawBase64,
+                                   let raw = RedisValueDecoder.decodeStrictBase64(b64) {
+                                    return raw.count
+                                }
+                                return appState.redisValueText.utf8.count
+                            }()
+                            Text("大小: \(formattedByteCount(byteSize))")
                                 .font(.caption.monospacedDigit())
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -1234,20 +1263,41 @@ struct RedisWorkspaceView: View {
                         }
                     }
                 } else {
+                    let isBinary = appState.redisValueDetail?.isBinary == true
                     switch stringViewFormat {
                     case .utf8:
-                        TextEditor(text: $appState.redisValueText)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(8)
+                        if isBinary {
+                            ScrollView(wordWrap ? [.vertical] : [.vertical, .horizontal]) {
+                                Text(appState.redisValueText)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: !wordWrap, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                                    .padding(12)
+                            }
                             .background(Color(nsColor: .textBackgroundColor))
+                        } else {
+                            TextEditor(text: $appState.redisValueText)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(8)
+                                .background(Color(nsColor: .textBackgroundColor))
+                        }
 
                     case .json:
                         jsonFormattedViewer(text: appState.redisValueText)
 
                     case .hex:
                         ScrollView([.vertical, .horizontal]) {
-                            Text(hexDump(of: appState.redisValueText))
+                            let hexText: String = {
+                                if let detail = appState.redisValueDetail,
+                                   detail.isBinary,
+                                   let raw = RedisValueDecoder.decodeStrictBase64(detail.rawBase64 ?? appState.redisValueText) {
+                                    return hexDump(of: raw)
+                                }
+                                return hexDump(of: appState.redisValueText)
+                            }()
+                            Text(hexText)
                                 .font(.system(size: 12, design: .monospaced))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -1257,7 +1307,7 @@ struct RedisWorkspaceView: View {
 
                     case .base64:
                         ScrollView(.vertical) {
-                            Text(decodedBase64Text(from: appState.redisValueText))
+                            Text(decodedBase64Text(from: appState.redisValueDetail?.rawBase64 ?? appState.redisValueText))
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -1273,6 +1323,7 @@ struct RedisWorkspaceView: View {
 
             // 底部格式化 / 放弃 / 保存栏
             HStack(spacing: 10) {
+                let isBinaryKey = appState.redisValueDetail?.isBinary == true
                 if selectedDecoder == .none {
                     Button("格式化 JSON") {
                         appState.formatRedisValueJSON()
@@ -1282,18 +1333,19 @@ struct RedisWorkspaceView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(isBinaryKey)
 
                     if stringViewFormat != .utf8 {
-                        Button("切换为文本编辑") {
+                        Button(isBinaryKey ? "查看 Base64 原文" : "切换为文本编辑") {
                             stringViewFormat = .utf8
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                 } else {
-                    Button("返回原始值编辑") {
+                    Button(isBinaryKey ? "返回原始 Hex 视图" : "返回原始值编辑") {
                         selectedDecoder = .none
-                        stringViewFormat = .utf8
+                        stringViewFormat = isBinaryKey ? .hex : .utf8
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1307,7 +1359,7 @@ struct RedisWorkspaceView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(!hasUnsavedStringChanges)
+                .disabled(!hasUnsavedStringChanges || isBinaryKey)
 
                 Button {
                     Task { await appState.saveCurrentRedisString() }
@@ -1315,7 +1367,7 @@ struct RedisWorkspaceView: View {
                     Label("保存", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!hasUnsavedStringChanges)
+                .disabled(!hasUnsavedStringChanges || isBinaryKey)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1387,12 +1439,16 @@ struct RedisWorkspaceView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 14)
             } else {
-                TextEditor(text: $appState.redisValueText)
-                    .font(.body.monospaced())
-                    .scrollContentBackground(.hidden)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .padding(14)
+                ScrollView([.vertical, .horizontal]) {
+                    Text(appState.redisValueText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(12)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(14)
             }
         }
     }
@@ -1743,7 +1799,11 @@ struct RedisWorkspaceView: View {
     }
 
     private func hexDump(of text: String) -> String {
-        let bytes = Array(text.utf8)
+        hexDump(of: Data(text.utf8))
+    }
+
+    private func hexDump(of data: Data) -> String {
+        let bytes = Array(data)
         guard !bytes.isEmpty else { return "(空内容)" }
         var lines: [String] = []
         for offset in stride(from: 0, to: bytes.count, by: 16) {
@@ -1759,13 +1819,15 @@ struct RedisWorkspaceView: View {
     }
 
     private func decodedBase64Text(from text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = Data(base64Encoded: trimmed, options: [.ignoreUnknownCharacters]),
+        guard let data = RedisValueDecoder.decodeStrictBase64(text),
               !data.isEmpty
         else {
             return "当前值不是有效的 Base64 编码内容。"
         }
-        return String(data: data, encoding: .utf8) ?? hexDump(of: String(decoding: data, as: UTF8.self))
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        return "（非 UTF-8 二进制数据，共 \(data.count) 字节）\n\n" + hexDump(of: data)
     }
 
     // MARK: - 新建 Redis 键弹窗（支持 String / Hash / List / Set / ZSet）

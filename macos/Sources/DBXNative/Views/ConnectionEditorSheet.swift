@@ -60,6 +60,7 @@ struct ConnectionEditorSheet: View {
     @State private var isReadOnly: Bool = false
     @State private var uriInput: String = ""
     @State private var uriParseHint: String? = nil
+    @State private var suppressEngineDefaults: Bool = false
 
     // SSH 跳板机配置
     @State private var sshEnabled: Bool = false
@@ -73,6 +74,7 @@ struct ConnectionEditorSheet: View {
     @State private var testResult: String?
     @State private var testFailed: Bool = false
     @State private var isTesting: Bool = false
+    @State private var sshHostKeyPrompt: SSHHostKeyPrompt?
 
     @FocusState private var focusedField: Field?
 
@@ -128,6 +130,10 @@ struct ConnectionEditorSheet: View {
                         }
                     }
                     .onChange(of: engine) { _, newValue in
+                        if suppressEngineDefaults {
+                            suppressEngineDefaults = false
+                            return
+                        }
                         guard !isEditing else { return }
                         portText = String(newValue.defaultPort)
                         if newValue == .postgresql && username == "root" {
@@ -293,6 +299,39 @@ struct ConnectionEditorSheet: View {
             }
             focusedField = .name
         }
+        .alert(
+            sshHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
+            isPresented: Binding(
+                get: { sshHostKeyPrompt != nil },
+                set: { if !$0 { sshHostKeyPrompt = nil } }
+            ),
+            presenting: sshHostKeyPrompt
+        ) { prompt in
+            Button("取消", role: .cancel) {
+                sshHostKeyPrompt = nil
+                testFailed = true
+                testResult = "已取消：未信任 SSH 主机指纹"
+            }
+            Button(
+                prompt.isChanged ? "更新指纹并重试" : "信任并重试",
+                role: prompt.isChanged ? .destructive : nil
+            ) {
+                sshHostKeyPrompt = nil
+                do {
+                    try appState.trustSSHHostKey(prompt)
+                    Task { await runTest() }
+                } catch {
+                    testFailed = true
+                    testResult = "保存 SSH 主机指纹失败：\(appState.formatError(error))"
+                }
+            }
+        } message: { prompt in
+            if let prev = prompt.previousFingerprint {
+                Text("警告：服务器 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(prompt.fingerprint)")
+            } else {
+                Text("首次连接 SSH 主机 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）。\nSHA-256 指纹：\(prompt.fingerprint)\n确认信任并保存该指纹后重新测试连接吗？")
+            }
+        }
     }
 
     private func pickPrivateKeyFile() {
@@ -342,22 +381,29 @@ struct ConnectionEditorSheet: View {
             return
         }
 
+        let parsedEngine: DatabaseEngine
+        var parsedTLS = useTLS
         switch scheme {
         case "mysql", "mysql2":
-            engine = .mysql
+            parsedEngine = .mysql
         case "mariadb":
-            engine = .mariadb
+            parsedEngine = .mariadb
         case "postgres", "postgresql":
-            engine = .postgresql
+            parsedEngine = .postgresql
         case "redis":
-            engine = .redis
+            parsedEngine = .redis
         case "rediss":
-            engine = .redis
-            useTLS = true
+            parsedEngine = .redis
+            parsedTLS = true
         default:
             uriParseHint = "不支持的协议：\(scheme)（支持 mysql / mariadb / postgres / redis）"
             return
         }
+        if parsedEngine != engine {
+            suppressEngineDefaults = true
+            engine = parsedEngine
+        }
+        useTLS = parsedTLS
 
         host = parsedHost
         portText = String(comps.port ?? Int(engine.defaultPort))
@@ -408,8 +454,14 @@ struct ConnectionEditorSheet: View {
             testFailed = false
             testResult = "连接成功：\(msg)"
         case .failure(let error):
+            if let prompt = appState.extractSSHHostKeyPrompt(from: error) {
+                testFailed = true
+                testResult = "等待确认 SSH 主机指纹（\(prompt.host):\(prompt.port)）"
+                sshHostKeyPrompt = prompt
+                return
+            }
             testFailed = true
-            testResult = "连接失败：\(error.localizedDescription)"
+            testResult = "连接失败：\(appState.formatError(error))"
         }
     }
 }

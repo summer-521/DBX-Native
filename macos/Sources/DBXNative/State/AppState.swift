@@ -95,9 +95,15 @@ final class AppState {
     var sqlSnippets: [SQLSnippet] = SQLSnippet.defaults
 
     // 全局 UI 状态
-    var isBusy: Bool = false
+    private var busyTokens: Set<UUID> = []
+    var isBusy: Bool { !busyTokens.isEmpty }
     var isQueryRunning: Bool = false
     var activeQueryTask: Task<Void, Never>?
+    var activeQueryRunID: UUID?
+    var activeQueryID: String?
+    var activeQueryBusyToken: UUID?
+    var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
+    private var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
     var errorMessage: String?
 
@@ -130,9 +136,34 @@ final class AppState {
         profiles.first { $0.id == selectedProfileID }
     }
 
-    var activeTabIndex: Int? {
-        guard let id = activeTabID else { return nil }
+    func tabIndex(for tabID: UUID?) -> Int? {
+        guard let id = tabID else { return nil }
         return sqlTabs.firstIndex { $0.id == id }
+    }
+
+    var activeTabIndex: Int? {
+        tabIndex(for: activeTabID)
+    }
+
+    @discardableResult
+    func beginBusy() -> UUID {
+        let token = UUID()
+        busyTokens.insert(token)
+        return token
+    }
+
+    func endBusy(_ token: UUID) {
+        busyTokens.remove(token)
+    }
+
+    func isQueryCanceledError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if case DbxError.Query(let message) = error {
+            return message.localizedCaseInsensitiveContains("Query canceled")
+        }
+        return false
     }
 
     var activeTab: SQLWorkspaceTab? {
@@ -186,6 +217,14 @@ final class AppState {
 
     func isReadOnlyConnection(_ connectionID: String) -> Bool {
         profile(for: connectionID)?.isReadOnly == true
+    }
+
+    @discardableResult
+    func blockIfSQLReadOnly(_ connectionID: String, action: String = "写入或修改") -> Bool {
+        guard isReadOnlyConnection(connectionID) else { return false }
+        errorMessage = "当前连接已开启「只读模式」，已禁止\(action)操作。"
+        statusMessage = "已拦截只读连接写操作"
+        return true
     }
 
     func cloneConnection(_ source: ConnectionProfile) {
@@ -443,14 +482,21 @@ final class AppState {
         return "\(quoteIdent(database, isPG: false)).\(quoteIdent(tableName, isPG: false))"
     }
 
-    func sqlLiteral(_ value: String?) -> String {
+    func sqlLiteral(_ value: String?, isPG: Bool) -> String {
         guard let value else { return "NULL" }
-        let escaped = value.replacingOccurrences(of: "'", with: "''")
+        if isPG {
+            let escaped = value.replacingOccurrences(of: "\0", with: "")
+                .replacingOccurrences(of: "'", with: "''")
+            return "'\(escaped)'"
+        }
+        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\0", with: "\\0")
+            .replacingOccurrences(of: "'", with: "''")
         return "'\(escaped)'"
     }
 
     func escapeCSV(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
             return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
         }
         return value
@@ -867,9 +913,9 @@ final class AppState {
 
     func selectAndConnect(profile: ConnectionProfile) async {
         selectedProfileID = profile.id
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             if !connectedIDs.contains(profile.id) {
@@ -908,6 +954,14 @@ final class AppState {
             }
             statusMessage = "已连接 \(profile.name)（共 \(dbs.count) 个数据库）"
         } catch {
+            if let prompt = extractSSHHostKeyPrompt(from: error) {
+                pendingSSHHostKeyPrompt = prompt
+                pendingSSHHostKeyRetry = { [weak self] in
+                    await self?.selectAndConnect(profile: profile)
+                }
+                statusMessage = "等待确认 SSH 主机指纹"
+                return
+            }
             errorMessage = formatError(error)
             statusMessage = "连接失败"
         }
@@ -979,10 +1033,17 @@ final class AppState {
         sshPassphrase: String = ""
     ) async {
         creatingConnectionGroupID = nil
-        KeychainService.savePassword(password, account: profile.id)
+        var keychainFailed = false
+        if !KeychainService.savePassword(password, account: profile.id) {
+            keychainFailed = true
+        }
         if profile.sshTunnel?.enabled == true {
-            KeychainService.savePassword(sshPassword, account: "\(profile.id)::ssh")
-            KeychainService.savePassword(sshPassphrase, account: "\(profile.id)::ssh_passphrase")
+            if !KeychainService.savePassword(sshPassword, account: "\(profile.id)::ssh") {
+                keychainFailed = true
+            }
+            if !KeychainService.savePassword(sshPassphrase, account: "\(profile.id)::ssh_passphrase") {
+                keychainFailed = true
+            }
         } else {
             KeychainService.deletePassword(account: "\(profile.id)::ssh")
             KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
@@ -997,6 +1058,15 @@ final class AppState {
         }
         persistProfiles()
         await selectAndConnect(profile: profile)
+        if keychainFailed {
+            let warning = "警告：未能将密码写入系统钥匙串（其他已存密码未受影响，请检查钥匙串权限或解锁状态）。"
+            if let existing = errorMessage, !existing.isEmpty {
+                errorMessage = "\(existing)\n\(warning)"
+            } else {
+                errorMessage = warning
+            }
+            statusMessage = "钥匙串写入失败"
+        }
     }
 
     func loadDatabaseSchemas(connectionID: String, database: String, forceRefresh: Bool = false) async {
@@ -1006,9 +1076,9 @@ final class AppState {
             return
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let schemas = try await backend.listSchemas(connectionId: connectionID, database: database)
@@ -1041,9 +1111,9 @@ final class AppState {
             return
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             let items = try await backend.listDatabaseObjects(
@@ -1162,6 +1232,58 @@ final class AppState {
         }
     }
 
+    func extractSSHHostKeyPrompt(from error: Error) -> SSHHostKeyPrompt? {
+        guard let dbxErr = error as? DbxError,
+              case .SshHostKeyUntrusted(
+                  let host,
+                  let port,
+                  let algorithm,
+                  let fingerprint,
+                  let publicKeyOpenssh,
+                  let previousFingerprint
+              ) = dbxErr
+        else {
+            return nil
+        }
+        return SSHHostKeyPrompt(
+            host: host,
+            port: port,
+            algorithm: algorithm,
+            fingerprint: fingerprint,
+            publicKeyOpenSSH: publicKeyOpenssh,
+            previousFingerprint: previousFingerprint
+        )
+    }
+
+    func trustSSHHostKey(_ prompt: SSHHostKeyPrompt) throws {
+        try backend.trustSSHHostKey(
+            host: prompt.host,
+            port: prompt.port,
+            publicKeyOpenSSH: prompt.publicKeyOpenSSH,
+            replaceExisting: prompt.isChanged
+        )
+    }
+
+    func confirmPendingSSHHostKey() async {
+        guard let prompt = pendingSSHHostKeyPrompt else { return }
+        let retry = pendingSSHHostKeyRetry
+        pendingSSHHostKeyPrompt = nil
+        pendingSSHHostKeyRetry = nil
+        do {
+            try trustSSHHostKey(prompt)
+            await retry?()
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "保存 SSH 主机指纹失败"
+        }
+    }
+
+    func cancelPendingSSHHostKey() {
+        pendingSSHHostKeyPrompt = nil
+        pendingSSHHostKeyRetry = nil
+        statusMessage = "已取消 SSH 连接"
+    }
+
     func formatError(_ error: Error) -> String {
         if let dbxErr = error as? DbxError {
             switch dbxErr {
@@ -1169,6 +1291,11 @@ final class AppState {
             case .Query(let message): return "查询错误：\(message)"
             case .Unsupported(let message): return "暂不支持：\(message)"
             case .NotConnected(let connectionId): return "未连接到数据库（\(connectionId)）"
+            case .SshHostKeyUntrusted(let host, let port, _, let fingerprint, _, let previousFingerprint):
+                if let prev = previousFingerprint {
+                    return "SSH 主机指纹已变更（\(host):\(port)）。原指纹：\(prev)，新指纹：\(fingerprint)。可能存在中间人攻击。"
+                }
+                return "需要确认 SSH 主机指纹（\(host):\(port)）：\(fingerprint)"
             }
         }
         return error.localizedDescription

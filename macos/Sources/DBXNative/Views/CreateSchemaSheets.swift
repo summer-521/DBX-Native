@@ -11,12 +11,9 @@ struct CreateDatabaseSheet: View {
     @State private var collation: String = "utf8mb4_general_ci"
 
     private let mysqlCharsets = ["utf8mb4", "utf8mb3", "latin1", "gbk"]
-    private let mysqlCollations = [
-        "utf8mb4_general_ci",
-        "utf8mb4_unicode_ci",
-        "utf8mb4_0900_ai_ci",
-        "utf8mb4_bin",
-    ]
+    private var availableCollations: [String] {
+        TableDesignerDraft.collationsByCharset[charset] ?? ["utf8mb4_general_ci"]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,8 +30,14 @@ struct CreateDatabaseSheet: View {
                     Picker("字符集", selection: $charset) {
                         ForEach(mysqlCharsets, id: \.self) { Text($0).tag($0) }
                     }
+                    .onChange(of: charset) { _, newCharset in
+                        let valid = TableDesignerDraft.collationsByCharset[newCharset] ?? []
+                        if !valid.contains(collation), let first = valid.first {
+                            collation = first
+                        }
+                    }
                     Picker("排序规则", selection: $collation) {
-                        ForEach(mysqlCollations, id: \.self) { Text($0).tag($0) }
+                        ForEach(availableCollations, id: \.self) { Text($0).tag($0) }
                     }
                 }
             }

@@ -547,11 +547,15 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     
+    func cancelQuery(queryId: String) async  -> Bool
+    
     func connect(config: NativeConnectionConfig) async throws  -> String
     
     func disconnect(connectionId: String) async 
     
     func executeSql(connectionId: String, sql: String, database: String?, schema: String?) async throws  -> NativeQueryResult
+    
+    func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?) async throws  -> NativeQueryResult
     
     func executeSqlTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws  -> UInt64
     
@@ -606,6 +610,8 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     func redisZrem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws 
     
     func testConnection(config: NativeConnectionConfig) async throws  -> String
+    
+    func trustSshHostKey(host: String, port: UInt16, publicKeyOpenssh: String, replaceExisting: Bool) throws 
     
 }
 open class DbxNativeEngine: DbxNativeEngineProtocol, @unchecked Sendable {
@@ -667,6 +673,24 @@ public convenience init() {
     
 
     
+open func cancelQuery(queryId: String)async  -> Bool  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_cancel_query(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(queryId)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_i8,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_i8,
+            freeFunc: ffi_dbx_ffi_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: nil
+            
+        )
+}
+    
 open func connect(config: NativeConnectionConfig)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -709,6 +733,23 @@ open func executeSql(connectionId: String, sql: String, database: String?, schem
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(connectionId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dbx_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeNativeQueryResult_lift,
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
+open func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?)async throws  -> NativeQueryResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(queryId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
@@ -1176,6 +1217,16 @@ open func testConnection(config: NativeConnectionConfig)async throws  -> String 
             liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeDbxError_lift
         )
+}
+    
+open func trustSshHostKey(host: String, port: UInt16, publicKeyOpenssh: String, replaceExisting: Bool)throws   {try rustCallWithError(FfiConverterTypeDbxError_lift) {
+    uniffi_dbx_ffi_fn_method_dbxnativeengine_trust_ssh_host_key(self.uniffiClonePointer(),
+        FfiConverterString.lower(host),
+        FfiConverterUInt16.lower(port),
+        FfiConverterString.lower(publicKeyOpenssh),
+        FfiConverterBool.lower(replaceExisting),$0
+    )
+}
 }
     
 
@@ -2122,15 +2173,19 @@ public struct NativeRedisValueDetail {
     public var ttl: Int64
     public var valueText: String
     public var entries: [NativeRedisEntry]
+    public var isBinary: Bool
+    public var rawBase64: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry]) {
+    public init(key: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry], isBinary: Bool, rawBase64: String?) {
         self.key = key
         self.redisType = redisType
         self.ttl = ttl
         self.valueText = valueText
         self.entries = entries
+        self.isBinary = isBinary
+        self.rawBase64 = rawBase64
     }
 }
 
@@ -2156,6 +2211,12 @@ extension NativeRedisValueDetail: Equatable, Hashable {
         if lhs.entries != rhs.entries {
             return false
         }
+        if lhs.isBinary != rhs.isBinary {
+            return false
+        }
+        if lhs.rawBase64 != rhs.rawBase64 {
+            return false
+        }
         return true
     }
 
@@ -2165,6 +2226,8 @@ extension NativeRedisValueDetail: Equatable, Hashable {
         hasher.combine(ttl)
         hasher.combine(valueText)
         hasher.combine(entries)
+        hasher.combine(isBinary)
+        hasher.combine(rawBase64)
     }
 }
 
@@ -2181,7 +2244,9 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
                 redisType: FfiConverterString.read(from: &buf), 
                 ttl: FfiConverterInt64.read(from: &buf), 
                 valueText: FfiConverterString.read(from: &buf), 
-                entries: FfiConverterSequenceTypeNativeRedisEntry.read(from: &buf)
+                entries: FfiConverterSequenceTypeNativeRedisEntry.read(from: &buf), 
+                isBinary: FfiConverterBool.read(from: &buf), 
+                rawBase64: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2191,6 +2256,8 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
         FfiConverterInt64.write(value.ttl, into: &buf)
         FfiConverterString.write(value.valueText, into: &buf)
         FfiConverterSequenceTypeNativeRedisEntry.write(value.entries, into: &buf)
+        FfiConverterBool.write(value.isBinary, into: &buf)
+        FfiConverterOptionString.write(value.rawBase64, into: &buf)
     }
 }
 
@@ -2402,6 +2469,8 @@ public enum DbxError: Swift.Error {
     )
     case NotConnected(connectionId: String
     )
+    case SshHostKeyUntrusted(host: String, port: UInt16, algorithm: String, fingerprint: String, publicKeyOpenssh: String, previousFingerprint: String?
+    )
 }
 
 
@@ -2429,6 +2498,14 @@ public struct FfiConverterTypeDbxError: FfiConverterRustBuffer {
             )
         case 4: return .NotConnected(
             connectionId: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .SshHostKeyUntrusted(
+            host: try FfiConverterString.read(from: &buf), 
+            port: try FfiConverterUInt16.read(from: &buf), 
+            algorithm: try FfiConverterString.read(from: &buf), 
+            fingerprint: try FfiConverterString.read(from: &buf), 
+            publicKeyOpenssh: try FfiConverterString.read(from: &buf), 
+            previousFingerprint: try FfiConverterOptionString.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -2460,6 +2537,16 @@ public struct FfiConverterTypeDbxError: FfiConverterRustBuffer {
         case let .NotConnected(connectionId):
             writeInt(&buf, Int32(4))
             FfiConverterString.write(connectionId, into: &buf)
+            
+        
+        case let .SshHostKeyUntrusted(host,port,algorithm,fingerprint,publicKeyOpenssh,previousFingerprint):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(host, into: &buf)
+            FfiConverterUInt16.write(port, into: &buf)
+            FfiConverterString.write(algorithm, into: &buf)
+            FfiConverterString.write(fingerprint, into: &buf)
+            FfiConverterString.write(publicKeyOpenssh, into: &buf)
+            FfiConverterOptionString.write(previousFingerprint, into: &buf)
             
         }
     }
@@ -2978,6 +3065,14 @@ public func checkSqlRisk(engine: NativeEngineKind, sql: String) -> String?  {
     )
 })
 }
+public func isWriteSql(engine: NativeEngineKind, sql: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_dbx_ffi_fn_func_is_write_sql(
+        FfiConverterTypeNativeEngineKind_lower(engine),
+        FfiConverterString.lower(sql),$0
+    )
+})
+}
 public func splitSqlStatements(engine: NativeEngineKind, sql: String) -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_dbx_ffi_fn_func_split_sql_statements(
@@ -3005,7 +3100,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_func_check_sql_risk() != 20291) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dbx_ffi_checksum_func_is_write_sql() != 4561) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dbx_ffi_checksum_func_split_sql_statements() != 16583) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_cancel_query() != 9679) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_connect() != 8250) {
@@ -3015,6 +3116,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql() != 42657) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_cancellable() != 57279) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_transaction() != 40059) {
@@ -3096,6 +3200,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_test_connection() != 14608) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_trust_ssh_host_key() != 27457) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_constructor_dbxnativeengine_new() != 43007) {

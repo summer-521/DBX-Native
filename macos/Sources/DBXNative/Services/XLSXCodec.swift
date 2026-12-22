@@ -75,8 +75,13 @@ enum XLSXCodec {
         }
 
         var result: [XLSXSheetData] = []
+        let basePath = tempDir.standardizedFileURL.path
         for desc in sheetDescriptors {
             let sheetURL = xlDir.appendingPathComponent(desc.relativePath)
+            let resolvedPath = sheetURL.standardizedFileURL.path
+            guard resolvedPath.hasPrefix(basePath + "/") else {
+                throw XLSXError.invalidWorkbook("检测到非法工作表路径（路径穿越）：\(desc.relativePath)")
+            }
             guard fm.fileExists(atPath: sheetURL.path),
                   let data = try? Data(contentsOf: sheetURL)
             else { continue }
@@ -197,9 +202,10 @@ enum XLSXCodec {
         )
 
         if fm.fileExists(atPath: url.path) {
-            try fm.removeItem(at: url)
+            _ = try fm.replaceItemAt(url, withItemAt: stagedZip)
+        } else {
+            try fm.moveItem(at: stagedZip, to: url)
         }
-        try fm.moveItem(at: stagedZip, to: url)
     }
 
     // MARK: - Helpers
@@ -210,11 +216,12 @@ enum XLSXCodec {
         proc.arguments = arguments
         proc.currentDirectoryURL = currentDirectory
         let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
         try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit code \(proc.terminationStatus)"
             throw XLSXError.processFailed("处理 Excel 文件失败：\(errMsg)")
         }
@@ -277,6 +284,7 @@ private final class SharedStringsParser: NSObject, XMLParserDelegate {
     private var strings: [String] = []
     private var insideSI = false
     private var insideT = false
+    private var phoneticDepth = 0
     private var currentItem = ""
 
     static func parse(data: Data) -> [String] {
@@ -291,26 +299,32 @@ private final class SharedStringsParser: NSObject, XMLParserDelegate {
         let name = stripNS(elementName)
         if name == "si" {
             insideSI = true
+            phoneticDepth = 0
             currentItem = ""
-        } else if insideSI && name == "t" {
+        } else if insideSI && name == "rPh" {
+            phoneticDepth += 1
+        } else if insideSI && phoneticDepth == 0 && name == "t" {
             insideT = true
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if insideSI && insideT {
+        if insideSI && phoneticDepth == 0 && insideT {
             currentItem.append(string)
         }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let name = stripNS(elementName)
-        if name == "t" {
+        if name == "rPh" {
+            phoneticDepth = max(0, phoneticDepth - 1)
+        } else if name == "t" {
             insideT = false
         } else if name == "si" {
             strings.append(currentItem)
             insideSI = false
             insideT = false
+            phoneticDepth = 0
         }
     }
 }
@@ -368,7 +382,9 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
     private var nextFallbackCol = 0
     private var currentCellType = ""
     private var capturingValue = false
+    private var phoneticDepth = 0
     private var buffer = ""
+    private var inlineStringBuffer = ""
 
     init(sharedStrings: [String]) {
         self.sharedStrings = sharedStrings
@@ -394,12 +410,20 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         let name = stripNS(elementName)
         if name == "row" {
+            if let rStr = attributeDict["r"], let rowNum = Int(rStr), rowNum >= 1 {
+                let targetIndex = rowNum - 1
+                if targetIndex > rows.count && targetIndex <= rows.count + 100_000 {
+                    rows.append(contentsOf: repeatElement([String?](), count: targetIndex - rows.count))
+                }
+            }
             inRow = true
             currentRow = [:]
             currentRowMaxCol = -1
             nextFallbackCol = 0
         } else if inRow && name == "c" {
             inCell = true
+            phoneticDepth = 0
+            inlineStringBuffer = ""
             currentCellType = attributeDict["t"] ?? ""
             if let ref = attributeDict["r"], let colIdx = columnIndex(fromRef: ref) {
                 currentCellCol = colIdx
@@ -409,45 +433,61 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
                 nextFallbackCol += 1
             }
             buffer = ""
-        } else if inCell && (name == "v" || name == "t") {
+        } else if inCell && name == "rPh" {
+            phoneticDepth += 1
+        } else if inCell && phoneticDepth == 0 && (name == "v" || name == "t") {
             capturingValue = true
             buffer = ""
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if capturingValue {
+        if capturingValue && phoneticDepth == 0 {
             buffer.append(string)
         }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         let name = stripNS(elementName)
-        if name == "v" || name == "t" {
-            if capturingValue {
-                let decoded: String?
-                switch currentCellType {
-                case "s":
-                    if let idx = Int(buffer.trimmingCharacters(in: .whitespacesAndNewlines)),
-                       idx >= 0, idx < sharedStrings.count {
-                        decoded = sharedStrings[idx]
-                    } else {
+        if name == "rPh" {
+            phoneticDepth = max(0, phoneticDepth - 1)
+        } else if name == "v" || name == "t" {
+            if capturingValue && phoneticDepth == 0 {
+                if currentCellType == "inlineStr" && name == "t" {
+                    inlineStringBuffer.append(buffer)
+                } else {
+                    let decoded: String?
+                    switch currentCellType {
+                    case "s":
+                        if let idx = Int(buffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           idx >= 0, idx < sharedStrings.count {
+                            decoded = sharedStrings[idx]
+                        } else {
+                            decoded = buffer
+                        }
+                    case "b":
+                        decoded = buffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "true" : "false"
+                    default:
                         decoded = buffer
                     }
-                case "b":
-                    decoded = buffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "true" : "false"
-                default:
-                    decoded = buffer
-                }
-                currentRow[currentCellCol] = decoded
-                if currentCellCol > currentRowMaxCol {
-                    currentRowMaxCol = currentCellCol
+                    currentRow[currentCellCol] = decoded
+                    if currentCellCol > currentRowMaxCol {
+                        currentRowMaxCol = currentCellCol
+                    }
                 }
             }
             capturingValue = false
         } else if name == "c" {
+            if currentCellType == "inlineStr" {
+                currentRow[currentCellCol] = inlineStringBuffer.isEmpty ? nil : inlineStringBuffer
+                if !inlineStringBuffer.isEmpty && currentCellCol > currentRowMaxCol {
+                    currentRowMaxCol = currentCellCol
+                }
+            }
             inCell = false
             capturingValue = false
+            phoneticDepth = 0
+            inlineStringBuffer = ""
         } else if name == "row" {
             if currentRowMaxCol >= 0 {
                 var arr = Array<String?>(repeating: nil, count: currentRowMaxCol + 1)

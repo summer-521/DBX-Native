@@ -151,6 +151,7 @@ extension AppState {
         activeDesignerID = nil
         showingObjectBrowser = false
 
+        let tabID = tab.id
         do {
             let loadedCols = try await backend.getColumns(
                 connectionId: connectionID,
@@ -158,7 +159,7 @@ extension AppState {
                 schema: effectiveSchema,
                 table: tableName
             )
-            if let idx = activeTabIndex {
+            if let idx = tabIndex(for: tabID) {
                 sqlTabs[idx].columns = loadedCols
             }
             columnsByTable[tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName)] = loadedCols
@@ -166,9 +167,9 @@ extension AppState {
             errorMessage = formatError(error)
         }
 
-        await runCurrentSQL(bypassSafetyCheck: true)
-        await fetchCurrentTableRowCount()
-        await loadCurrentTabIndexesAndDDL()
+        await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
+        await fetchCurrentTableRowCount(tabID: tabID)
+        await loadCurrentTabIndexesAndDDL(tabID: tabID)
     }
 
     // MARK: - 表分页、排序、筛选与刷新
@@ -179,6 +180,7 @@ extension AppState {
               let table = sqlTabs[idx].tableName
         else { return }
 
+        let tabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
         let schema = sqlTabs[idx].schema
         let isPG = isPostgreSQL(connectionID: connID)
@@ -200,15 +202,17 @@ extension AppState {
         let offsetPart = offset > 0 ? " OFFSET \(offset)" : ""
 
         sqlTabs[idx].sqlText = "SELECT *\nFROM \(target)\(wherePart)\(orderPart)\nLIMIT \(limit)\(offsetPart);"
-        await runCurrentSQL(bypassSafetyCheck: true)
-        await fetchCurrentTableRowCount()
+        await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
+        await fetchCurrentTableRowCount(tabID: tabID)
     }
 
-    func fetchCurrentTableRowCount() async {
-        guard let idx = activeTabIndex,
+    func fetchCurrentTableRowCount(tabID: UUID? = nil) async {
+        let targetTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: targetTabID),
               let db = sqlTabs[idx].database,
               let table = sqlTabs[idx].tableName
         else { return }
+        let resolvedTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
         let schema = sqlTabs[idx].schema
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
@@ -218,7 +222,7 @@ extension AppState {
         if let res = try? await backend.executeSQL(connectionId: connID, sql: countSQL, database: db, schema: schema),
            let raw = res.rows.first?.first ?? nil,
            let count = Int64(raw) {
-            if let currentIdx = sqlTabs.firstIndex(where: { $0.id == sqlTabs[idx].id }) {
+            if let currentIdx = tabIndex(for: resolvedTabID) {
                 sqlTabs[currentIdx].totalRowCount = count
             }
         }
@@ -273,18 +277,21 @@ extension AppState {
 
     func switchTableViewMode(_ mode: TableTabMode) async {
         guard let idx = activeTabIndex else { return }
+        let tabID = sqlTabs[idx].id
         sqlTabs[idx].viewMode = mode
         if (mode == .structure && sqlTabs[idx].columns.isEmpty)
             || (mode == .ddl && sqlTabs[idx].tableDDL.isEmpty) {
-            await loadCurrentTabIndexesAndDDL()
+            await loadCurrentTabIndexesAndDDL(tabID: tabID)
         }
     }
 
-    func loadCurrentTabIndexesAndDDL() async {
-        guard let idx = activeTabIndex,
+    func loadCurrentTabIndexesAndDDL(tabID: UUID? = nil) async {
+        let targetTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: targetTabID),
               let db = sqlTabs[idx].database,
               let table = sqlTabs[idx].tableName
         else { return }
+        let resolvedTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
         let schema = sqlTabs[idx].schema
 
@@ -295,7 +302,7 @@ extension AppState {
             let loadedCols = try await cols
             let loadedIdxs = try await idxs
             let loadedDDL = try await ddl
-            if let currentIdx = sqlTabs.firstIndex(where: { $0.id == sqlTabs[idx].id }) {
+            if let currentIdx = tabIndex(for: resolvedTabID) {
                 sqlTabs[currentIdx].columns = loadedCols
                 sqlTabs[currentIdx].indexes = loadedIdxs
                 sqlTabs[currentIdx].tableDDL = loadedDDL
@@ -329,9 +336,9 @@ extension AppState {
             selectedSchema = nil
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             if !connectedIDs.contains(toConnectionID) {
@@ -361,6 +368,14 @@ extension AppState {
             }
             persistSessionTabs()
         } catch {
+            if let prompt = extractSSHHostKeyPrompt(from: error) {
+                pendingSSHHostKeyPrompt = prompt
+                pendingSSHHostKeyRetry = { [weak self] in
+                    await self?.switchTabConnection(tabID: tabID, toConnectionID: toConnectionID)
+                }
+                statusMessage = "等待确认 SSH 主机指纹"
+                return
+            }
             let formatted = formatError(error)
             errorMessage = formatted
             statusMessage = "切换连接失败"
@@ -434,36 +449,33 @@ extension AppState {
 
     // MARK: - 只读保护检测、查询中止与手动事务控制
 
-    func isWriteSQL(_ sql: String) -> Bool {
-        // 去除前导注释与空白后检查首关键字
-        var s = sql.trimmingCharacters(in: .whitespacesAndNewlines)
-        while true {
-            if s.hasPrefix("--") {
-                if let nl = s.firstIndex(of: "\n") {
-                    s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    continue
-                }
-                return false
+    func isWriteSQL(_ sql: String, engine: DatabaseEngine? = nil) -> Bool {
+        let resolvedEngine: DatabaseEngine = {
+            if let engine { return engine }
+            if let connID = activeTab?.connectionID ?? selectedProfileID {
+                return self.engine(for: connID)
             }
-            if s.hasPrefix("/*"), let endRange = s.range(of: "*/") {
-                s = String(s[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                continue
-            }
-            break
-        }
-        let firstWord = s.split(whereSeparator: { $0.isWhitespace || $0 == "(" || $0 == ";" }).first?.uppercased() ?? ""
-        let writeKeywords: Set<String> = [
-            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE",
-            "CREATE", "REPLACE", "GRANT", "REVOKE", "RENAME", "MERGE", "CALL", "LOAD"
-        ]
-        return writeKeywords.contains(firstWord)
+            return .mysql
+        }()
+        return backend.isWriteSQL(engine: resolvedEngine, sql: sql)
     }
 
     func cancelActiveQuery() {
-        activeQueryTask?.cancel()
+        let prevTask = activeQueryTask
+        let prevQueryID = activeQueryID
+        let prevBusyToken = activeQueryBusyToken
         activeQueryTask = nil
+        activeQueryID = nil
+        activeQueryRunID = nil
+        activeQueryBusyToken = nil
         isQueryRunning = false
-        isBusy = false
+        if let prevBusyToken {
+            endBusy(prevBusyToken)
+        }
+        prevTask?.cancel()
+        if let prevQueryID {
+            Task { await backend.cancelQuery(queryId: prevQueryID) }
+        }
         if let idx = activeTabIndex {
             sqlTabs[idx].statusMessage = "查询已取消"
             sqlTabs[idx].executionLogs.append(
@@ -483,7 +495,10 @@ extension AppState {
 
     func toggleTransactionMode() async {
         guard let idx = activeTabIndex else { return }
+        let targetTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
+        let db = sqlTabs[idx].database
+        let schema = sqlTabs[idx].schema
         if isReadOnlyConnection(connID) {
             errorMessage = "当前连接已开启只读保护模式，无法开启写入事务。"
             return
@@ -495,32 +510,38 @@ extension AppState {
                 _ = try await backend.executeSQL(
                     connectionId: connID,
                     sql: "BEGIN",
-                    database: sqlTabs[idx].database,
-                    schema: sqlTabs[idx].schema
+                    database: db,
+                    schema: schema
                 )
-                sqlTabs[idx].hasOpenTransaction = true
-                sqlTabs[idx].executionLogs.append(
-                    QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）")
-                )
+                if let currentIdx = tabIndex(for: targetTabID) {
+                    sqlTabs[currentIdx].hasOpenTransaction = true
+                    sqlTabs[currentIdx].executionLogs.append(
+                        QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）")
+                    )
+                }
                 statusMessage = "已开启手动事务 (BEGIN)"
             } catch {
-                sqlTabs[idx].manualTransactionMode = false
+                if let currentIdx = tabIndex(for: targetTabID) {
+                    sqlTabs[currentIdx].manualTransactionMode = false
+                }
                 errorMessage = formatError(error)
             }
         } else {
             if sqlTabs[idx].hasOpenTransaction {
-                await commitTransaction()
+                await commitTransaction(tabID: targetTabID)
             }
-            if let currentIdx = activeTabIndex {
+            if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].manualTransactionMode = false
             }
             statusMessage = "已切换回自动提交模式"
         }
     }
 
-    func commitTransaction() async {
-        guard let idx = activeTabIndex else { return }
+    func commitTransaction(tabID: UUID? = nil) async {
+        let resolvedTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
+        let targetTabID = tab.id
         do {
             _ = try await backend.executeSQL(
                 connectionId: tab.connectionID,
@@ -528,18 +549,24 @@ extension AppState {
                 database: tab.database,
                 schema: tab.schema
             )
-            sqlTabs[idx].hasOpenTransaction = false
-            sqlTabs[idx].executionLogs.append(
-                QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)")
-            )
-            if sqlTabs[idx].manualTransactionMode {
-                _ = try? await backend.executeSQL(
+            var shouldReopen = false
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].executionLogs.append(
+                    QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)")
+                )
+                shouldReopen = sqlTabs[currentIdx].manualTransactionMode
+            }
+            if shouldReopen {
+                let beginRes = try? await backend.executeSQL(
                     connectionId: tab.connectionID,
                     sql: "BEGIN",
                     database: tab.database,
                     schema: tab.schema
                 )
-                sqlTabs[idx].hasOpenTransaction = true
+                if let afterBeginIdx = tabIndex(for: targetTabID), beginRes != nil {
+                    sqlTabs[afterBeginIdx].hasOpenTransaction = true
+                }
             }
             statusMessage = "事务已提交 (COMMIT)"
         } catch {
@@ -547,9 +574,11 @@ extension AppState {
         }
     }
 
-    func rollbackTransaction() async {
-        guard let idx = activeTabIndex else { return }
+    func rollbackTransaction(tabID: UUID? = nil) async {
+        let resolvedTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
+        let targetTabID = tab.id
         do {
             _ = try await backend.executeSQL(
                 connectionId: tab.connectionID,
@@ -557,18 +586,24 @@ extension AppState {
                 database: tab.database,
                 schema: tab.schema
             )
-            sqlTabs[idx].hasOpenTransaction = false
-            sqlTabs[idx].executionLogs.append(
-                QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)")
-            )
-            if sqlTabs[idx].manualTransactionMode {
-                _ = try? await backend.executeSQL(
+            var shouldReopen = false
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].executionLogs.append(
+                    QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)")
+                )
+                shouldReopen = sqlTabs[currentIdx].manualTransactionMode
+            }
+            if shouldReopen {
+                let beginRes = try? await backend.executeSQL(
                     connectionId: tab.connectionID,
                     sql: "BEGIN",
                     database: tab.database,
                     schema: tab.schema
                 )
-                sqlTabs[idx].hasOpenTransaction = true
+                if let afterBeginIdx = tabIndex(for: targetTabID), beginRes != nil {
+                    sqlTabs[afterBeginIdx].hasOpenTransaction = true
+                }
             }
             statusMessage = "事务已回滚 (ROLLBACK)"
         } catch {
@@ -653,15 +688,17 @@ extension AppState {
         bypassSafetyCheck: Bool = false,
         connectionIDOverride: String? = nil,
         databaseOverride: String? = nil,
-        schemaOverride: String? = nil
+        schemaOverride: String? = nil,
+        targetTabID: UUID? = nil
     ) async {
-        let targetIdx = activeTabIndex
-        let connID = connectionIDOverride ?? (targetIdx.map { sqlTabs[$0].connectionID }) ?? selectedProfileID
+        let resolvedTabID = targetTabID ?? activeTabID
+        let initialIdx = tabIndex(for: resolvedTabID)
+        let connID = connectionIDOverride ?? (initialIdx.map { sqlTabs[$0].connectionID }) ?? selectedProfileID
         guard let connID else { return }
-        let db = databaseOverride ?? (targetIdx.map { sqlTabs[$0].database ?? selectedDatabase } ?? selectedDatabase)
-        let schema = schemaOverride ?? (targetIdx.map { sqlTabs[$0].schema ?? selectedSchema } ?? selectedSchema)
+        let db = databaseOverride ?? (initialIdx.map { sqlTabs[$0].database ?? selectedDatabase } ?? selectedDatabase)
+        let schema = schemaOverride ?? (initialIdx.map { sqlTabs[$0].schema ?? selectedSchema } ?? selectedSchema)
 
-        let sourceSQL = overrideSQL ?? (targetIdx.map { sqlTabs[$0].sqlText } ?? "")
+        let sourceSQL = overrideSQL ?? (initialIdx.map { sqlTabs[$0].sqlText } ?? "")
         let trimmed = sourceSQL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -670,9 +707,9 @@ extension AppState {
         let execList = statements.isEmpty ? [trimmed] : statements
 
         // 只读保护拦截
-        if isReadOnlyConnection(connID), execList.contains(where: { isWriteSQL($0) }) {
+        if isReadOnlyConnection(connID), execList.contains(where: { isWriteSQL($0, engine: eng) }) {
             let roMsg = "当前连接已开启只读保护模式，已阻止写入/修改/删除操作。如需修改请在连接设置中关闭只读保护。"
-            if let idx = targetIdx, idx < sqlTabs.count {
+            if let idx = tabIndex(for: resolvedTabID) {
                 sqlTabs[idx].errorMessage = roMsg
                 sqlTabs[idx].statusMessage = "只读模式已拦截"
                 sqlTabs[idx].executionLogs.append(
@@ -699,20 +736,44 @@ extension AppState {
             guard connectedIDs.contains(connID) else { return }
         }
 
-        activeQueryTask?.cancel()
-        isBusy = true
+        let prevTask = activeQueryTask
+        let prevQueryID = activeQueryID
+        let prevBusyToken = activeQueryBusyToken
+        activeQueryTask = nil
+        activeQueryID = nil
+        activeQueryRunID = nil
+        activeQueryBusyToken = nil
+        prevTask?.cancel()
+        if let prevBusyToken {
+            endBusy(prevBusyToken)
+        }
+        if let prevQueryID {
+            Task { await backend.cancelQuery(queryId: prevQueryID) }
+        }
+
+        let runID = UUID()
+        let queryID = UUID().uuidString
+        let busyToken = beginBusy()
+        activeQueryRunID = runID
+        activeQueryID = queryID
+        activeQueryBusyToken = busyToken
         isQueryRunning = true
         errorMessage = nil
-        if let idx = targetIdx, idx < sqlTabs.count {
+        if let idx = tabIndex(for: resolvedTabID) {
             sqlTabs[idx].errorMessage = nil
             sqlTabs[idx].showingMessages = false
         }
 
         let task = Task { @MainActor in
             defer {
-                isBusy = false
-                isQueryRunning = false
-                activeQueryTask = nil
+                endBusy(busyToken)
+                if activeQueryRunID == runID {
+                    isQueryRunning = false
+                    activeQueryTask = nil
+                    activeQueryID = nil
+                    activeQueryRunID = nil
+                    activeQueryBusyToken = nil
+                }
             }
 
             do {
@@ -727,7 +788,8 @@ extension AppState {
                         connectionId: connID,
                         sql: stmt,
                         database: db,
-                        schema: schema
+                        schema: schema,
+                        queryId: queryID
                     )
                     try Task.checkCancellation()
                     totalAffected += res.affectedRows
@@ -740,7 +802,7 @@ extension AppState {
                             result: res
                         )
                     )
-                    if let idx = targetIdx, idx < sqlTabs.count {
+                    if let idx = tabIndex(for: resolvedTabID) {
                         let summary = res.columns.isEmpty
                             ? "影响 \(res.affectedRows) 行 · \(res.executionTimeMs) ms"
                             : "返回 \(res.rows.count) 行 · \(res.executionTimeMs) ms"
@@ -772,7 +834,7 @@ extension AppState {
                         combinedResult = finalRes
                     }
 
-                    if let idx = targetIdx, idx < sqlTabs.count {
+                    if let idx = tabIndex(for: resolvedTabID) {
                         let preferredIndex = collectedResults.firstIndex(where: { !$0.result.columns.isEmpty }) ?? max(0, collectedResults.count - 1)
                         let displayResult = execList.count > 1
                             ? (collectedResults.indices.contains(preferredIndex) ? collectedResults[preferredIndex].result : combinedResult)
@@ -819,14 +881,18 @@ extension AppState {
                         await loadDatabaseObjects(connectionID: connID, database: db, schema: schema, forceRefresh: true)
                     }
                 }
-            } catch is CancellationError {
-                if let idx = targetIdx, idx < sqlTabs.count {
-                    sqlTabs[idx].statusMessage = "查询已取消"
-                }
-                statusMessage = "查询已取消"
             } catch {
+                if isQueryCanceledError(error) {
+                    if let idx = tabIndex(for: resolvedTabID) {
+                        sqlTabs[idx].statusMessage = "查询已取消"
+                    }
+                    if activeQueryRunID == runID {
+                        statusMessage = "查询已取消"
+                    }
+                    return
+                }
                 let formatted = formatError(error)
-                if let idx = targetIdx, idx < sqlTabs.count {
+                if let idx = tabIndex(for: resolvedTabID) {
                     if sqlTabs[idx].tableName == nil {
                         sqlTabs[idx].result = nil
                         sqlTabs[idx].resultSets = []
@@ -921,10 +987,12 @@ extension AppState {
               let table = sqlTabs[idx].tableName
         else { return }
 
+        let targetTabID = sqlTabs[idx].id
         let edits = sqlTabs[idx].pendingEdits
         guard !edits.isEmpty else { return }
 
         let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "提交单元格修改") else { return }
         let schema = sqlTabs[idx].schema
         let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
         guard !pkColumns.isEmpty else {
@@ -944,7 +1012,7 @@ extension AppState {
                 guard coord.col < result.columns.count else { return nil }
                 let colName = quoteIdent(result.columns[coord.col], isPG: isPG)
                 let newVal = edits[coord] ?? nil
-                return "\(colName) = \(sqlLiteral(newVal))"
+                return "\(colName) = \(sqlLiteral(newVal, isPG: isPG))"
             }
             guard !setClauses.isEmpty else { continue }
 
@@ -952,7 +1020,7 @@ extension AppState {
                 guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
                 let colName = quoteIdent(pk.name, isPG: isPG)
                 if let val = row[pkIdx] {
-                    return "\(colName) = \(sqlLiteral(val))"
+                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
                 } else {
                     return "\(colName) IS NULL"
                 }
@@ -966,9 +1034,9 @@ extension AppState {
             statements.append("UPDATE \(target) SET \(setClauses.joined(separator: ", ")) WHERE \(whereClauses.joined(separator: " AND "));")
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             _ = try await backend.executeSQLTransaction(
@@ -977,9 +1045,11 @@ extension AppState {
                 database: db,
                 schema: schema
             )
-            sqlTabs[idx].pendingEdits = [:]
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].pendingEdits = [:]
+            }
             statusMessage = "已事务提交 \(statements.count) 条更新"
-            await runCurrentSQL(bypassSafetyCheck: true)
+            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
         } catch {
             errorMessage = formatError(error)
             statusMessage = "提交修改失败（已回滚）"
@@ -994,7 +1064,9 @@ extension AppState {
               rowIdx >= 0, rowIdx < result.rows.count
         else { return }
 
+        let targetTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "删除数据行") else { return }
         let schema = sqlTabs[idx].schema
         let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
         guard !pkColumns.isEmpty else {
@@ -1008,7 +1080,7 @@ extension AppState {
             guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
             let colName = quoteIdent(pk.name, isPG: isPG)
             if let val = row[pkIdx] {
-                return "\(colName) = \(sqlLiteral(val))"
+                return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
             }
             return "\(colName) IS NULL"
         }
@@ -1022,15 +1094,15 @@ extension AppState {
             ? "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND "));"
             : "DELETE FROM \(target) WHERE \(whereClauses.joined(separator: " AND ")) LIMIT 1;"
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             _ = try await backend.executeSQL(connectionId: connID, sql: finalSQL, database: db, schema: schema)
             statusMessage = "已删除第 #\(rowIdx + 1) 行"
-            await runCurrentSQL(bypassSafetyCheck: true)
-            await fetchCurrentTableRowCount()
+            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
+            await fetchCurrentTableRowCount(tabID: targetTabID)
         } catch {
             errorMessage = formatError(error)
             statusMessage = "删除行失败"
@@ -1051,7 +1123,9 @@ extension AppState {
               let table = sqlTabs[idx].tableName
         else { return }
 
+        let targetTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "批量删除数据行") else { return }
         let schema = sqlTabs[idx].schema
         let pkColumns = sqlTabs[idx].columns.filter { $0.isPrimaryKey }
         guard !pkColumns.isEmpty else {
@@ -1070,7 +1144,7 @@ extension AppState {
                 guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
                 let colName = quoteIdent(pk.name, isPG: isPG)
                 if let val = row[pkIdx] {
-                    return "\(colName) = \(sqlLiteral(val))"
+                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
                 }
                 return "\(colName) IS NULL"
             }
@@ -1087,9 +1161,9 @@ extension AppState {
 
         guard !statements.isEmpty else { return }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             _ = try await backend.executeSQLTransaction(
@@ -1099,8 +1173,8 @@ extension AppState {
                 schema: schema
             )
             statusMessage = "已事务删除 \(statements.count) 行"
-            await runCurrentSQL(bypassSafetyCheck: true)
-            await fetchCurrentTableRowCount()
+            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
+            await fetchCurrentTableRowCount(tabID: targetTabID)
         } catch {
             errorMessage = formatError(error)
             statusMessage = "批量删除行失败（已回滚）"
@@ -1113,7 +1187,9 @@ extension AppState {
               let table = sqlTabs[idx].tableName
         else { return }
 
+        let targetTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "插入数据行") else { return }
         let schema = sqlTabs[idx].schema
         let isPG = isPostgreSQL(connectionID: connID)
         let nonEmpty = values.filter { !$0.value.isEmpty }
@@ -1127,20 +1203,20 @@ extension AppState {
             let colList = orderedCols.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
             let valList = orderedCols.map { colName -> String in
                 let raw = nonEmpty[colName] ?? ""
-                return raw.uppercased() == "NULL" ? "NULL" : sqlLiteral(raw)
+                return raw.uppercased() == "NULL" ? "NULL" : sqlLiteral(raw, isPG: isPG)
             }.joined(separator: ", ")
             sql = "INSERT INTO \(target) (\(colList)) VALUES (\(valList));"
         }
 
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         do {
             _ = try await backend.executeSQL(connectionId: connID, sql: sql, database: db, schema: schema)
             statusMessage = "已插入 1 行新数据"
-            await runCurrentSQL(bypassSafetyCheck: true)
-            await fetchCurrentTableRowCount()
+            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
+            await fetchCurrentTableRowCount(tabID: targetTabID)
         } catch {
             errorMessage = formatError(error)
             statusMessage = "插入行失败"
@@ -1191,9 +1267,9 @@ extension AppState {
         tableName: String,
         format: ExportFormat
     ) async {
-        isBusy = true
+        let busyToken = beginBusy()
         errorMessage = nil
-        defer { isBusy = false }
+        defer { endBusy(busyToken) }
 
         let isPG = isPostgreSQL(connectionID: connectionID)
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
@@ -1259,7 +1335,7 @@ extension AppState {
             let colList = result.columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
             let lines = result.rows.map { row -> String in
                 let vals = (0..<result.columns.count).map { i -> String in
-                    sqlLiteral(i < row.count ? row[i] : nil)
+                    sqlLiteral(i < row.count ? row[i] : nil, isPG: isPG)
                 }
                 return "INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals.joined(separator: ", ")));"
             }

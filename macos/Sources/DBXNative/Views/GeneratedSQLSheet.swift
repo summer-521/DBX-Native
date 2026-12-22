@@ -208,7 +208,15 @@ struct GeneratedSQLSheet: View {
             return trimmed.lowercased()
         }
 
-        return "'\(raw.replacingOccurrences(of: "'", with: "''"))'"
+        if request.isPostgreSQL {
+            let escaped = raw.replacingOccurrences(of: "\0", with: "")
+                .replacingOccurrences(of: "'", with: "''")
+            return "'\(escaped)'"
+        }
+        let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\0", with: "\\0")
+            .replacingOccurrences(of: "'", with: "''")
+        return "'\(escaped)'"
     }
 
     private var effectiveKeyIndices: [Int] {

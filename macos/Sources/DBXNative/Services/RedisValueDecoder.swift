@@ -43,8 +43,7 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
                 let decompressed = try Self.inflateRawDeflate(bytes)
                 return .success(Self.formatDecodedBytes(decompressed))
             case .base64:
-                let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let data = Data(base64Encoded: trimmed, options: [.ignoreUnknownCharacters]),
+                guard let data = Self.decodeStrictBase64(rawValue),
                       !data.isEmpty
                 else {
                     throw DecodeError.failed("内容不是有效的 Base64 编码")
@@ -81,11 +80,70 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
 
     // MARK: - 字节与文本格式化
 
+    private static let maxDecompressedBytes = 16 * 1024 * 1024
+    private static let maxNestingDepth = 64
+
+    static func decodeStrictBase64(_ text: String) -> Data? {
+        var stripped = ""
+        stripped.reserveCapacity(text.count)
+        var hasStandardChars = false
+        var hasURLSafeChars = false
+
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x20, 0x09, 0x0a, 0x0d:
+                continue
+            case UInt32(ascii: "+"), UInt32(ascii: "/"):
+                hasStandardChars = true
+                stripped.unicodeScalars.append(scalar)
+            case UInt32(ascii: "-"), UInt32(ascii: "_"):
+                hasURLSafeChars = true
+                stripped.unicodeScalars.append(scalar)
+            case UInt32(ascii: "A")...UInt32(ascii: "Z"),
+                 UInt32(ascii: "a")...UInt32(ascii: "z"),
+                 UInt32(ascii: "0")...UInt32(ascii: "9"),
+                 UInt32(ascii: "="):
+                stripped.unicodeScalars.append(scalar)
+            default:
+                return nil
+            }
+        }
+
+        guard stripped.count >= 4, !(hasStandardChars && hasURLSafeChars) else {
+            return nil
+        }
+
+        if let eqIdx = stripped.firstIndex(of: "=") {
+            let suffix = stripped[eqIdx...]
+            guard suffix.count <= 2, suffix.allSatisfy({ $0 == "=" }) else {
+                return nil
+            }
+        }
+
+        var normalized = stripped
+        if hasURLSafeChars {
+            normalized = normalized
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+        }
+
+        let rem = normalized.count % 4
+        if rem == 1 {
+            return nil
+        }
+        if rem != 0 {
+            if hasURLSafeChars && !normalized.contains("=") {
+                normalized.append(String(repeating: "=", count: 4 - rem))
+            } else {
+                return nil
+            }
+        }
+
+        return Data(base64Encoded: normalized)
+    }
+
     private func extractBinaryBytes(from rawValue: String) -> Data {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty,
-           let b64 = Data(base64Encoded: trimmed, options: [.ignoreUnknownCharacters]),
-           !b64.isEmpty {
+        if let b64 = Self.decodeStrictBase64(rawValue), !b64.isEmpty {
             return b64
         }
         return Data(rawValue.utf8)
@@ -98,17 +156,64 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
         return data.map { String(format: "%02x", $0) }.joined(separator: " ")
     }
 
+    private static func sanitizeForJSON(_ value: Any) -> Any {
+        if value is NSNull { return NSNull() }
+        if let b = value as? Bool { return b }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            let d = num.doubleValue
+            if d.isNaN { return "NaN" }
+            if d.isInfinite { return d > 0 ? "Infinity" : "-Infinity" }
+            return num
+        }
+        if let d = value as? Double {
+            if d.isNaN { return "NaN" }
+            if d.isInfinite { return d > 0 ? "Infinity" : "-Infinity" }
+            return d
+        }
+        if let f = value as? Float {
+            if f.isNaN { return "NaN" }
+            if f.isInfinite { return f > 0 ? "Infinity" : "-Infinity" }
+            return Double(f)
+        }
+        if let arr = value as? [Any] {
+            return arr.map { sanitizeForJSON($0) }
+        }
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeForJSON(v)
+            }
+            return out
+        }
+        if let dict = value as? [AnyHashable: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[String(describing: k)] = sanitizeForJSON(v)
+            }
+            return out
+        }
+        if let s = value as? String { return s }
+        return String(describing: value)
+    }
+
     private static func prettyJSON(from object: Any) throws -> String {
-        if JSONSerialization.isValidJSONObject(object) {
-            let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        let sanitized = sanitizeForJSON(object)
+        if let b = sanitized as? Bool { return b ? "true" : "false" }
+        if JSONSerialization.isValidJSONObject(sanitized) {
+            let data = try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys])
             if let str = String(data: data, encoding: .utf8) {
                 return str
             }
         }
-        if let s = object as? String { return s }
-        if let n = object as? NSNumber { return n.stringValue }
-        if object is NSNull { return "null" }
-        return String(describing: object)
+        if let s = sanitized as? String { return s }
+        if let n = sanitized as? NSNumber { return n.stringValue }
+        if sanitized is NSNull { return "null" }
+        return String(describing: sanitized)
     }
 
     // MARK: - GZip / Zlib / Deflate 解压
@@ -196,6 +301,9 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
                 let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 let produced = bufferSize - stream.dst_size
                 if produced > 0 {
+                    guard output.count + produced <= maxDecompressedBytes else {
+                        throw DecodeError.failed("解压后数据超过 16 MB 安全上限")
+                    }
                     output.append(dstBuffer, count: produced)
                 }
 
@@ -214,7 +322,7 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
         return output
     }
 
-    // MARK: - Unicode 反转义 (\uXXXX / \uD800..\uDFFF)
+    // MARK: - Unicode 反转义 (\uXXXX / \UXXXXXXXX / \uD800..\uDFFF)
 
     private static func unescapeUnicode(_ input: String) -> String {
         var result = ""
@@ -230,31 +338,48 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
 
         while idx < input.endIndex {
             let nextIdx = input.index(after: idx)
-            if input[idx] == "\\",
-               nextIdx < input.endIndex,
-               input[nextIdx] == "u" || input[nextIdx] == "U",
-               let hexEnd = input.index(idx, offsetBy: 6, limitedBy: input.endIndex) {
-                let hexStart = input.index(idx, offsetBy: 2)
-                let hexSlice = input[hexStart..<hexEnd]
-                if let codeUnit = UInt16(hexSlice, radix: 16) {
-                    if (0xD800...0xDBFF).contains(codeUnit) {
-                        flushPendingHigh()
-                        utf16PendingHigh = codeUnit
-                    } else if (0xDC00...0xDFFF).contains(codeUnit), let high = utf16PendingHigh {
-                        let combined = 0x10000 + ((UInt32(high) - 0xD800) << 10) + (UInt32(codeUnit) - 0xDC00)
-                        if let scalar = UnicodeScalar(combined) {
+            if input[idx] == "\\", nextIdx < input.endIndex {
+                let esc = input[nextIdx]
+                if esc == "\\" {
+                    flushPendingHigh()
+                    result.append("\\\\")
+                    idx = input.index(after: nextIdx)
+                    continue
+                }
+                if esc == "u",
+                   let hexEnd = input.index(idx, offsetBy: 6, limitedBy: input.endIndex) {
+                    let hexStart = input.index(idx, offsetBy: 2)
+                    if let codeUnit = UInt16(input[hexStart..<hexEnd], radix: 16) {
+                        if (0xD800...0xDBFF).contains(codeUnit) {
+                            flushPendingHigh()
+                            utf16PendingHigh = codeUnit
+                        } else if (0xDC00...0xDFFF).contains(codeUnit), let high = utf16PendingHigh {
+                            let combined = 0x10000 + ((UInt32(high) - 0xD800) << 10) + (UInt32(codeUnit) - 0xDC00)
+                            if let scalar = UnicodeScalar(combined) {
+                                result.append(Character(scalar))
+                            }
+                            utf16PendingHigh = nil
+                        } else if let scalar = UnicodeScalar(codeUnit) {
+                            flushPendingHigh()
                             result.append(Character(scalar))
+                        } else {
+                            flushPendingHigh()
+                            result.append(contentsOf: input[idx..<hexEnd])
                         }
-                        utf16PendingHigh = nil
-                    } else if let scalar = UnicodeScalar(codeUnit) {
+                        idx = hexEnd
+                        continue
+                    }
+                }
+                if esc == "U",
+                   let hexEnd = input.index(idx, offsetBy: 10, limitedBy: input.endIndex) {
+                    let hexStart = input.index(idx, offsetBy: 2)
+                    if let codePoint = UInt32(input[hexStart..<hexEnd], radix: 16),
+                       let scalar = UnicodeScalar(codePoint) {
                         flushPendingHigh()
                         result.append(Character(scalar))
-                    } else {
-                        flushPendingHigh()
-                        result.append(contentsOf: input[idx..<hexEnd])
+                        idx = hexEnd
+                        continue
                     }
-                    idx = hexEnd
-                    continue
                 }
             }
             flushPendingHigh()
@@ -267,7 +392,10 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
 
     // MARK: - Protobuf 无 Schema 线格式解析
 
-    private static func decodeProtobufMessage(_ data: Data) throws -> [String: Any] {
+    private static func decodeProtobufMessage(_ data: Data, depth: Int = 0) throws -> [String: Any] {
+        guard depth < maxNestingDepth else {
+            throw DecodeError.failed("Protobuf 嵌套层级过深")
+        }
         let bytes = [UInt8](data)
         guard !bytes.isEmpty else {
             throw DecodeError.failed("Protobuf 数据为空")
@@ -334,9 +462,17 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
                 let len = Int(len64)
                 let slice = Data(bytes[offset..<(offset + len)])
                 offset += len
-                if let str = String(data: slice, encoding: .utf8), isPrintableText(str) {
+                let hasControlOrTagByte = slice.contains { $0 < 0x20 && $0 != 0x09 && $0 != 0x0d }
+                if hasControlOrTagByte,
+                   !slice.isEmpty,
+                   let nested = try? decodeProtobufMessage(slice, depth: depth + 1),
+                   !nested.isEmpty {
+                    appendValue(key, nested)
+                } else if let str = String(data: slice, encoding: .utf8), isPrintableText(str) {
                     appendValue(key, str)
-                } else if !slice.isEmpty, let nested = try? decodeProtobufMessage(slice), !nested.isEmpty {
+                } else if !slice.isEmpty,
+                          let nested = try? decodeProtobufMessage(slice, depth: depth + 1),
+                          !nested.isEmpty {
                     appendValue(key, nested)
                 } else {
                     appendValue(key, slice.map { String(format: "%02x", $0) }.joined())
@@ -395,12 +531,15 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
         }
 
         func readData(_ count: Int) throws -> Data {
-            guard offset + count <= bytes.count else { throw DecodeError.failed("MessagePack 字节串截断") }
+            guard count >= 0, offset + count <= bytes.count else { throw DecodeError.failed("MessagePack 字节串截断") }
             defer { offset += count }
             return Data(bytes[offset..<(offset + count)])
         }
 
-        func parseValue() throws -> Any {
+        func parseValue(depth: Int) throws -> Any {
+            guard depth < maxNestingDepth else {
+                throw DecodeError.failed("MessagePack 嵌套层级过深")
+            }
             let b = try readByte()
             switch b {
             case 0x00...0x7f:
@@ -408,9 +547,9 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             case 0xe0...0xff:
                 return Int(Int8(bitPattern: b))
             case 0x80...0x8f:
-                return try parseMap(count: Int(b & 0x0f))
+                return try parseMap(count: Int(b & 0x0f), depth: depth + 1)
             case 0x90...0x9f:
-                return try parseArray(count: Int(b & 0x0f))
+                return try parseArray(count: Int(b & 0x0f), depth: depth + 1)
             case 0xa0...0xbf:
                 let d = try readData(Int(b & 0x1f))
                 return String(data: d, encoding: .utf8) ?? d.base64EncodedString()
@@ -462,39 +601,46 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
                 let d = try readData(Int(try readIntBE(4)))
                 return String(data: d, encoding: .utf8) ?? d.base64EncodedString()
             case 0xdc:
-                return try parseArray(count: Int(try readIntBE(2)))
+                return try parseArray(count: Int(try readIntBE(2)), depth: depth + 1)
             case 0xdd:
-                return try parseArray(count: Int(try readIntBE(4)))
+                return try parseArray(count: Int(try readIntBE(4)), depth: depth + 1)
             case 0xde:
-                return try parseMap(count: Int(try readIntBE(2)))
+                return try parseMap(count: Int(try readIntBE(2)), depth: depth + 1)
             case 0xdf:
-                return try parseMap(count: Int(try readIntBE(4)))
+                return try parseMap(count: Int(try readIntBE(4)), depth: depth + 1)
             default:
                 throw DecodeError.failed(String(format: "不支持的 MessagePack 标记 0x%02x", b))
             }
         }
 
-        func parseArray(count: Int) throws -> [Any] {
+        func parseArray(count: Int, depth: Int) throws -> [Any] {
+            guard count >= 0, count <= bytes.count - offset else {
+                throw DecodeError.failed("MessagePack 数组长度超出剩余字节")
+            }
             var arr: [Any] = []
             arr.reserveCapacity(min(count, 1024))
             for _ in 0..<count {
-                arr.append(try parseValue())
+                arr.append(try parseValue(depth: depth))
             }
             return arr
         }
 
-        func parseMap(count: Int) throws -> [String: Any] {
+        func parseMap(count: Int, depth: Int) throws -> [String: Any] {
+            guard count >= 0, count <= (bytes.count - offset) / 2 else {
+                throw DecodeError.failed("MessagePack Map 长度超出剩余字节")
+            }
             var dict: [String: Any] = [:]
+            dict.reserveCapacity(min(count, 1024))
             for _ in 0..<count {
-                let k = try parseValue()
-                let v = try parseValue()
+                let k = try parseValue(depth: depth)
+                let v = try parseValue(depth: depth)
                 let keyStr = (k as? String) ?? String(describing: k)
                 dict[keyStr] = v
             }
             return dict
         }
 
-        return try parseValue()
+        return try parseValue(depth: 0)
     }
 
     // MARK: - PHP Serialize 解析 (N; / b: / i: / d: / s: / a: / O:)
@@ -539,7 +685,10 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             return String(data: slice, encoding: .utf8) ?? slice.base64EncodedString()
         }
 
-        func parseValue() throws -> Any {
+        func parseValue(depth: Int) throws -> Any {
+            guard depth < maxNestingDepth else {
+                throw DecodeError.failed("PHP 序列化嵌套层级过深")
+            }
             guard offset < bytes.count else { throw DecodeError.failed("PHP 序列化意外结束") }
             let kind = bytes[offset]
             offset += 1
@@ -555,11 +704,23 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             case UInt8(ascii: "i"):
                 try expect(UInt8(ascii: ":"))
                 let val = try readUntil(UInt8(ascii: ";"))
-                return Int64(val) ?? 0
+                guard let parsed = Int64(val) else {
+                    throw DecodeError.failed("无效的 PHP 整数值：\(val)")
+                }
+                return parsed
             case UInt8(ascii: "d"):
                 try expect(UInt8(ascii: ":"))
                 let val = try readUntil(UInt8(ascii: ";"))
-                return Double(val) ?? 0.0
+                switch val.uppercased() {
+                case "INF": return Double.infinity
+                case "-INF": return -Double.infinity
+                case "NAN": return Double.nan
+                default:
+                    guard let parsed = Double(val) else {
+                        throw DecodeError.failed("无效的 PHP 浮点值：\(val)")
+                    }
+                    return parsed
+                }
             case UInt8(ascii: "s"):
                 try expect(UInt8(ascii: ":"))
                 let str = try readQuotedByteString()
@@ -568,14 +729,15 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             case UInt8(ascii: "a"):
                 try expect(UInt8(ascii: ":"))
                 let countStr = try readUntil(UInt8(ascii: ":"))
-                guard let count = Int(countStr), count >= 0 else {
+                guard let count = Int(countStr), count >= 0, count <= bytes.count - offset else {
                     throw DecodeError.failed("无效的 PHP 数组大小")
                 }
                 try expect(UInt8(ascii: "{"))
                 var pairs: [(Any, Any)] = []
+                pairs.reserveCapacity(min(count, 1024))
                 for _ in 0..<count {
-                    let k = try parseValue()
-                    let v = try parseValue()
+                    let k = try parseValue(depth: depth + 1)
+                    let v = try parseValue(depth: depth + 1)
                     pairs.append((k, v))
                 }
                 try expect(UInt8(ascii: "}"))
@@ -598,17 +760,19 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
                 let className = try readQuotedByteString()
                 try expect(UInt8(ascii: ":"))
                 let propCountStr = try readUntil(UInt8(ascii: ":"))
-                guard let count = Int(propCountStr), count >= 0 else {
+                guard let count = Int(propCountStr), count >= 0, count <= bytes.count - offset else {
                     throw DecodeError.failed("无效的 PHP 对象属性数")
                 }
                 try expect(UInt8(ascii: "{"))
                 var dict: [String: Any] = ["__class": className]
                 for _ in 0..<count {
-                    let k = try parseValue()
-                    let v = try parseValue()
-                    let rawKey = ((k as? String) ?? String(describing: k))
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\0*"))
-                    dict[rawKey] = v
+                    let k = try parseValue(depth: depth + 1)
+                    let v = try parseValue(depth: depth + 1)
+                    var prop = (k as? String) ?? String(describing: k)
+                    if prop.hasPrefix("\0"), let lastNull = prop.lastIndex(of: "\0"), lastNull > prop.startIndex {
+                        prop = String(prop[prop.index(after: lastNull)...])
+                    }
+                    dict[prop] = v
                 }
                 try expect(UInt8(ascii: "}"))
                 return dict
@@ -617,6 +781,6 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             }
         }
 
-        return try parseValue()
+        return try parseValue(depth: 0)
     }
 }
