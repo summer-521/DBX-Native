@@ -237,19 +237,10 @@ struct TableDesignerDraft: Identifiable {
 
     func generateSQLStatements() -> [String] {
         let isPG = engine == .postgresql
-        let q: (String) -> String = { isPG ? "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" : "`\($0.replacingOccurrences(of: "`", with: "``"))`" }
-        let escStr: (String) -> String = { raw in
-            if isPG {
-                return raw.replacingOccurrences(of: "\0", with: "")
-                    .replacingOccurrences(of: "'", with: "''")
-            }
-            return raw.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\0", with: "\\0")
-                .replacingOccurrences(of: "'", with: "''")
-        }
+        let q: (String) -> String = { SQLBuilder.quoteIdent($0, isPG: isPG) }
+        let escStr: (String) -> String = { SQLBuilder.escapeStringBody($0, isPG: isPG) }
         let tblName = tableName.trimmingCharacters(in: .whitespaces).isEmpty ? "untitled_table" : tableName.trimmingCharacters(in: .whitespaces)
-        let scopeName = isPG ? (schema ?? "public") : database
-        let target = "\(q(scopeName)).\(q(tblName))"
+        let target = SQLBuilder.qualifiedTableTarget(isPG: isPG, database: database, schema: schema, tableName: tblName)
 
         if isNewTable {
             var lines: [String] = []

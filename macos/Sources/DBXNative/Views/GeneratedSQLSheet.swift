@@ -154,11 +154,7 @@ struct GeneratedSQLSheet: View {
         let needsPGCaseQuote = request.isPostgreSQL && ident != ident.lowercased()
 
         if !isSimple || isReserved || needsPGCaseQuote {
-            if request.isPostgreSQL {
-                return "\"\(ident.replacingOccurrences(of: "\"", with: "\"\""))\""
-            } else {
-                return "`\(ident.replacingOccurrences(of: "`", with: "``"))`"
-            }
+            return SQLBuilder.quoteIdent(ident, isPG: request.isPostgreSQL)
         }
         return ident
     }
@@ -208,15 +204,7 @@ struct GeneratedSQLSheet: View {
             return trimmed.lowercased()
         }
 
-        if request.isPostgreSQL {
-            let escaped = raw.replacingOccurrences(of: "\0", with: "")
-                .replacingOccurrences(of: "'", with: "''")
-            return "'\(escaped)'"
-        }
-        let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\0", with: "\\0")
-            .replacingOccurrences(of: "'", with: "''")
-        return "'\(escaped)'"
+        return SQLBuilder.sqlLiteral(raw, isPG: request.isPostgreSQL)
     }
 
     private var effectiveKeyIndices: [Int] {
@@ -380,17 +368,32 @@ struct GeneratedSQLSheet: View {
 
     // MARK: - 简单高对比 SQL 语法高亮
 
+    private static func adaptiveHighlightColor(
+        light: (CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1.0)
+        })
+    }
+
+    private static let sqlKeywordColor = adaptiveHighlightColor(light: (0.45, 0.14, 0.56), dark: (0.82, 0.62, 1.0))
+    private static let sqlStringColor = adaptiveHighlightColor(light: (0.08, 0.48, 0.24), dark: (0.52, 0.91, 0.62))
+    private static let sqlNumberColor = adaptiveHighlightColor(light: (0.10, 0.36, 0.72), dark: (0.48, 0.76, 1.0))
+
+    private static let sqlNumberRegex = try? NSRegularExpression(pattern: #"\b-?(0|[1-9][0-9]*)(\.[0-9]+)?\b"#, options: [])
+    private static let sqlKeywordRegex = try? NSRegularExpression(pattern: #"\b(SELECT|FROM|WHERE|IN|AND|OR|IS|NULL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|TRUE|FALSE)\b"#, options: [])
+    private static let sqlStringRegex = try? NSRegularExpression(pattern: #"'([^']|'')*'"#, options: [])
+
     private func highlightedSQL(_ sql: String) -> AttributedString {
         var attr = AttributedString(sql)
         let nsSQL = sql as NSString
         let fullRange = NSRange(location: 0, length: nsSQL.length)
 
-        let keywordColor = Color(red: 0.45, green: 0.14, blue: 0.56)
-        let stringColor = Color(red: 0.08, green: 0.48, blue: 0.24)
-        let numberColor = Color(red: 0.10, green: 0.36, blue: 0.72)
-
-        func applyColor(_ regexPattern: String, color: Color, bold: Bool = false) {
-            guard let regex = try? NSRegularExpression(pattern: regexPattern, options: []) else { return }
+        func applyColor(_ regex: NSRegularExpression?, color: Color, bold: Bool = false) {
+            guard let regex else { return }
             for match in regex.matches(in: sql, options: [], range: fullRange) {
                 guard let swiftRange = Range(match.range, in: sql),
                       let attrStart = AttributedString.Index(swiftRange.lowerBound, within: attr),
@@ -403,9 +406,9 @@ struct GeneratedSQLSheet: View {
             }
         }
 
-        applyColor(#"\b-?(0|[1-9][0-9]*)(\.[0-9]+)?\b"#, color: numberColor)
-        applyColor(#"\b(SELECT|FROM|WHERE|IN|AND|OR|IS|NULL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|TRUE|FALSE)\b"#, color: keywordColor, bold: true)
-        applyColor(#"'([^']|'')*'"#, color: stringColor)
+        applyColor(Self.sqlNumberRegex, color: Self.sqlNumberColor)
+        applyColor(Self.sqlKeywordRegex, color: Self.sqlKeywordColor, bold: true)
+        applyColor(Self.sqlStringRegex, color: Self.sqlStringColor)
         return attr
     }
 }

@@ -23,6 +23,9 @@ final class AppState {
     private static let queryHistoryKey = "com.dbx.native.queryHistory.v1"
     private static let savedQueriesKey = "com.dbx.native.savedQueries.v1"
     private static let savedSessionTabsKey = "com.dbx.native.savedSessionTabs.v1"
+    private static let queryHistoryFile = "query_history.json"
+    private static let savedQueriesFile = "saved_queries.json"
+    private static let savedSessionTabsFile = "session_tabs.json"
     private static let preferencesKey = "com.dbx.native.preferences.v1"
     private static let sqlSnippetsKey = "com.dbx.native.sqlSnippets.v1"
 
@@ -423,11 +426,12 @@ final class AppState {
         if sessionTabsSaveTask != nil {
             sessionTabsSaveTask?.cancel()
             sessionTabsSaveTask = nil
-            persistSessionTabs()
+            persistSessionTabs(sync: true)
         }
+        AppStorageFiles.flush()
     }
 
-    func persistSessionTabs() {
+    func persistSessionTabs(sync: Bool = false) {
         sessionTabsSaveTask?.cancel()
         sessionTabsSaveTask = nil
         let drafts: [SavedSessionTab] = sqlTabs
@@ -442,15 +446,19 @@ final class AppState {
                     sqlText: tab.sqlText
                 )
             }
-        if let data = try? JSONEncoder().encode(drafts) {
-            UserDefaults.standard.set(data, forKey: Self.savedSessionTabsKey)
+        if sync {
+            AppStorageFiles.saveJSON(drafts, filename: Self.savedSessionTabsFile)
+        } else {
+            AppStorageFiles.saveJSONAsync(drafts, filename: Self.savedSessionTabsFile)
         }
     }
 
     private func restoreSessionTabs() {
-        guard let data = UserDefaults.standard.data(forKey: Self.savedSessionTabsKey),
-              let saved = try? JSONDecoder().decode([SavedSessionTab].self, from: data),
-              !saved.isEmpty
+        guard let saved = AppStorageFiles.loadJSON(
+            [SavedSessionTab].self,
+            filename: Self.savedSessionTabsFile,
+            legacyUserDefaultsKey: Self.savedSessionTabsKey
+        ), !saved.isEmpty
         else { return }
 
         let validProfileIDs = Set(profiles.map(\.id))
@@ -508,51 +516,36 @@ final class AppState {
     }
 
     nonisolated static func staticQuoteIdent(_ name: String, isPG: Bool) -> String {
-        if isPG {
-            return "\"\(name.replacingOccurrences(of: "\"", with: "\"\""))\""
-        }
-        return "`\(name.replacingOccurrences(of: "`", with: "``"))`"
+        SQLBuilder.quoteIdent(name, isPG: isPG)
     }
 
     func quoteIdent(_ name: String, isPG: Bool) -> String {
-        Self.staticQuoteIdent(name, isPG: isPG)
+        SQLBuilder.quoteIdent(name, isPG: isPG)
     }
 
     func qualifiedTableTarget(connectionID: String, database: String, schema: String?, tableName: String) -> String {
-        let isPG = isPostgreSQL(connectionID: connectionID)
-        if isPG {
-            let s = (schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema! : "public"
-            return "\(quoteIdent(s, isPG: true)).\(quoteIdent(tableName, isPG: true))"
-        }
-        return "\(quoteIdent(database, isPG: false)).\(quoteIdent(tableName, isPG: false))"
+        SQLBuilder.qualifiedTableTarget(
+            isPG: isPostgreSQL(connectionID: connectionID),
+            database: database,
+            schema: schema,
+            tableName: tableName
+        )
     }
 
     nonisolated static func staticSQLLiteral(_ value: String?, isPG: Bool) -> String {
-        guard let value else { return "NULL" }
-        if isPG {
-            let escaped = value.replacingOccurrences(of: "\0", with: "")
-                .replacingOccurrences(of: "'", with: "''")
-            return "'\(escaped)'"
-        }
-        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\0", with: "\\0")
-            .replacingOccurrences(of: "'", with: "''")
-        return "'\(escaped)'"
+        SQLBuilder.sqlLiteral(value, isPG: isPG)
     }
 
     func sqlLiteral(_ value: String?, isPG: Bool) -> String {
-        Self.staticSQLLiteral(value, isPG: isPG)
+        SQLBuilder.sqlLiteral(value, isPG: isPG)
     }
 
     nonisolated static func staticEscapeCSV(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-            return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
-        }
-        return value
+        SQLBuilder.escapeCSV(value)
     }
 
     func escapeCSV(_ value: String) -> String {
-        Self.staticEscapeCSV(value)
+        SQLBuilder.escapeCSV(value)
     }
 
     // MARK: - 树形过滤与对象列表
@@ -855,12 +848,11 @@ final class AppState {
     }
 
     private static func loadQueryHistory() -> [QueryHistoryItem] {
-        guard let data = UserDefaults.standard.data(forKey: queryHistoryKey),
-              let decoded = try? JSONDecoder().decode([QueryHistoryItem].self, from: data)
-        else {
-            return []
-        }
-        return decoded
+        AppStorageFiles.loadJSON(
+            [QueryHistoryItem].self,
+            filename: queryHistoryFile,
+            legacyUserDefaultsKey: queryHistoryKey
+        ) ?? []
     }
 
     func recordHistory(sql: String, database: String?, durationMs: UInt64, rowCount: Int, error: String?) {
@@ -877,14 +869,12 @@ final class AppState {
         if queryHistory.count > 100 {
             queryHistory = Array(queryHistory.prefix(100))
         }
-        if let data = try? JSONEncoder().encode(queryHistory) {
-            UserDefaults.standard.set(data, forKey: Self.queryHistoryKey)
-        }
+        AppStorageFiles.saveJSONAsync(queryHistory, filename: Self.queryHistoryFile)
     }
 
     func clearQueryHistory() {
         queryHistory = []
-        UserDefaults.standard.removeObject(forKey: Self.queryHistoryKey)
+        AppStorageFiles.removeFile(filename: Self.queryHistoryFile, legacyUserDefaultsKey: Self.queryHistoryKey)
     }
 
     func loadHistoryIntoEditor(_ item: QueryHistoryItem) {
@@ -897,18 +887,15 @@ final class AppState {
     }
 
     private static func loadSavedQueries() -> [SavedQueryItem] {
-        guard let data = UserDefaults.standard.data(forKey: savedQueriesKey),
-              let decoded = try? JSONDecoder().decode([SavedQueryItem].self, from: data)
-        else {
-            return []
-        }
-        return decoded
+        AppStorageFiles.loadJSON(
+            [SavedQueryItem].self,
+            filename: savedQueriesFile,
+            legacyUserDefaultsKey: savedQueriesKey
+        ) ?? []
     }
 
     private func persistSavedQueries() {
-        if let data = try? JSONEncoder().encode(savedQueries) {
-            UserDefaults.standard.set(data, forKey: Self.savedQueriesKey)
-        }
+        AppStorageFiles.saveJSONAsync(savedQueries, filename: Self.savedQueriesFile)
     }
 
     func savedQueries(for connectionID: String, database: String, schema: String? = nil) -> [SavedQueryItem] {

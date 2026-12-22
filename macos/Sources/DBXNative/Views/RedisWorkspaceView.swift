@@ -1826,15 +1826,26 @@ struct RedisWorkspaceView: View {
         return String(data: pretty, encoding: .utf8)
     }
 
+    private static func adaptiveHighlightColor(
+        light: (CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1.0)
+        })
+    }
+
+    private static let jsonKeyColor = adaptiveHighlightColor(light: (0.45, 0.14, 0.56), dark: (0.82, 0.62, 1.0))
+    private static let jsonStringColor = adaptiveHighlightColor(light: (0.08, 0.50, 0.24), dark: (0.52, 0.91, 0.62))
+    private static let jsonNumberColor = adaptiveHighlightColor(light: (0.10, 0.36, 0.72), dark: (0.48, 0.76, 1.0))
+    private static let jsonBoolColor = adaptiveHighlightColor(light: (0.74, 0.28, 0.08), dark: (1.0, 0.68, 0.42))
+
     private func highlightJSONLine(_ line: String) -> AttributedString {
         var attr = AttributedString(line)
         let nsLine = line as NSString
         let range = NSRange(location: 0, length: nsLine.length)
-
-        let keyColor = Color(red: 0.45, green: 0.14, blue: 0.56)
-        let stringColor = Color(red: 0.08, green: 0.50, blue: 0.24)
-        let numberColor = Color(red: 0.10, green: 0.36, blue: 0.72)
-        let boolColor = Color(red: 0.74, green: 0.28, blue: 0.08)
 
         func apply(_ regex: NSRegularExpression?, color: Color, group: Int = 0) {
             guard let regex else { return }
@@ -1849,10 +1860,10 @@ struct RedisWorkspaceView: View {
             }
         }
 
-        apply(Self.jsonBoolRegex, color: boolColor, group: 1)
-        apply(Self.jsonNumberRegex, color: numberColor, group: 1)
-        apply(Self.jsonStringRegex, color: stringColor)
-        apply(Self.jsonKeyRegex, color: keyColor, group: 1)
+        apply(Self.jsonBoolRegex, color: Self.jsonBoolColor, group: 1)
+        apply(Self.jsonNumberRegex, color: Self.jsonNumberColor, group: 1)
+        apply(Self.jsonStringRegex, color: Self.jsonStringColor)
+        apply(Self.jsonKeyRegex, color: Self.jsonKeyColor, group: 1)
         return attr
     }
 
