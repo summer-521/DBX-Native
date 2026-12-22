@@ -530,6 +530,7 @@ final class SQLWorkspaceTab: Identifiable {
     var columns: [ColumnMetadata] = []
     var selectedRowIndex: Int?
     var pendingEdits: [CellCoordinate: String?] = [:]
+    var pendingInserts: [[String?]] = []
     var errorMessage: String?
     var statusMessage: String = "就绪"
     var viewMode: TableTabMode = .data

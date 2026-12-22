@@ -239,6 +239,14 @@ final class AppState {
         activeTab?.pendingEdits ?? [:]
     }
 
+    var pendingInserts: [[String?]] {
+        activeTab?.pendingInserts ?? []
+    }
+
+    var hasPendingGridChanges: Bool {
+        !pendingEdits.isEmpty || !pendingInserts.isEmpty
+    }
+
     var canEditCurrentGrid: Bool {
         guard let tab = activeTab,
               let tableName = tab.tableName,

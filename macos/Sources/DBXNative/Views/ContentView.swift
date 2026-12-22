@@ -2228,6 +2228,7 @@ struct ContentView: View {
                         VirtualizedDataGrid(
                             result: displayResult,
                             pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
+                            pendingInserts: isFilteringRows ? [] : appState.pendingInserts,
                             isEditable: appState.canEditCurrentGrid && !isFilteringRows,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             tableName: tab.tableName,
@@ -2277,8 +2278,9 @@ struct ContentView: View {
                                 Task { await appState.toggleSort(column: col) }
                             } : nil,
                             onInspectCell: { row, col, colName, colType, value in
+                                let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
                                 cellDetailRequest = CellDetailRequest(
-                                    rowIndex: sourceRowIndex(forDisplayRow: row),
+                                    rowIndex: mappedRow,
                                     colIndex: col,
                                     columnName: colName,
                                     columnType: colType,
@@ -2296,6 +2298,13 @@ struct ContentView: View {
                             onHideColumn: { colName in
                                 appState.toggleColumnVisibility(colName)
                                 refreshFilteredGridCache()
+                            },
+                            onDuplicateRowsAsDraft: { rows in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                appState.duplicateRowsAsDraft(at: mapped)
+                            },
+                            onRemoveDraftRows: { rows in
+                                appState.removeDraftInsertRows(at: rows)
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2313,7 +2322,14 @@ struct ContentView: View {
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    if !appState.pendingEdits.isEmpty {
+                    if appState.hasPendingGridChanges {
+                        let editCount = appState.pendingEdits.count
+                        let insertCount = appState.pendingInserts.count
+                        let summary = [
+                            editCount > 0 ? "改 \(editCount)" : nil,
+                            insertCount > 0 ? "增 \(insertCount)" : nil
+                        ].compactMap { $0 }.joined(separator: " · ")
+
                         Button {
                             appState.discardPendingEdits()
                         } label: {
@@ -2326,9 +2342,9 @@ struct ContentView: View {
                         Button {
                             Task { await appState.commitPendingEdits() }
                         } label: {
-                            Label("提交修改 (\(appState.pendingEdits.count))", systemImage: "checkmark.circle.fill")
+                            Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(insertCount > 0 && editCount == 0 ? .green : .orange)
                         }
                         .buttonStyle(.plain)
 
@@ -2885,14 +2901,56 @@ struct ContentView: View {
                     .font(barFont)
                 }
 
-                Button {
-                    appState.showInsertRowSheet = true
-                } label: {
-                    Label("新增行", systemImage: "plus")
+                HStack(spacing: 2) {
+                    Button {
+                        appState.appendEmptyDraftRow()
+                    } label: {
+                        Label("新增行", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .disabled(!appState.canEditCurrentGrid)
+                    .help("在表格底部新增空白草稿行（支持双击填值，统一事务提交）")
+
+                    Menu {
+                        Button {
+                            appState.appendEmptyDraftRow()
+                        } label: {
+                            Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
+                        }
+                        .disabled(!appState.canEditCurrentGrid)
+
+                        Button {
+                            if let sel = appState.selectedRowIndex {
+                                appState.duplicateRowsAsDraft(at: [sourceRowIndex(forDisplayRow: sel)])
+                            }
+                        } label: {
+                            Label("复制选中行为新行（克隆到底部）", systemImage: "doc.on.doc")
+                        }
+                        .disabled(
+                            !appState.canEditCurrentGrid
+                            || appState.selectedRowIndex == nil
+                            || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
+                        )
+
+                        Divider()
+
+                        Button {
+                            appState.showInsertRowSheet = true
+                        } label: {
+                            Label("表单弹窗新增…", systemImage: "plus.square.on.square")
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                    }
+                    .menuStyle(.borderedButton)
+                    .menuIndicator(.hidden)
+                    .controlSize(.small)
+                    .help("更多新增行方式")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .font(barFont)
 
                 Button {
                     Task { await appState.refreshCurrentTableData() }
@@ -3036,9 +3094,9 @@ struct ContentView: View {
                         Text(tab.title)
                             .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                             .lineLimit(1)
-                        if !tab.pendingEdits.isEmpty {
+                        if !tab.pendingEdits.isEmpty || !tab.pendingInserts.isEmpty {
                             Circle()
-                                .fill(.orange)
+                                .fill(tab.pendingEdits.isEmpty ? .green : .orange)
                                 .frame(width: 6, height: 6)
                         }
                         Button {

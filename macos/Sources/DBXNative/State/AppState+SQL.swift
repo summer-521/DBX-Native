@@ -949,6 +949,7 @@ extension AppState {
                         sqlTabs[idx].activeResultIndex = execList.count > 1 ? preferredIndex : 0
                         sqlTabs[idx].result = displayResult
                         sqlTabs[idx].pendingEdits = [:]
+                        sqlTabs[idx].pendingInserts = []
                         sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
                         let msg: String
                         if execList.count > 1 {
@@ -1071,10 +1072,22 @@ extension AppState {
     func recordCellEdit(row: Int, col: Int, newValue: String?) {
         guard let idx = activeTabIndex,
               let result = sqlTabs[idx].result,
-              row < result.rows.count,
-              col < result.rows[row].count
+              row >= 0, col >= 0, col < result.columns.count
         else { return }
 
+        if row >= result.rows.count {
+            let draftIdx = row - result.rows.count
+            guard draftIdx < sqlTabs[idx].pendingInserts.count else { return }
+            if sqlTabs[idx].pendingInserts[draftIdx].count < result.columns.count {
+                sqlTabs[idx].pendingInserts[draftIdx].append(
+                    contentsOf: repeatElement(nil, count: result.columns.count - sqlTabs[idx].pendingInserts[draftIdx].count)
+                )
+            }
+            sqlTabs[idx].pendingInserts[draftIdx][col] = newValue
+            return
+        }
+
+        guard col < result.rows[row].count else { return }
         let coord = CellCoordinate(row: row, col: col)
         let original = result.rows[row][col]
         if newValue == original {
@@ -1084,10 +1097,99 @@ extension AppState {
         }
     }
 
+    func appendEmptyDraftRow() {
+        guard let idx = activeTabIndex,
+              canEditCurrentGrid,
+              let result = sqlTabs[idx].result
+        else { return }
+        let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "新增数据行") else { return }
+
+        let emptyRow = [String?](repeating: nil, count: result.columns.count)
+        sqlTabs[idx].pendingInserts.append(emptyRow)
+        sqlTabs[idx].selectedRowIndex = result.rows.count + sqlTabs[idx].pendingInserts.count - 1
+        statusMessage = "已在表格底部新增 1 行空白草稿，双击单元格填值后点击「提交修改」入库"
+    }
+
+    func duplicateRowsAsDraft(at rowIndices: [Int]) {
+        guard let idx = activeTabIndex,
+              canEditCurrentGrid,
+              let result = sqlTabs[idx].result
+        else { return }
+        let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "复制为新行") else { return }
+
+        let uniqueRows = Array(Set(rowIndices)).filter { $0 >= 0 && $0 < result.rows.count }.sorted()
+        guard !uniqueRows.isEmpty else { return }
+
+        let metaByName = Dictionary(
+            sqlTabs[idx].columns.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var addedCount = 0
+        for rowIdx in uniqueRows {
+            let sourceRow = result.rows[rowIdx]
+            var cloned: [String?] = []
+            cloned.reserveCapacity(result.columns.count)
+            for colIdx in 0..<result.columns.count {
+                let colName = result.columns[colIdx]
+                if colName == "__dbx_ctid" {
+                    cloned.append(nil)
+                    continue
+                }
+                if metaByName[colName]?.isAutoIncrement == true {
+                    cloned.append(nil)
+                    continue
+                }
+                let coord = CellCoordinate(row: rowIdx, col: colIdx)
+                if let edited = sqlTabs[idx].pendingEdits[coord] {
+                    cloned.append(edited)
+                } else {
+                    cloned.append(colIdx < sourceRow.count ? sourceRow[colIdx] : nil)
+                }
+            }
+            sqlTabs[idx].pendingInserts.append(cloned)
+            addedCount += 1
+        }
+
+        if addedCount > 0 {
+            sqlTabs[idx].selectedRowIndex = result.rows.count + sqlTabs[idx].pendingInserts.count - 1
+            statusMessage = "已复制 \(addedCount) 行到表格底部（自增主键已自动清空），修改后点击「提交修改」入库"
+        }
+    }
+
+    func removeDraftInsertRows(at gridRowIndices: [Int]) {
+        guard let idx = activeTabIndex,
+              let result = sqlTabs[idx].result
+        else { return }
+        let base = result.rows.count
+        let draftIndices = Array(Set(gridRowIndices.compactMap { r -> Int? in
+            let d = r - base
+            return (d >= 0 && d < sqlTabs[idx].pendingInserts.count) ? d : nil
+        })).sorted(by: >)
+        guard !draftIndices.isEmpty else { return }
+
+        for d in draftIndices {
+            sqlTabs[idx].pendingInserts.remove(at: d)
+        }
+        let totalRows = base + sqlTabs[idx].pendingInserts.count
+        if let sel = sqlTabs[idx].selectedRowIndex, sel >= totalRows {
+            sqlTabs[idx].selectedRowIndex = totalRows > 0 ? totalRows - 1 : nil
+        }
+        statusMessage = "已移除 \(draftIndices.count) 条未提交的新增草稿行"
+    }
+
     func discardPendingEdits() {
         guard let idx = activeTabIndex else { return }
         sqlTabs[idx].pendingEdits = [:]
-        statusMessage = "已放弃未提交的单元格修改"
+        sqlTabs[idx].pendingInserts = []
+        if let result = sqlTabs[idx].result,
+           let sel = sqlTabs[idx].selectedRowIndex,
+           sel >= result.rows.count {
+            sqlTabs[idx].selectedRowIndex = result.rows.isEmpty ? nil : result.rows.count - 1
+        }
+        statusMessage = "已放弃未提交的修改与新增行"
     }
 
     private func buildRowLocator(
@@ -1145,15 +1247,19 @@ extension AppState {
 
         let targetTabID = sqlTabs[idx].id
         let edits = sqlTabs[idx].pendingEdits
-        guard !edits.isEmpty else { return }
+        let inserts = sqlTabs[idx].pendingInserts
+        guard !edits.isEmpty || !inserts.isEmpty else { return }
 
         let connID = sqlTabs[idx].connectionID
-        guard !blockIfSQLReadOnly(connID, action: "提交单元格修改") else { return }
+        guard !blockIfSQLReadOnly(connID, action: "提交数据修改") else { return }
         let schema = sqlTabs[idx].schema
         let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
+        let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
         let editsByRow = Dictionary(grouping: edits.keys, by: { $0.row })
         var statements: [String] = []
+        var updateCount = 0
+        var insertCount = 0
 
         for (rowIdx, coords) in editsByRow.sorted(by: { $0.key < $1.key }) {
             guard rowIdx < result.rows.count else { continue }
@@ -1174,10 +1280,34 @@ extension AppState {
                 return
             }
 
-            let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
             let limitSuffix = (!isPG && locator.needsLimitOne) ? " LIMIT 1" : ""
             statements.append("UPDATE \(target) SET \(setClauses.joined(separator: ", ")) WHERE \(locator.whereSQL)\(limitSuffix);")
+            updateCount += 1
         }
+
+        for draftRow in inserts {
+            var colIdents: [String] = []
+            var valLiterals: [String] = []
+            for (colIdx, rawCol) in result.columns.enumerated() where rawCol != "__dbx_ctid" {
+                guard colIdx < draftRow.count, let val = draftRow[colIdx] else { continue }
+                colIdents.append(quoteIdent(rawCol, isPG: isPG))
+                valLiterals.append(sqlLiteral(val, isPG: isPG))
+            }
+            if colIdents.isEmpty {
+                statements.append(
+                    isPG
+                        ? "INSERT INTO \(target) DEFAULT VALUES;"
+                        : "INSERT INTO \(target) () VALUES ();"
+                )
+            } else {
+                statements.append(
+                    "INSERT INTO \(target) (\(colIdents.joined(separator: ", "))) VALUES (\(valLiterals.joined(separator: ", ")));"
+                )
+            }
+            insertCount += 1
+        }
+
+        guard !statements.isEmpty else { return }
 
         let busyToken = beginBusy()
         errorMessage = nil
@@ -1192,9 +1322,16 @@ extension AppState {
             )
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].pendingEdits = [:]
+                sqlTabs[currentIdx].pendingInserts = []
             }
-            statusMessage = "已事务提交 \(statements.count) 条更新"
+            var summaryParts: [String] = []
+            if updateCount > 0 { summaryParts.append("\(updateCount) 条更新") }
+            if insertCount > 0 { summaryParts.append("\(insertCount) 条新增") }
+            statusMessage = "已事务提交 " + summaryParts.joined(separator: "、")
             await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
+            if insertCount > 0 {
+                await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
         } catch {
             errorMessage = formatError(error)
             statusMessage = "提交修改失败（已回滚）"

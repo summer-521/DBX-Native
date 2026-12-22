@@ -7,12 +7,58 @@ struct InsertRowSheet: View {
 
     @State private var fieldValues: [String: String] = [:]
 
+    private var canPrefillFromSelectedRow: Bool {
+        guard let result = appState.queryResult,
+              let rowIdx = appState.selectedRowIndex
+        else { return false }
+        return rowIdx >= 0 && rowIdx < result.rows.count
+    }
+
+    private func prefillFromSelectedRow() {
+        guard let result = appState.queryResult,
+              let rowIdx = appState.selectedRowIndex,
+              rowIdx >= 0, rowIdx < result.rows.count
+        else { return }
+        let row = result.rows[rowIdx]
+        let metaByName = Dictionary(
+            appState.columns.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var nextValues: [String: String] = [:]
+        for (colIdx, colName) in result.columns.enumerated() where colName != "__dbx_ctid" {
+            if metaByName[colName]?.isAutoIncrement == true {
+                continue
+            }
+            let coord = CellCoordinate(row: rowIdx, col: colIdx)
+            let value: String?
+            if appState.pendingEdits.keys.contains(coord) {
+                value = appState.pendingEdits[coord] ?? nil
+            } else {
+                value = colIdx < row.count ? row[colIdx] : nil
+            }
+            if let value {
+                nextValues[colName] = value
+            }
+        }
+        fieldValues = nextValues
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Label("新增行 — \(appState.selectedTable ?? "")", systemImage: "plus.square.on.square")
                     .font(.title3.weight(.semibold))
                 Spacer()
+                if canPrefillFromSelectedRow {
+                    Button {
+                        prefillFromSelectedRow()
+                    } label: {
+                        Label("从选中行预填", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("将当前选中行的字段值预填到表单（自动跳过自增主键）")
+                }
             }
             .padding(18)
 
