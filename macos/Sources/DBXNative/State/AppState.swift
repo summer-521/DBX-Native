@@ -82,7 +82,17 @@ final class AppState {
     var redisValueText: String = ""
     var redisTTLInput: String = "-1"
     var redisCLIInput: String = ""
-    var redisCLIOutput: String = ""
+    var redisCLIEntries: [String] = []
+    var redisCLIOutput: String {
+        get { redisCLIEntries.joined(separator: "\n\n") }
+        set {
+            if newValue.isEmpty {
+                redisCLIEntries = []
+            } else {
+                redisCLIEntries = [newValue]
+            }
+        }
+    }
     var redisCLIHistory: [String] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
@@ -96,6 +106,7 @@ final class AppState {
 
     // 全局 UI 状态
     private var busyTokens: Set<UUID> = []
+    @ObservationIgnored private var sessionTabsSaveTask: Task<Void, Never>?
     var isBusy: Bool { !busyTokens.isEmpty }
     var isQueryRunning: Bool = false
     var activeQueryTask: Task<Void, Never>?
@@ -178,12 +189,21 @@ final class AppState {
     var sqlText: String {
         get { activeTab?.sqlText ?? "" }
         set {
-            if let idx = activeTabIndex {
-                sqlTabs[idx].sqlText = newValue
-                if sqlTabs[idx].tableName == nil {
-                    persistSessionTabs()
+            if let tab = activeTab {
+                guard tab.sqlText != newValue else { return }
+                tab.sqlText = newValue
+                if tab.tableName == nil {
+                    schedulePersistSessionTabs()
                 }
             }
+        }
+    }
+
+    func appendRedisCLIEntry(_ entry: String) {
+        redisCLIEntries.append(entry)
+        let maxEntries = 200
+        if redisCLIEntries.count > maxEntries {
+            redisCLIEntries.removeFirst(redisCLIEntries.count - maxEntries)
         }
     }
 
@@ -388,7 +408,26 @@ final class AppState {
 
     // MARK: - 会话与未保存 SQL 草稿恢复
 
+    func schedulePersistSessionTabs() {
+        sessionTabsSaveTask?.cancel()
+        sessionTabsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, let self else { return }
+            self.persistSessionTabs()
+        }
+    }
+
+    func flushPendingPersistence() {
+        if sessionTabsSaveTask != nil {
+            sessionTabsSaveTask?.cancel()
+            sessionTabsSaveTask = nil
+            persistSessionTabs()
+        }
+    }
+
     func persistSessionTabs() {
+        sessionTabsSaveTask?.cancel()
+        sessionTabsSaveTask = nil
         let drafts: [SavedSessionTab] = sqlTabs
             .filter { $0.tableName == nil }
             .prefix(20)
@@ -466,11 +505,15 @@ final class AppState {
         return databaseKey(connectionID: connectionID, database: database)
     }
 
-    func quoteIdent(_ name: String, isPG: Bool) -> String {
+    nonisolated static func staticQuoteIdent(_ name: String, isPG: Bool) -> String {
         if isPG {
             return "\"\(name.replacingOccurrences(of: "\"", with: "\"\""))\""
         }
         return "`\(name.replacingOccurrences(of: "`", with: "``"))`"
+    }
+
+    func quoteIdent(_ name: String, isPG: Bool) -> String {
+        Self.staticQuoteIdent(name, isPG: isPG)
     }
 
     func qualifiedTableTarget(connectionID: String, database: String, schema: String?, tableName: String) -> String {
@@ -482,7 +525,7 @@ final class AppState {
         return "\(quoteIdent(database, isPG: false)).\(quoteIdent(tableName, isPG: false))"
     }
 
-    func sqlLiteral(_ value: String?, isPG: Bool) -> String {
+    nonisolated static func staticSQLLiteral(_ value: String?, isPG: Bool) -> String {
         guard let value else { return "NULL" }
         if isPG {
             let escaped = value.replacingOccurrences(of: "\0", with: "")
@@ -495,11 +538,19 @@ final class AppState {
         return "'\(escaped)'"
     }
 
-    func escapeCSV(_ value: String) -> String {
+    func sqlLiteral(_ value: String?, isPG: Bool) -> String {
+        Self.staticSQLLiteral(value, isPG: isPG)
+    }
+
+    nonisolated static func staticEscapeCSV(_ value: String) -> String {
         if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
             return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
         }
         return value
+    }
+
+    func escapeCSV(_ value: String) -> String {
+        Self.staticEscapeCSV(value)
     }
 
     // MARK: - 树形过滤与对象列表

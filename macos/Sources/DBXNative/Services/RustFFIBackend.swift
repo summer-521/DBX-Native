@@ -95,6 +95,25 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         }
     }
 
+    func listTableForeignKeys(connectionId: String, database: String, schema: String?, table: String) async throws -> [ForeignKeyMetadata] {
+        let items = try await engine.listTableForeignKeys(
+            connectionId: connectionId,
+            database: database,
+            schema: schema,
+            table: table
+        )
+        return items.map {
+            ForeignKeyMetadata(
+                name: $0.name,
+                columns: $0.columns,
+                referencedTable: $0.referencedTable,
+                referencedColumns: $0.referencedColumns,
+                onDelete: $0.onDelete,
+                onUpdate: $0.onUpdate
+            )
+        }
+    }
+
     func getTableDDL(connectionId: String, database: String, schema: String?, table: String) async throws -> String {
         try await engine.getTableDdl(
             connectionId: connectionId,
@@ -114,7 +133,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet {
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet {
         let res: NativeQueryResult
         if let queryId, !queryId.isEmpty {
             res = try await engine.executeSqlCancellable(
@@ -122,14 +141,16 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
                 queryId: queryId,
                 sql: sql,
                 database: database,
-                schema: schema
+                schema: schema,
+                maxRows: maxRows
             )
         } else {
             res = try await engine.executeSql(
                 connectionId: connectionId,
                 sql: sql,
                 database: database,
-                schema: schema
+                schema: schema,
+                maxRows: maxRows
             )
         }
         return QueryResultSet(
@@ -137,7 +158,8 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             columnTypes: res.columnTypes,
             rows: res.rowsJson,
             affectedRows: res.affectedRows,
-            executionTimeMs: res.executionTimeMs
+            executionTimeMs: res.executionTimeMs,
+            truncated: res.truncated
         )
     }
 
@@ -188,6 +210,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             keys: page.keys.map {
                 RedisKeyItem(
                     key: $0.key,
+                    keyRawBase64: $0.keyRawBase64,
                     keyType: $0.keyType,
                     ttl: $0.ttl,
                     valuePreview: ""
@@ -196,10 +219,16 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
-    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String) async throws -> RedisValueDetail {
-        let detail = try await engine.redisGetValue(connectionId: connectionId, dbIndex: dbIndex, key: key)
+    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisValueDetail {
+        let detail = try await engine.redisGetValue(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            key: key,
+            keyRawBase64: keyRawBase64
+        )
         return RedisValueDetail(
             key: detail.key,
+            keyRawBase64: detail.keyRawBase64,
             redisType: detail.redisType,
             ttl: detail.ttl,
             valueText: detail.valueText,
@@ -211,66 +240,67 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
-    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {
+    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {
         try await engine.redisSetString(
             connectionId: connectionId,
             dbIndex: dbIndex,
             key: key,
+            keyRawBase64: keyRawBase64,
             value: value,
             ttl: ttl
         )
     }
 
-    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64) async throws {
-        try await engine.redisSetTtl(connectionId: connectionId, dbIndex: dbIndex, key: key, ttl: ttl)
+    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64) async throws {
+        try await engine.redisSetTtl(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, ttl: ttl)
     }
 
-    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String) async throws {
-        try await engine.redisDeleteKey(connectionId: connectionId, dbIndex: dbIndex, key: key)
+    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws {
+        try await engine.redisDeleteKey(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64)
     }
 
-    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String) async throws {
-        try await engine.redisRenameKey(connectionId: connectionId, dbIndex: dbIndex, oldKey: oldKey, newKey: newKey)
+    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String) async throws {
+        try await engine.redisRenameKey(connectionId: connectionId, dbIndex: dbIndex, oldKey: oldKey, oldKeyRawBase64: oldKeyRawBase64, newKey: newKey)
     }
 
     func flushRedisDB(connectionId: String, dbIndex: UInt32) async throws {
         try await engine.redisFlushDb(connectionId: connectionId, dbIndex: dbIndex)
     }
 
-    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?) async throws {
-        try await engine.redisHashSet(connectionId: connectionId, dbIndex: dbIndex, key: key, field: field, value: value, ttl: ttl)
+    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, value: String, ttl: Int64?) async throws {
+        try await engine.redisHashSet(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, field: field, value: value, ttl: ttl)
     }
 
-    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String) async throws {
-        try await engine.redisHashDel(connectionId: connectionId, dbIndex: dbIndex, key: key, field: field)
+    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String) async throws {
+        try await engine.redisHashDel(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, field: field)
     }
 
-    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {
-        try await engine.redisListPush(connectionId: connectionId, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
+    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {
+        try await engine.redisListPush(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, value: value, ttl: ttl)
     }
 
-    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String) async throws {
-        try await engine.redisListSet(connectionId: connectionId, dbIndex: dbIndex, key: key, index: index, value: value)
+    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String) async throws {
+        try await engine.redisListSet(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, index: index, value: value)
     }
 
-    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64) async throws {
-        try await engine.redisListRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, index: index)
+    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64) async throws {
+        try await engine.redisListRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, index: index)
     }
 
-    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?) async throws {
-        try await engine.redisSetAdd(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member, ttl: ttl)
+    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, ttl: Int64?) async throws {
+        try await engine.redisSetAdd(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, member: member, ttl: ttl)
     }
 
-    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {
-        try await engine.redisSetRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member)
+    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {
+        try await engine.redisSetRemove(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, member: member)
     }
 
-    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws {
-        try await engine.redisZadd(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member, score: score, ttl: ttl)
+    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws {
+        try await engine.redisZadd(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, member: member, score: score, ttl: ttl)
     }
 
-    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {
-        try await engine.redisZrem(connectionId: connectionId, dbIndex: dbIndex, key: key, member: member)
+    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {
+        try await engine.redisZrem(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, member: member)
     }
 
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String {

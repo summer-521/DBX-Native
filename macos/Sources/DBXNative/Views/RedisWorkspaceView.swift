@@ -118,6 +118,13 @@ struct RedisWorkspaceView: View {
     @State private var editingListIndex: Int64?
     @State private var editingListValue: String = ""
     @State private var cliHistoryCursor: Int? = nil
+    @State private var cachedFilteredKeys: [RedisKeyItem] = []
+    @State private var cachedVisibleTreeRows: [RedisVisibleTreeRow] = []
+
+    private static let jsonBoolRegex = try? NSRegularExpression(pattern: #":\s*(\btrue\b|\bfalse\b|\bnull\b)"#)
+    private static let jsonNumberRegex = try? NSRegularExpression(pattern: #":\s*(-?\d+(\.\d+)?)"#)
+    private static let jsonStringRegex = try? NSRegularExpression(pattern: #"\"([^\"\\]|\\.)*\""#)
+    private static let jsonKeyRegex = try? NSRegularExpression(pattern: #"^\s*(\"([^\"\\]|\\.)*\")\s*:"#)
 
     private var openedDBs: [String] {
         guard let connID = appState.selectedProfileID else { return [] }
@@ -134,15 +141,7 @@ struct RedisWorkspaceView: View {
     }
 
     private var filteredKeys: [RedisKeyItem] {
-        appState.redisKeys.filter { item in
-            if onlyNoExpiration && item.ttl >= 0 {
-                return false
-            }
-            if keyTypeFilter != .all && item.keyType.lowercased() != keyTypeFilter.rawValue.lowercased() {
-                return false
-            }
-            return true
-        }
+        cachedFilteredKeys
     }
 
     private var isSearchActive: Bool {
@@ -151,14 +150,30 @@ struct RedisWorkspaceView: View {
     }
 
     private var visibleTreeRows: [RedisVisibleTreeRow] {
-        guard isTreeView && !isSearchActive else {
-            return filteredKeys.map {
-                RedisVisibleTreeRow(id: "leaf::\($0.key)", depth: 0, kind: .key(item: $0, displayName: $0.key))
+        cachedVisibleTreeRows
+    }
+
+    private func rebuildKeyTreeCache() {
+        let filtered = appState.redisKeys.filter { item in
+            if onlyNoExpiration && item.ttl >= 0 {
+                return false
             }
+            if keyTypeFilter != .all && item.keyType.lowercased() != keyTypeFilter.rawValue.lowercased() {
+                return false
+            }
+            return true
+        }
+        cachedFilteredKeys = filtered
+
+        guard isTreeView && !isSearchActive else {
+            cachedVisibleTreeRows = filtered.map {
+                RedisVisibleTreeRow(id: "leaf::\($0.id)", depth: 0, kind: .key(item: $0, displayName: $0.key))
+            }
+            return
         }
 
         let root = RedisTrieNode(segment: "", fullPath: "")
-        for item in filteredKeys {
+        for item in filtered {
             let parts = item.key.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             if parts.count <= 1 {
                 root.items.append(item)
@@ -211,7 +226,7 @@ struct RedisWorkspaceView: View {
                 let leafName = item.key.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? item.key
                 output.append(
                     RedisVisibleTreeRow(
-                        id: "leaf::\(item.key)",
+                        id: "leaf::\(item.id)",
                         depth: depth,
                         kind: .key(item: item, displayName: leafName)
                     )
@@ -220,7 +235,7 @@ struct RedisWorkspaceView: View {
         }
 
         flatten(node: root, depth: 0)
-        return output
+        cachedVisibleTreeRows = output
     }
 
     private var hasUnsavedStringChanges: Bool {
@@ -317,6 +332,27 @@ struct RedisWorkspaceView: View {
             }
         } message: {
             Text("确认清空「\(appState.selectedDatabase ?? "db0")」中的所有键吗？此操作不可恢复。")
+        }
+        .onAppear {
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: appState.redisKeys) { _, _ in
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: onlyNoExpiration) { _, _ in
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: keyTypeFilter) { _, _ in
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: isTreeView) { _, _ in
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: expandedFolders) { _, _ in
+            rebuildKeyTreeCache()
+        }
+        .onChange(of: appState.redisPattern) { _, _ in
+            rebuildKeyTreeCache()
         }
         .onChange(of: appState.selectedDatabase) { _, _ in
             checkedKeys.removeAll()
@@ -1381,7 +1417,7 @@ struct RedisWorkspaceView: View {
         return Group {
             if wordWrap {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 1) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                             HStack(alignment: .top, spacing: 10) {
                                 Text("\(idx + 1)")
@@ -1401,7 +1437,7 @@ struct RedisWorkspaceView: View {
                 }
             } else {
                 ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 1) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                             HStack(alignment: .top, spacing: 10) {
                                 Text("\(idx + 1)")
@@ -1778,8 +1814,8 @@ struct RedisWorkspaceView: View {
         let numberColor = Color(red: 0.10, green: 0.36, blue: 0.72)
         let boolColor = Color(red: 0.74, green: 0.28, blue: 0.08)
 
-        func apply(_ pattern: String, color: Color, group: Int = 0) {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
+        func apply(_ regex: NSRegularExpression?, color: Color, group: Int = 0) {
+            guard let regex else { return }
             for match in regex.matches(in: line, range: range) {
                 let r = match.range(at: group)
                 guard r.location != NSNotFound,
@@ -1791,10 +1827,10 @@ struct RedisWorkspaceView: View {
             }
         }
 
-        apply(#":\s*(\btrue\b|\bfalse\b|\bnull\b)"#, color: boolColor, group: 1)
-        apply(#":\s*(-?\d+(\.\d+)?)"#, color: numberColor, group: 1)
-        apply(#"\"([^\"\\]|\\.)*\""#, color: stringColor)
-        apply(#"^\s*(\"([^\"\\]|\\.)*\")\s*:"#, color: keyColor, group: 1)
+        apply(Self.jsonBoolRegex, color: boolColor, group: 1)
+        apply(Self.jsonNumberRegex, color: numberColor, group: 1)
+        apply(Self.jsonStringRegex, color: stringColor)
+        apply(Self.jsonKeyRegex, color: keyColor, group: 1)
         return attr
     }
 

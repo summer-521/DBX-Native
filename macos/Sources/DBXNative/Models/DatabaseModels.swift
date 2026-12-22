@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 
 enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -356,6 +357,16 @@ struct IndexMetadata: Identifiable, Hashable, Sendable {
     let indexType: String?
 }
 
+struct ForeignKeyMetadata: Identifiable, Hashable, Sendable {
+    var id: String { name }
+    let name: String
+    let columns: [String]
+    let referencedTable: String
+    let referencedColumns: [String]
+    let onDelete: String
+    let onUpdate: String
+}
+
 enum TableTabMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case data = "数据"
     case structure = "结构"
@@ -371,6 +382,23 @@ struct QueryResultSet: Sendable {
     var rows: [[String?]]
     let affectedRows: UInt64
     let executionTimeMs: UInt64
+    let truncated: Bool
+
+    init(
+        columns: [String],
+        columnTypes: [String],
+        rows: [[String?]],
+        affectedRows: UInt64,
+        executionTimeMs: UInt64,
+        truncated: Bool = false
+    ) {
+        self.columns = columns
+        self.columnTypes = columnTypes
+        self.rows = rows
+        self.affectedRows = affectedRows
+        self.executionTimeMs = executionTimeMs
+        self.truncated = truncated
+    }
 }
 
 struct NamedQueryResult: Identifiable, Sendable {
@@ -404,7 +432,9 @@ struct CellCoordinate: Hashable, Sendable {
     let col: Int
 }
 
-struct SQLWorkspaceTab: Identifiable {
+@Observable
+@MainActor
+final class SQLWorkspaceTab: Identifiable {
     let id: UUID = UUID()
     var title: String
     var connectionID: String
@@ -433,6 +463,64 @@ struct SQLWorkspaceTab: Identifiable {
     var totalRowCount: Int64? = nil
     var indexes: [IndexMetadata] = []
     var tableDDL: String = ""
+
+    init(
+        title: String,
+        connectionID: String,
+        database: String? = nil,
+        schema: String? = nil,
+        tableName: String? = nil,
+        sqlText: String = "",
+        result: QueryResultSet? = nil,
+        resultSets: [NamedQueryResult] = [],
+        activeResultIndex: Int = 0,
+        executionLogs: [QueryLogEntry] = [],
+        showingMessages: Bool = false,
+        manualTransactionMode: Bool = false,
+        hasOpenTransaction: Bool = false,
+        columns: [ColumnMetadata] = [],
+        selectedRowIndex: Int? = nil,
+        pendingEdits: [CellCoordinate: String?] = [:],
+        errorMessage: String? = nil,
+        statusMessage: String = "就绪",
+        viewMode: TableTabMode = .data,
+        pageIndex: Int = 0,
+        pageSize: Int = 1000,
+        filterWhere: String = "",
+        sortColumn: String? = nil,
+        sortAscending: Bool = true,
+        totalRowCount: Int64? = nil,
+        indexes: [IndexMetadata] = [],
+        tableDDL: String = ""
+    ) {
+        self.title = title
+        self.connectionID = connectionID
+        self.database = database
+        self.schema = schema
+        self.tableName = tableName
+        self.sqlText = sqlText
+        self.result = result
+        self.resultSets = resultSets
+        self.activeResultIndex = activeResultIndex
+        self.executionLogs = executionLogs
+        self.showingMessages = showingMessages
+        self.manualTransactionMode = manualTransactionMode
+        self.hasOpenTransaction = hasOpenTransaction
+        self.columns = columns
+        self.selectedRowIndex = selectedRowIndex
+        self.pendingEdits = pendingEdits
+        self.errorMessage = errorMessage
+        self.statusMessage = statusMessage
+        self.viewMode = viewMode
+        self.pageIndex = pageIndex
+        self.pageSize = pageSize
+        self.filterWhere = filterWhere
+        self.sortColumn = sortColumn
+        self.sortAscending = sortAscending
+        self.totalRowCount = totalRowCount
+        self.indexes = indexes
+        self.tableDDL = tableDDL
+    }
 }
 
 struct SavedQueryItem: Identifiable, Codable, Hashable, Sendable {
@@ -446,11 +534,26 @@ struct SavedQueryItem: Identifiable, Codable, Hashable, Sendable {
 }
 
 struct RedisKeyItem: Identifiable, Hashable, Sendable {
-    var id: String { key }
+    var id: String { keyRawBase64 ?? key }
     let key: String
+    let keyRawBase64: String?
     let keyType: String
     var ttl: Int64
     var valuePreview: String
+
+    init(
+        key: String,
+        keyRawBase64: String? = nil,
+        keyType: String,
+        ttl: Int64,
+        valuePreview: String
+    ) {
+        self.key = key
+        self.keyRawBase64 = keyRawBase64
+        self.keyType = keyType
+        self.ttl = ttl
+        self.valuePreview = valuePreview
+    }
 }
 
 struct RedisScanPage: Sendable {
@@ -468,6 +571,7 @@ struct RedisEntryItem: Identifiable, Hashable, Sendable {
 
 struct RedisValueDetail: Sendable {
     let key: String
+    let keyRawBase64: String?
     let redisType: String
     let ttl: Int64
     let valueText: String
@@ -477,6 +581,7 @@ struct RedisValueDetail: Sendable {
 
     init(
         key: String,
+        keyRawBase64: String? = nil,
         redisType: String,
         ttl: Int64,
         valueText: String,
@@ -485,6 +590,7 @@ struct RedisValueDetail: Sendable {
         rawBase64: String? = nil
     ) {
         self.key = key
+        self.keyRawBase64 = keyRawBase64
         self.redisType = redisType
         self.ttl = ttl
         self.valueText = valueText

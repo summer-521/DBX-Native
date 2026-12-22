@@ -447,6 +447,14 @@ extension AppState {
         sqlTabs[idx].executionLogs = []
     }
 
+    private func appendExecutionLog(_ entry: QueryLogEntry, toTabAt idx: Int) {
+        sqlTabs[idx].executionLogs.append(entry)
+        let maxLogs = 200
+        if sqlTabs[idx].executionLogs.count > maxLogs {
+            sqlTabs[idx].executionLogs.removeFirst(sqlTabs[idx].executionLogs.count - maxLogs)
+        }
+    }
+
     // MARK: - 只读保护检测、查询中止与手动事务控制
 
     func isWriteSQL(_ sql: String, engine: DatabaseEngine? = nil) -> Bool {
@@ -478,7 +486,7 @@ extension AppState {
         }
         if let idx = activeTabIndex {
             sqlTabs[idx].statusMessage = "查询已取消"
-            sqlTabs[idx].executionLogs.append(
+            appendExecutionLog(
                 QueryLogEntry(
                     timestamp: Date(),
                     sql: "CANCEL",
@@ -487,7 +495,8 @@ extension AppState {
                     affectedRows: 0,
                     rowCount: 0,
                     message: "用户手动中止了查询执行"
-                )
+                ),
+                toTabAt: idx
             )
         }
         statusMessage = "查询已中止"
@@ -515,8 +524,9 @@ extension AppState {
                 )
                 if let currentIdx = tabIndex(for: targetTabID) {
                     sqlTabs[currentIdx].hasOpenTransaction = true
-                    sqlTabs[currentIdx].executionLogs.append(
-                        QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）")
+                    appendExecutionLog(
+                        QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已切换至手动事务模式（BEGIN）"),
+                        toTabAt: currentIdx
                     )
                 }
                 statusMessage = "已开启手动事务 (BEGIN)"
@@ -552,8 +562,9 @@ extension AppState {
             var shouldReopen = false
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = false
-                sqlTabs[currentIdx].executionLogs.append(
-                    QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)")
+                appendExecutionLog(
+                    QueryLogEntry(timestamp: Date(), sql: "COMMIT", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已提交 (COMMIT)"),
+                    toTabAt: currentIdx
                 )
                 shouldReopen = sqlTabs[currentIdx].manualTransactionMode
             }
@@ -589,8 +600,9 @@ extension AppState {
             var shouldReopen = false
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = false
-                sqlTabs[currentIdx].executionLogs.append(
-                    QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)")
+                appendExecutionLog(
+                    QueryLogEntry(timestamp: Date(), sql: "ROLLBACK", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "事务已回滚 (ROLLBACK)"),
+                    toTabAt: currentIdx
                 )
                 shouldReopen = sqlTabs[currentIdx].manualTransactionMode
             }
@@ -712,8 +724,9 @@ extension AppState {
             if let idx = tabIndex(for: resolvedTabID) {
                 sqlTabs[idx].errorMessage = roMsg
                 sqlTabs[idx].statusMessage = "只读模式已拦截"
-                sqlTabs[idx].executionLogs.append(
-                    QueryLogEntry(timestamp: Date(), sql: trimmed, succeeded: false, durationMs: 0, affectedRows: 0, rowCount: 0, message: roMsg)
+                appendExecutionLog(
+                    QueryLogEntry(timestamp: Date(), sql: trimmed, succeeded: false, durationMs: 0, affectedRows: 0, rowCount: 0, message: roMsg),
+                    toTabAt: idx
                 )
             }
             errorMessage = roMsg
@@ -803,10 +816,11 @@ extension AppState {
                         )
                     )
                     if let idx = tabIndex(for: resolvedTabID) {
+                        let truncNote = res.truncated ? "（已截断）" : ""
                         let summary = res.columns.isEmpty
                             ? "影响 \(res.affectedRows) 行 · \(res.executionTimeMs) ms"
-                            : "返回 \(res.rows.count) 行 · \(res.executionTimeMs) ms"
-                        sqlTabs[idx].executionLogs.append(
+                            : "返回 \(res.rows.count) 行\(truncNote) · \(res.executionTimeMs) ms"
+                        appendExecutionLog(
                             QueryLogEntry(
                                 timestamp: Date(),
                                 sql: stmt,
@@ -815,7 +829,8 @@ extension AppState {
                                 affectedRows: res.affectedRows,
                                 rowCount: res.rows.count,
                                 message: summary
-                            )
+                            ),
+                            toTabAt: idx
                         )
                     }
                 }
@@ -846,11 +861,14 @@ extension AppState {
                         sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
                         let msg: String
                         if execList.count > 1 {
-                            msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms"
+                            let anyTruncated = collectedResults.contains { $0.result.truncated }
+                            let truncSuffix = anyTruncated ? " · 部分结果已截断" : ""
+                            msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms\(truncSuffix)"
                         } else {
+                            let truncSuffix = displayResult.truncated ? "（结果已截断，仅显示前 \(displayResult.rows.count) 行）" : ""
                             msg = displayResult.columns.isEmpty
                                 ? "执行成功 · 影响 \(displayResult.affectedRows) 行 · \(displayResult.executionTimeMs) ms"
-                                : "共 \(displayResult.rows.count) 行 · 耗时 \(displayResult.executionTimeMs) ms"
+                                : "共 \(displayResult.rows.count) 行\(truncSuffix) · 耗时 \(displayResult.executionTimeMs) ms"
                         }
                         sqlTabs[idx].statusMessage = msg
                         statusMessage = msg
@@ -902,7 +920,7 @@ extension AppState {
                     }
                     sqlTabs[idx].errorMessage = formatted
                     sqlTabs[idx].statusMessage = "查询出错"
-                    sqlTabs[idx].executionLogs.append(
+                    appendExecutionLog(
                         QueryLogEntry(
                             timestamp: Date(),
                             sql: trimmed,
@@ -911,7 +929,8 @@ extension AppState {
                             affectedRows: 0,
                             rowCount: 0,
                             message: formatted
-                        )
+                        ),
+                        toTabAt: idx
                     )
                 }
                 errorMessage = formatted
@@ -1239,24 +1258,36 @@ extension AppState {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        do {
-            if format == .xlsx {
-                try XLSXCodec.writeWorkbook(
-                    columns: result.columns,
-                    rows: result.rows,
-                    sheetName: selectedTable ?? "QueryResult",
-                    to: url
-                )
-            } else {
-                let connID = activeTab?.connectionID ?? selectedProfileID ?? ""
-                let isPG = isPostgreSQL(connectionID: connID)
-                let tableIdent = quoteIdent(selectedTable ?? "exported_table", isPG: isPG)
-                let content = try renderResult(result, format: format, tableIdent: tableIdent, isPG: isPG)
-                try content.write(to: url, atomically: true, encoding: .utf8)
+        let sheetName = selectedTable ?? "QueryResult"
+        let connID = activeTab?.connectionID ?? selectedProfileID ?? ""
+        let isPG = isPostgreSQL(connectionID: connID)
+        let tableIdent = quoteIdent(selectedTable ?? "exported_table", isPG: isPG)
+
+        Task { @MainActor in
+            let busyToken = beginBusy()
+            errorMessage = nil
+            statusMessage = "正在导出 \(url.lastPathComponent)..."
+            defer { endBusy(busyToken) }
+
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    if format == .xlsx {
+                        try XLSXCodec.writeWorkbook(
+                            columns: result.columns,
+                            rows: result.rows,
+                            sheetName: sheetName,
+                            to: url
+                        )
+                    } else {
+                        let content = try Self.staticRenderResult(result, format: format, tableIdent: tableIdent, isPG: isPG)
+                        try content.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                }.value
+                let truncNote = result.truncated ? "（注意：当前结果集已被截断）" : ""
+                statusMessage = "已导出至 \(url.lastPathComponent)\(truncNote)"
+            } catch {
+                errorMessage = "导出失败：\(error.localizedDescription)"
             }
-            statusMessage = "已导出至 \(url.lastPathComponent)"
-        } catch {
-            errorMessage = "导出失败：\(error.localizedDescription)"
         }
     }
 
@@ -1273,13 +1304,16 @@ extension AppState {
 
         let isPG = isPostgreSQL(connectionID: connectionID)
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let exportLimit: UInt32 = 50_000
 
         do {
             let res = try await backend.executeSQL(
                 connectionId: connectionID,
-                sql: "SELECT * FROM \(target) LIMIT 50000;",
+                sql: "SELECT * FROM \(target) LIMIT \(exportLimit + 1);",
                 database: database,
-                schema: schema
+                schema: schema,
+                queryId: nil,
+                maxRows: exportLimit
             )
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "\(tableName).\(format.fileExtension)"
@@ -1291,30 +1325,39 @@ extension AppState {
             }
             guard panel.runModal() == .OK, let url = panel.url else { return }
 
-            if format == .xlsx {
-                try XLSXCodec.writeWorkbook(
-                    columns: res.columns,
-                    rows: res.rows,
-                    sheetName: tableName,
-                    to: url
-                )
+            let tableIdent = quoteIdent(tableName, isPG: isPG)
+            statusMessage = "正在写入 \(url.lastPathComponent)..."
+            try await Task.detached(priority: .userInitiated) {
+                if format == .xlsx {
+                    try XLSXCodec.writeWorkbook(
+                        columns: res.columns,
+                        rows: res.rows,
+                        sheetName: tableName,
+                        to: url
+                    )
+                } else {
+                    let content = try Self.staticRenderResult(res, format: format, tableIdent: tableIdent, isPG: isPG)
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                }
+            }.value
+
+            if res.truncated {
+                statusMessage = "已导出前 \(res.rows.count) 行至 \(url.lastPathComponent)（表数据超过 \(exportLimit) 行上限，已截断）"
             } else {
-                let content = try renderResult(res, format: format, tableIdent: quoteIdent(tableName, isPG: isPG), isPG: isPG)
-                try content.write(to: url, atomically: true, encoding: .utf8)
+                statusMessage = "已导出 \(res.rows.count) 行至 \(url.lastPathComponent)"
             }
-            statusMessage = "已导出 \(res.rows.count) 行至 \(url.lastPathComponent)"
         } catch {
             errorMessage = formatError(error)
             statusMessage = "导出表数据失败"
         }
     }
 
-    private func renderResult(_ result: QueryResultSet, format: ExportFormat, tableIdent: String, isPG: Bool) throws -> String {
+    nonisolated static func staticRenderResult(_ result: QueryResultSet, format: ExportFormat, tableIdent: String, isPG: Bool) throws -> String {
         switch format {
         case .csv:
-            let header = result.columns.map(escapeCSV).joined(separator: ",")
+            let header = result.columns.map(staticEscapeCSV).joined(separator: ",")
             let body = result.rows.map { row in
-                row.map { escapeCSV($0 ?? "") }.joined(separator: ",")
+                row.map { staticEscapeCSV($0 ?? "") }.joined(separator: ",")
             }.joined(separator: "\n")
             return header + "\n" + body
         case .json:
@@ -1332,10 +1375,10 @@ extension AppState {
             let data = try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys])
             return String(data: data, encoding: .utf8) ?? "[]"
         case .sqlInsert:
-            let colList = result.columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+            let colList = result.columns.map { staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")
             let lines = result.rows.map { row -> String in
                 let vals = (0..<result.columns.count).map { i -> String in
-                    sqlLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                    staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
                 }
                 return "INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals.joined(separator: ", ")));"
             }

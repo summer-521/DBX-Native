@@ -142,8 +142,8 @@ extension AppState {
                     redisTTLInput = "-1"
                 }
             } else {
-                let existing = Set(redisKeys.map(\.key))
-                let appended = page.keys.filter { !existing.contains($0.key) }
+                let existing = Set(redisKeys.map(\.id))
+                let appended = page.keys.filter { !existing.contains($0.id) }
                 redisKeys.append(contentsOf: appended)
             }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -161,7 +161,9 @@ extension AppState {
         selectedRedisKey = item
         guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
         let dbIndex = currentRedisDBIndex
+        let requestedID = item.id
         let requestedKey = item.key
+        let requestedRaw = item.keyRawBase64
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
@@ -170,16 +172,17 @@ extension AppState {
             let detail = try await backend.getRedisValue(
                 connectionId: id,
                 dbIndex: dbIndex,
-                key: requestedKey
+                key: requestedKey,
+                keyRawBase64: requestedRaw
             )
             guard selectedProfileID == id,
                   selectedDatabase == targetDB,
-                  selectedRedisKey?.key == requestedKey
+                  selectedRedisKey?.id == requestedID
             else { return }
             redisValueDetail = detail
             redisValueText = detail.valueText
             redisTTLInput = String(detail.ttl)
-            if let idx = redisKeys.firstIndex(where: { $0.key == requestedKey }) {
+            if let idx = redisKeys.firstIndex(where: { $0.id == requestedID }) {
                 redisKeys[idx].ttl = detail.ttl
                 redisKeys[idx].valuePreview = detail.isBinary
                     ? "[Binary] \(String(detail.valueText.prefix(120)))"
@@ -190,7 +193,7 @@ extension AppState {
         } catch {
             guard selectedProfileID == id,
                   selectedDatabase == targetDB,
-                  selectedRedisKey?.key == requestedKey
+                  selectedRedisKey?.id == requestedID
             else { return }
             errorMessage = formatError(error)
         }
@@ -339,6 +342,7 @@ extension AppState {
                 connectionId: id,
                 dbIndex: dbIndex,
                 key: item.key,
+                keyRawBase64: item.keyRawBase64,
                 value: valueToSave,
                 ttl: effectiveTTL
             )
@@ -368,6 +372,7 @@ extension AppState {
                 connectionId: id,
                 dbIndex: dbIndex,
                 key: item.key,
+                keyRawBase64: item.keyRawBase64,
                 ttl: ttl
             )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -398,15 +403,15 @@ extension AppState {
             switch type.lowercased() {
             case "hash":
                 let f = field.isEmpty ? "field1" : field
-                try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: key, field: f, value: value, ttl: ttl)
+                try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil, field: f, value: value, ttl: ttl)
             case "list":
-                try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
+                try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil, value: value, ttl: ttl)
             case "set":
-                try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: key, member: value, ttl: ttl)
+                try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil, member: value, ttl: ttl)
             case "zset":
-                try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: key, member: value, score: score, ttl: ttl)
+                try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil, member: value, score: score, ttl: ttl)
             default:
-                try await backend.setRedisString(connectionId: id, dbIndex: dbIndex, key: key, value: value, ttl: ttl)
+                try await backend.setRedisString(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil, value: value, ttl: ttl)
             }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已创建键 \(key)"
@@ -433,7 +438,13 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            try await backend.renameRedisKey(connectionId: id, dbIndex: dbIndex, oldKey: item.key, newKey: trimmed)
+            try await backend.renameRedisKey(
+                connectionId: id,
+                dbIndex: dbIndex,
+                oldKey: item.key,
+                oldKeyRawBase64: item.keyRawBase64,
+                newKey: trimmed
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已重命名键：\(item.key) -> \(trimmed)"
             await loadRedisKeys(reset: true)
@@ -456,7 +467,12 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            try await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: keyItem.key)
+            try await backend.deleteRedisKey(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: keyItem.key,
+                keyRawBase64: keyItem.keyRawBase64
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已删除键 \(keyItem.key)"
             await loadRedisKeys(reset: true)
@@ -474,10 +490,16 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
 
+        let keyRawByName = Dictionary(redisKeys.map { ($0.key, $0.keyRawBase64) }, uniquingKeysWith: { first, _ in first })
         var deleted = 0
         do {
             for key in keys {
-                try await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key)
+                try await backend.deleteRedisKey(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    key: key,
+                    keyRawBase64: keyRawByName[key] ?? nil
+                )
                 deleted += 1
             }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -497,10 +519,17 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
 
+        let keyRawByName = Dictionary(redisKeys.map { ($0.key, $0.keyRawBase64) }, uniquingKeysWith: { first, _ in first })
         var updated = 0
         do {
             for key in keys {
-                try await backend.setRedisTTL(connectionId: id, dbIndex: dbIndex, key: key, ttl: ttl)
+                try await backend.setRedisTTL(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    key: key,
+                    keyRawBase64: keyRawByName[key] ?? nil,
+                    ttl: ttl
+                )
                 updated += 1
             }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -587,7 +616,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: item.key, field: field, value: value, ttl: nil)
+            try await backend.redisHashSet(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, field: field, value: value, ttl: nil)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 Hash 字段 \(field)"
             await selectRedisKey(item)
@@ -605,7 +634,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisHashDel(connectionId: id, dbIndex: dbIndex, key: item.key, field: field)
+            try await backend.redisHashDel(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, field: field)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已删除 Hash 字段 \(field)"
             await selectRedisKey(item)
@@ -623,7 +652,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: item.key, value: value, ttl: nil)
+            try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, value: value, ttl: nil)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已追加 List 元素"
             await selectRedisKey(item)
@@ -641,7 +670,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisListSet(connectionId: id, dbIndex: dbIndex, key: item.key, index: index, value: value)
+            try await backend.redisListSet(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, index: index, value: value)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 List[\(index)]"
             await selectRedisKey(item)
@@ -659,7 +688,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisListRemove(connectionId: id, dbIndex: dbIndex, key: item.key, index: index)
+            try await backend.redisListRemove(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, index: index)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 List[\(index)]"
             await selectRedisKey(item)
@@ -677,7 +706,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: item.key, member: member, ttl: nil)
+            try await backend.redisSetAdd(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, member: member, ttl: nil)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已添加 Set 成员"
             await selectRedisKey(item)
@@ -695,7 +724,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisSetRemove(connectionId: id, dbIndex: dbIndex, key: item.key, member: member)
+            try await backend.redisSetRemove(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, member: member)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 Set 成员"
             await selectRedisKey(item)
@@ -713,7 +742,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: item.key, member: member, score: score, ttl: nil)
+            try await backend.redisZAdd(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, member: member, score: score, ttl: nil)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已更新 ZSet 成员"
             await selectRedisKey(item)
@@ -731,7 +760,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisZRem(connectionId: id, dbIndex: dbIndex, key: item.key, member: member)
+            try await backend.redisZRem(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, member: member)
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             statusMessage = "已移除 ZSet 成员"
             await selectRedisKey(item)
@@ -750,8 +779,7 @@ extension AppState {
 
         if isReadOnlyConnection(id) && !isReadOnlyRedisCommand(cmd) {
             let roMsg = "只读模式已拦截非只读 Redis 命令：\(cmd)"
-            let entry = "redis> \(cmd)\n(blocked) \(roMsg)"
-            redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"
+            appendRedisCLIEntry("redis> \(cmd)\n(blocked) \(roMsg)")
             errorMessage = roMsg
             statusMessage = "只读模式已拦截"
             return
@@ -775,15 +803,13 @@ extension AppState {
                 command: cmd
             )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
-            let entry = "redis> \(cmd)\n\(output)"
-            redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"
+            appendRedisCLIEntry("redis> \(cmd)\n\(output)")
             redisCLIInput = ""
             statusMessage = "Redis 命令已执行"
         } catch {
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             let errText = formatError(error)
-            let entry = "redis> \(cmd)\n(error) \(errText)"
-            redisCLIOutput = redisCLIOutput.isEmpty ? entry : "\(redisCLIOutput)\n\n\(entry)"
+            appendRedisCLIEntry("redis> \(cmd)\n(error) \(errText)")
             errorMessage = errText
         }
     }

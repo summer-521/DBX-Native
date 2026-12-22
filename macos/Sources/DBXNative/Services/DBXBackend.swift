@@ -24,9 +24,10 @@ protocol DBXBackend: Sendable {
     func listDatabaseObjects(connectionId: String, database: String, schema: String?) async throws -> [DatabaseObjectItem]
     func getColumns(connectionId: String, database: String, schema: String?, table: String) async throws -> [ColumnMetadata]
     func listTableIndexes(connectionId: String, database: String, schema: String?, table: String) async throws -> [IndexMetadata]
+    func listTableForeignKeys(connectionId: String, database: String, schema: String?, table: String) async throws -> [ForeignKeyMetadata]
     func getTableDDL(connectionId: String, database: String, schema: String?, table: String) async throws -> String
     func getObjectDDL(connectionId: String, database: String, schema: String?, objectName: String, objectType: String) async throws -> String
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet
     func cancelQuery(queryId: String) async
     func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64
@@ -35,27 +36,41 @@ protocol DBXBackend: Sendable {
     func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String?
 
     func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage
-    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String) async throws -> RedisValueDetail
-    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws
-    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64) async throws
-    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String) async throws
-    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String) async throws
+    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisValueDetail
+    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws
+    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64) async throws
+    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws
+    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String) async throws
     func flushRedisDB(connectionId: String, dbIndex: UInt32) async throws
-    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?) async throws
-    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String) async throws
-    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws
-    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String) async throws
-    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64) async throws
-    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?) async throws
-    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws
-    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws
-    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws
+    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, value: String, ttl: Int64?) async throws
+    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String) async throws
+    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws
+    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String) async throws
+    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64) async throws
+    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, ttl: Int64?) async throws
+    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws
+    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws
+    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String
 }
 
 extension DBXBackend {
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?) async throws -> QueryResultSet {
-        try await executeSQL(connectionId: connectionId, sql: sql, database: database, schema: schema, queryId: nil)
+    func executeSQL(
+        connectionId: String,
+        sql: String,
+        database: String?,
+        schema: String?,
+        queryId: String? = nil,
+        maxRows: UInt32? = 10_000
+    ) async throws -> QueryResultSet {
+        try await executeSQL(
+            connectionId: connectionId,
+            sql: sql,
+            database: database,
+            schema: schema,
+            queryId: queryId,
+            maxRows: maxRows
+        )
     }
 }
 
@@ -120,6 +135,10 @@ actor PreviewDBXBackend: DBXBackend {
         [IndexMetadata(name: "PRIMARY", columns: ["id"], isUnique: true, isPrimary: true, indexType: "BTREE")]
     }
 
+    func listTableForeignKeys(connectionId: String, database: String, schema: String?, table: String) async throws -> [ForeignKeyMetadata] {
+        []
+    }
+
     func getTableDDL(connectionId: String, database: String, schema: String?, table: String) async throws -> String {
         "CREATE TABLE `\(table)` (`id` BIGINT NOT NULL PRIMARY KEY);"
     }
@@ -128,7 +147,7 @@ actor PreviewDBXBackend: DBXBackend {
         "-- \(objectType) \(objectName)"
     }
 
-    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?) async throws -> QueryResultSet {
+    func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet {
         QueryResultSet(columns: ["id", "email"], columnTypes: ["BIGINT", "VARCHAR"], rows: [["1", "alice@dbx.dev"]], affectedRows: 1, executionTimeMs: 4)
     }
 
@@ -184,46 +203,46 @@ actor PreviewDBXBackend: DBXBackend {
         RedisScanPage(nextCursor: 0, keys: redisKeys)
     }
 
-    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String) async throws -> RedisValueDetail {
+    func getRedisValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisValueDetail {
         if let item = redisKeys.first(where: { $0.key == key }) {
             let entries: [RedisEntryItem] = item.keyType == "hash"
                 ? [RedisEntryItem(field: "userId", value: "1001"), RedisEntryItem(field: "role", value: "admin")]
                 : []
-            return RedisValueDetail(key: item.key, redisType: item.keyType, ttl: item.ttl, valueText: item.valuePreview, entries: entries)
+            return RedisValueDetail(key: item.key, keyRawBase64: item.keyRawBase64, redisType: item.keyType, ttl: item.ttl, valueText: item.valuePreview, entries: entries)
         }
         throw DBXBackendError.queryFailed("Key not found: \(key)")
     }
 
-    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {
+    func setRedisString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {
         if let idx = redisKeys.firstIndex(where: { $0.key == key }) {
             redisKeys[idx].valuePreview = value
             if let ttl { redisKeys[idx].ttl = ttl }
         } else {
-            redisKeys.append(RedisKeyItem(key: key, keyType: "string", ttl: ttl ?? -1, valuePreview: value))
+            redisKeys.append(RedisKeyItem(key: key, keyRawBase64: keyRawBase64, keyType: "string", ttl: ttl ?? -1, valuePreview: value))
         }
     }
 
-    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64) async throws {
+    func setRedisTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64) async throws {
         if let idx = redisKeys.firstIndex(where: { $0.key == key }) {
             redisKeys[idx].ttl = ttl
         }
     }
 
-    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String) async throws {
+    func deleteRedisKey(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws {
         redisKeys.removeAll { $0.key == key }
     }
 
-    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String) async throws {}
+    func renameRedisKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String) async throws {}
     func flushRedisDB(connectionId: String, dbIndex: UInt32) async throws { redisKeys.removeAll() }
-    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?) async throws {}
-    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String) async throws {}
-    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws {}
-    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String) async throws {}
-    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64) async throws {}
-    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?) async throws {}
-    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {}
-    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws {}
-    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws {}
+    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, value: String, ttl: Int64?) async throws {}
+    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String) async throws {}
+    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {}
+    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String) async throws {}
+    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64) async throws {}
+    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, ttl: Int64?) async throws {}
+    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {}
+    func redisZAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws {}
+    func redisZRem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws {}
 
     func executeRedisCommand(connectionId: String, dbIndex: UInt32, command: String) async throws -> String {
         "OK (\(command))"

@@ -284,12 +284,12 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_disconnect(void*_Nonnull ptr, 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer sql, RustBuffer database, RustBuffer schema
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer sql, RustBuffer database, RustBuffer schema, RustBuffer max_rows
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_CANCELLABLE
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer query_id, RustBuffer sql, RustBuffer database, RustBuffer schema
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer query_id, RustBuffer sql, RustBuffer database, RustBuffer schema, RustBuffer max_rows
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_EXECUTE_SQL_TRANSACTION
@@ -327,6 +327,11 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_databases(void*_Nonnull p
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_schemas(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer database
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_table_foreign_keys(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer database, RustBuffer schema, RustBuffer table
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_INDEXES
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_INDEXES
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_table_indexes(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer database, RustBuffer schema, RustBuffer table
@@ -339,7 +344,7 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_tables(void*_Nonnull ptr,
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEY
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEY
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_key(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_key(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_EXECUTE_COMMAND
@@ -354,37 +359,37 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_flush_db(void*_Nonnull p
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_VALUE
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_VALUE
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_value(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_value(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_DEL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_DEL
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_del(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer field
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_del(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer field
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer field, RustBuffer value, RustBuffer ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer field, RustBuffer value, RustBuffer ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_push(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer value, RustBuffer ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_push(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer value, RustBuffer ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_REMOVE
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_REMOVE
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_remove(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, int64_t index
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_remove(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, int64_t index
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, int64_t index, RustBuffer value
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, int64_t index, RustBuffer value
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_RENAME_KEY
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_RENAME_KEY
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_rename_key(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer old_key, RustBuffer new_key
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_rename_key(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer old_key, RustBuffer old_key_raw_base64, RustBuffer new_key
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SCAN_KEYS
@@ -394,32 +399,32 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_scan_keys(void*_Nonnull 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_add(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer member, RustBuffer ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_add(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member, RustBuffer ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_REMOVE
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_REMOVE
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_remove(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer member
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_remove(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_STRING
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_STRING
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_string(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer value, RustBuffer ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_string(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer value, RustBuffer ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_TTL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_TTL
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_ttl(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, int64_t ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_ttl(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, int64_t ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZADD
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zadd(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer member, double score, RustBuffer ttl
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zadd(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member, double score, RustBuffer ttl
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZREM
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZREM
-uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer member
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_TEST_CONNECTION
@@ -814,6 +819,12 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_databases(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_SCHEMAS
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_SCHEMAS
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_schemas(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_table_foreign_keys(void
     
 );
 #endif

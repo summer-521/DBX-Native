@@ -4,10 +4,15 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var mainWindow: NSWindow?
     private var didApplyInitialMaximize = false
+    var onWillTerminate: (@MainActor () -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -84,6 +89,9 @@ struct DBXNativeApp: App {
                 .frame(minWidth: 1160, minHeight: 700)
                 .background(MainWindowCloseHider(delegate: appDelegate))
                 .onAppear {
+                    appDelegate.onWillTerminate = { [appState] in
+                        appState.flushPendingPersistence()
+                    }
                     appState.applyAppearance()
                 }
         }
@@ -204,6 +212,9 @@ struct DBXNativeApp: App {
         Settings {
             AppSettingsView(appState: appState)
                 .onAppear {
+                    appDelegate.onWillTerminate = { [appState] in
+                        appState.flushPendingPersistence()
+                    }
                     appState.applyAppearance()
                 }
         }

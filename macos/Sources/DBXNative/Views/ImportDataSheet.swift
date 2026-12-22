@@ -192,6 +192,7 @@ struct ImportDataSheet: View {
     @State private var parsedColumns: [String] = []
     @State private var parsedRows: [[String?]] = []
     @State private var parseError: String?
+    @State private var parseTask: Task<Void, Never>?
     @State private var importError: String?
     @State private var isImporting: Bool = false
     @State private var importSucceeded: Bool = false
@@ -988,6 +989,7 @@ struct ImportDataSheet: View {
     }
 
     private func reparseCurrentSource() {
+        parseTask?.cancel()
         parseError = nil
         importError = nil
         parsedColumns = []
@@ -995,111 +997,155 @@ struct ImportDataSheet: View {
 
         guard let url = fileURL else { return }
 
-        do {
-            var rawTableRows: [[String?]] = []
+        let format = sourceFormat
+        let cachedSheets = workbookSheets
+        let sheetIdx = selectedSheetIndex
+        let encoding = textEncoding.encoding
+        let recDelim = recordDelimiter
+        let fldDelim = fieldDelimiter
+        let custDelim = customDelimiter
+        let qualifier = textQualifier
+        let hasHeader = hasHeaderRow
+        let headerRowStr = headerRowText
+        let dataStartStr = dataStartRowText
+        let dataEndStr = dataEndRowText
 
-            switch sourceFormat {
-            case .excel:
-                if workbookSheets.isEmpty {
-                    workbookSheets = try XLSXCodec.readWorkbook(from: url)
-                }
-                let safeIdx = min(max(0, selectedSheetIndex), max(0, workbookSheets.count - 1))
-                if safeIdx < workbookSheets.count {
-                    rawTableRows = workbookSheets[safeIdx].rows
+        parseTask = Task { @MainActor in
+            do {
+                struct ParsedPayload: Sendable {
+                    let sheets: [XLSXSheetData]?
+                    let columns: [String]
+                    let rows: [[String?]]
+                    let error: String?
                 }
 
-            case .json:
-                let data = try Data(contentsOf: url)
-                guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], !array.isEmpty else {
-                    parseError = "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）"
-                    return
-                }
-                var orderedKeys: [String] = []
-                var seenKeys = Set<String>()
-                for item in array {
-                    for k in item.keys.sorted() where seenKeys.insert(k).inserted {
-                        orderedKeys.append(k)
-                    }
-                }
-                parsedColumns = orderedKeys
-                let startRow1Based = max(1, Int(dataStartRowText) ?? 1)
-                let startOffset = startRow1Based - 1
-                let endOffset = Int(dataEndRowText).map { max(startOffset, $0) } ?? array.count
-                let slice = array[min(startOffset, array.count)..<min(endOffset, array.count)]
-                parsedRows = slice.map { dict in
-                    orderedKeys.map { key -> String? in
-                        guard let v = dict[key], !(v is NSNull) else { return nil }
-                        if let b = v as? Bool {
-                            return b ? "true" : "false"
+                let payload: ParsedPayload = try await Task.detached(priority: .userInitiated) {
+                    var loadedSheets: [XLSXSheetData]? = nil
+                    var rawTableRows: [[String?]] = []
+
+                    switch format {
+                    case .excel:
+                        let sheets: [XLSXSheetData]
+                        if cachedSheets.isEmpty {
+                            sheets = try XLSXCodec.readWorkbook(from: url)
+                            loadedSheets = sheets
+                        } else {
+                            sheets = cachedSheets
                         }
-                        if let num = v as? NSNumber {
-                            if CFGetTypeID(num) == CFBooleanGetTypeID() {
-                                return num.boolValue ? "true" : "false"
+                        let safeIdx = min(max(0, sheetIdx), max(0, sheets.count - 1))
+                        if safeIdx < sheets.count {
+                            rawTableRows = sheets[safeIdx].rows
+                        }
+
+                    case .json:
+                        let data = try Data(contentsOf: url)
+                        guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], !array.isEmpty else {
+                            return ParsedPayload(sheets: nil, columns: [], rows: [], error: "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）")
+                        }
+                        var orderedKeys: [String] = []
+                        var seenKeys = Set<String>()
+                        for item in array {
+                            for k in item.keys.sorted() where seenKeys.insert(k).inserted {
+                                orderedKeys.append(k)
                             }
-                            return num.stringValue
                         }
-                        if let s = v as? String {
-                            return s
+                        let startRow1Based = max(1, Int(dataStartStr) ?? 1)
+                        let startOffset = startRow1Based - 1
+                        let endOffset = Int(dataEndStr).map { max(startOffset, $0) } ?? array.count
+                        let slice = array[min(startOffset, array.count)..<min(endOffset, array.count)]
+                        let rows = slice.map { dict in
+                            orderedKeys.map { key -> String? in
+                                guard let v = dict[key], !(v is NSNull) else { return nil }
+                                if let b = v as? Bool {
+                                    return b ? "true" : "false"
+                                }
+                                if let num = v as? NSNumber {
+                                    if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                                        return num.boolValue ? "true" : "false"
+                                    }
+                                    return num.stringValue
+                                }
+                                if let s = v as? String {
+                                    return s
+                                }
+                                if JSONSerialization.isValidJSONObject(v),
+                                   let nestedData = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
+                                   let nestedStr = String(data: nestedData, encoding: .utf8) {
+                                    return nestedStr
+                                }
+                                return "\(v)"
+                            }
                         }
-                        if JSONSerialization.isValidJSONObject(v),
-                           let nestedData = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
-                           let nestedStr = String(data: nestedData, encoding: .utf8) {
-                            return nestedStr
-                        }
-                        return "\(v)"
-                    }
-                }
-                rebuildMappings()
-                return
+                        return ParsedPayload(sheets: nil, columns: orderedKeys, rows: rows, error: nil)
 
-            case .csv, .txt:
-                let data = try Data(contentsOf: url)
-                guard let content = String(data: data, encoding: textEncoding.encoding)
-                    ?? String(data: data, encoding: .utf8) else {
-                    parseError = "无法使用所选编码读取文本文件。"
+                    case .csv, .txt:
+                        let data = try Data(contentsOf: url)
+                        guard let content = String(data: data, encoding: encoding)
+                            ?? String(data: data, encoding: .utf8) else {
+                            return ParsedPayload(sheets: nil, columns: [], rows: [], error: "无法使用所选编码读取文本文件。")
+                        }
+                        rawTableRows = Self.parseDelimitedTextStatic(
+                            content,
+                            recordDelimiter: recDelim,
+                            fieldDelimiter: fldDelim,
+                            customDelimiter: custDelim,
+                            textQualifier: qualifier
+                        )
+                    }
+
+                    guard !rawTableRows.isEmpty else {
+                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], error: "文件中没有数据行。")
+                    }
+
+                    let headerIndex = max(0, (Int(headerRowStr) ?? 1) - 1)
+                    let maxWidth = rawTableRows.map(\.count).max() ?? 0
+                    guard maxWidth > 0 else {
+                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], error: "未识别到有效列。")
+                    }
+
+                    let cols: [String]
+                    if hasHeader, headerIndex < rawTableRows.count {
+                        let headerRow = rawTableRows[headerIndex]
+                        cols = (0..<maxWidth).map { i in
+                            let raw = (i < headerRow.count ? headerRow[i] : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            return raw.isEmpty ? "column_\(i + 1)" : raw
+                        }
+                    } else {
+                        cols = (0..<maxWidth).map { "column_\($0 + 1)" }
+                    }
+
+                    let defaultStart = hasHeader ? (headerIndex + 2) : 1
+                    let startRow1Based = Int(dataStartStr) ?? defaultStart
+                    let startIdx = max(0, startRow1Based - 1)
+                    let endIdx = Int(dataEndStr).map { min(rawTableRows.count, max(startIdx, $0)) } ?? rawTableRows.count
+
+                    let rows: [[String?]]
+                    if startIdx < endIdx {
+                        rows = rawTableRows[startIdx..<endIdx].filter { row in
+                            row.contains { ($0?.isEmpty == false) }
+                        }
+                    } else {
+                        rows = []
+                    }
+
+                    return ParsedPayload(sheets: loadedSheets, columns: cols, rows: rows, error: nil)
+                }.value
+
+                guard !Task.isCancelled else { return }
+                if let sheets = payload.sheets {
+                    workbookSheets = sheets
+                }
+                if let err = payload.error {
+                    parseError = err
                     return
                 }
-                rawTableRows = parseDelimitedText(content)
+                parsedColumns = payload.columns
+                parsedRows = payload.rows
+                rebuildMappings()
+            } catch {
+                guard !Task.isCancelled else { return }
+                parseError = "解析文件失败：\(error.localizedDescription)"
             }
-
-            guard !rawTableRows.isEmpty else {
-                parseError = "文件中没有数据行。"
-                return
-            }
-
-            let headerIndex = max(0, (Int(headerRowText) ?? 1) - 1)
-            let maxWidth = rawTableRows.map(\.count).max() ?? 0
-            guard maxWidth > 0 else {
-                parseError = "未识别到有效列。"
-                return
-            }
-
-            if hasHeaderRow, headerIndex < rawTableRows.count {
-                let headerRow = rawTableRows[headerIndex]
-                parsedColumns = (0..<maxWidth).map { i in
-                    let raw = (i < headerRow.count ? headerRow[i] : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    return raw.isEmpty ? "column_\(i + 1)" : raw
-                }
-            } else {
-                parsedColumns = (0..<maxWidth).map { "column_\($0 + 1)" }
-            }
-
-            let defaultStart = hasHeaderRow ? (headerIndex + 2) : 1
-            let startRow1Based = Int(dataStartRowText) ?? defaultStart
-            let startIdx = max(0, startRow1Based - 1)
-            let endIdx = Int(dataEndRowText).map { min(rawTableRows.count, max(startIdx, $0)) } ?? rawTableRows.count
-
-            if startIdx < endIdx {
-                parsedRows = rawTableRows[startIdx..<endIdx].filter { row in
-                    row.contains { ($0?.isEmpty == false) }
-                }
-            } else {
-                parsedRows = []
-            }
-
-            rebuildMappings()
-        } catch {
-            parseError = "解析文件失败：\(error.localizedDescription)"
         }
     }
 
@@ -1168,6 +1214,22 @@ struct ImportDataSheet: View {
     }
 
     private func parseDelimitedText(_ content: String) -> [[String?]] {
+        Self.parseDelimitedTextStatic(
+            content,
+            recordDelimiter: recordDelimiter,
+            fieldDelimiter: fieldDelimiter,
+            customDelimiter: customDelimiter,
+            textQualifier: textQualifier
+        )
+    }
+
+    nonisolated private static func parseDelimitedTextStatic(
+        _ content: String,
+        recordDelimiter: RecordDelimiterOption,
+        fieldDelimiter: FieldDelimiterOption,
+        customDelimiter: String,
+        textQualifier: TextQualifierOption
+    ) -> [[String?]] {
         let normalizedContent: String
         switch recordDelimiter {
         case .auto:
@@ -1327,7 +1389,13 @@ struct ImportDataSheet: View {
                 columns: targetCols,
                 rows: projectedRows,
                 mode: importMode,
-                primaryKeyColumns: selectedPKColumns
+                primaryKeyColumns: selectedPKColumns,
+                onProgress: { processed, total in
+                    importedRowCount = processed
+                    if processed < total {
+                        appendLog("已分批提交 \(processed) / \(total) 行…")
+                    }
+                }
             )
             importedRowCount = count
             importSucceeded = true

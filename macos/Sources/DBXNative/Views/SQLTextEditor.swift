@@ -115,6 +115,7 @@ struct SQLTextEditor: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.cancelPendingWork()
         coordinator.dismissCompletion()
         NotificationCenter.default.removeObserver(coordinator)
         if coordinator.parent.controller?.textView === coordinator.textView {
@@ -147,6 +148,7 @@ struct SQLTextEditor: NSViewRepresentable {
         if textView.string != text {
             let selected = textView.selectedRange()
             textView.string = text
+            context.coordinator.gutterView?.invalidateLineOffsets()
             context.coordinator.applySQLHighlighting(to: textView)
             let clamped = NSRange(
                 location: min(selected.location, (text as NSString).length),
@@ -641,6 +643,8 @@ struct SQLTextEditor: NSViewRepresentable {
         weak var textView: NSTextView?
         weak var scrollView: NSScrollView?
         private let lineFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        private var lineStartOffsets: [Int] = [0]
+        private var isLineOffsetsDirty = true
 
         override var isFlipped: Bool { true }
 
@@ -655,6 +659,48 @@ struct SQLTextEditor: NSViewRepresentable {
         @available(*, unavailable)
         required init(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        func invalidateLineOffsets() {
+            isLineOffsetsDirty = true
+        }
+
+        private func rebuildLineOffsetsIfNeeded(for nsString: NSString) {
+            guard isLineOffsetsDirty else { return }
+            isLineOffsetsDirty = false
+            var offsets: [Int] = [0]
+            let len = nsString.length
+            if len > 0 {
+                offsets.reserveCapacity(max(16, len / 40))
+                var searchStart = 0
+                while searchStart < len {
+                    let found = nsString.range(
+                        of: "\n",
+                        options: .literal,
+                        range: NSRange(location: searchStart, length: len - searchStart)
+                    )
+                    if found.location == NSNotFound { break }
+                    let nextLineStart = found.location + 1
+                    offsets.append(nextLineStart)
+                    searchStart = nextLineStart
+                }
+            }
+            lineStartOffsets = offsets
+        }
+
+        /// O(log N) binary search for 1-based line number at UTF-16 character offset.
+        private func lineNumber(forCharOffset offset: Int) -> Int {
+            var low = 0
+            var high = lineStartOffsets.count - 1
+            while low < high {
+                let mid = (low + high + 1) / 2
+                if lineStartOffsets[mid] <= offset {
+                    low = mid
+                } else {
+                    high = mid - 1
+                }
+            }
+            return low + 1
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -675,15 +721,8 @@ struct SQLTextEditor: NSViewRepresentable {
             let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
 
             let nsString = textView.string as NSString
-            var lineNumber = 1
-            if charRange.location > 0 {
-                nsString.enumerateSubstrings(
-                    in: NSRange(location: 0, length: min(charRange.location, nsString.length)),
-                    options: [.byLines, .substringNotRequired]
-                ) { _, _, _, _ in
-                    lineNumber += 1
-                }
-            }
+            rebuildLineOffsetsIfNeeded(for: nsString)
+            var lineNumber = charRange.location > 0 ? lineNumber(forCharOffset: min(charRange.location, nsString.length)) : 1
 
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: lineFont,
@@ -1117,6 +1156,9 @@ struct SQLTextEditor: NSViewRepresentable {
         private var pendingDotQualifier: String?
         private var pendingReferencedTables: Set<String> = []
         private var isProgrammaticEdit = false
+        private var highlightDebounceTask: Task<Void, Never>?
+        private var completionDebounceTask: Task<Void, Never>?
+        private static let largeDocumentHighlightThreshold = 12_000
 
         var isCompletionVisible: Bool {
             popup.isVisible
@@ -1225,7 +1267,16 @@ struct SQLTextEditor: NSViewRepresentable {
         }
 
         deinit {
+            highlightDebounceTask?.cancel()
+            completionDebounceTask?.cancel()
             NotificationCenter.default.removeObserver(self)
+        }
+
+        func cancelPendingWork() {
+            highlightDebounceTask?.cancel()
+            highlightDebounceTask = nil
+            completionDebounceTask?.cancel()
+            completionDebounceTask = nil
         }
 
         @objc func syncGutter(_ notification: Notification) {
@@ -1237,11 +1288,16 @@ struct SQLTextEditor: NSViewRepresentable {
                         tv.setFrameSize(NSSize(width: tv.frame.width, height: minH))
                     }
                 }
+                if (tv.string as NSString).length > Self.largeDocumentHighlightThreshold {
+                    applySQLHighlighting(to: tv, visibleOnly: true)
+                }
             }
             gutterView?.needsDisplay = true
         }
 
         func dismissCompletion() {
+            completionDebounceTask?.cancel()
+            completionDebounceTask = nil
             pendingDotQualifier = nil
             popup.hide()
         }
@@ -1280,6 +1336,7 @@ struct SQLTextEditor: NSViewRepresentable {
             pendingDotQualifier = nil
             popup.hide()
             parent.text = textView.string
+            gutterView?.invalidateLineOffsets()
             applySQLHighlighting(to: textView)
             gutterView?.needsDisplay = true
         }
@@ -1287,7 +1344,15 @@ struct SQLTextEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
-            applySQLHighlighting(to: textView)
+            gutterView?.invalidateLineOffsets()
+            let textLen = (textView.string as NSString).length
+            if textLen > Self.largeDocumentHighlightThreshold {
+                applySQLHighlighting(to: textView, visibleOnly: true)
+                scheduleFullHighlight(for: textView)
+            } else {
+                highlightDebounceTask?.cancel()
+                applySQLHighlighting(to: textView, visibleOnly: false)
+            }
             if let sv = textView.enclosingScrollView {
                 let minH = max(0, sv.contentSize.height)
                 if abs(textView.minSize.height - minH) > 0.5 || textView.frame.height < minH {
@@ -1307,7 +1372,25 @@ struct SQLTextEditor: NSViewRepresentable {
             }
 
             if !isProgrammaticEdit {
-                updateCompletion(for: textView, force: false)
+                scheduleCompletionUpdate(for: textView)
+            }
+        }
+
+        private func scheduleFullHighlight(for textView: NSTextView) {
+            highlightDebounceTask?.cancel()
+            highlightDebounceTask = Task { @MainActor [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self, let tv = textView else { return }
+                self.applySQLHighlighting(to: tv, visibleOnly: true)
+            }
+        }
+
+        private func scheduleCompletionUpdate(for textView: NSTextView) {
+            completionDebounceTask?.cancel()
+            completionDebounceTask = Task { @MainActor [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled, let self, let tv = textView else { return }
+                self.updateCompletion(for: tv, force: false)
             }
         }
 
@@ -1655,10 +1738,11 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
 
+            let rankMap = Dictionary(uniqueKeysWithValues: priorityOrder.enumerated().map { ($0.element, $0.offset) })
             let all = parent.completionItems + Self.builtInCompletionItems
             let sortedRest = all.sorted { lhs, rhs in
-                let lRank = priorityOrder.firstIndex(of: lhs.kind) ?? 99
-                let rRank = priorityOrder.firstIndex(of: rhs.kind) ?? 99
+                let lRank = rankMap[lhs.kind] ?? 99
+                let rRank = rankMap[rhs.kind] ?? 99
                 if lRank != rRank { return lRank < rRank }
                 return lhs.text.localizedCaseInsensitiveCompare(rhs.text) == .orderedAscending
             }
@@ -1700,21 +1784,39 @@ struct SQLTextEditor: NSViewRepresentable {
             return Array((prefixMatches + containsMatches).prefix(60))
         }
 
-        func applySQLHighlighting(to textView: NSTextView) {
+        func applySQLHighlighting(to textView: NSTextView, visibleOnly: Bool = false) {
             guard let storage = textView.textStorage else { return }
             let fullString = textView.string
-            let fullRange = NSRange(location: 0, length: (fullString as NSString).length)
+            let nsString = fullString as NSString
+            let totalLen = nsString.length
             let activeBaseFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .regular)
             let activeBoldFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .semibold)
+
+            let targetRange: NSRange
+            if visibleOnly,
+               totalLen > Self.largeDocumentHighlightThreshold,
+               let scrollView = textView.enclosingScrollView,
+               let layoutManager = textView.layoutManager,
+               let textContainer = textView.textContainer {
+                let visibleRect = scrollView.contentView.bounds
+                let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+                let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                let pad = 2_000
+                let startLoc = max(0, charRange.location - pad)
+                let endLoc = min(totalLen, NSMaxRange(charRange) + pad)
+                targetRange = nsString.lineRange(for: NSRange(location: startLoc, length: max(0, endLoc - startLoc)))
+            } else {
+                targetRange = NSRange(location: 0, length: totalLen)
+            }
 
             storage.beginEditing()
             storage.setAttributes([
                 .font: activeBaseFont,
                 .foregroundColor: NSColor.labelColor,
-            ], range: fullRange)
+            ], range: targetRange)
 
             if let regex = Self.keywordRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttributes([
                         .font: activeBoldFont,
                         .foregroundColor: Self.keywordColor,
@@ -1722,17 +1824,17 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
             if let regex = Self.numberRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttribute(.foregroundColor, value: Self.numberColor, range: match.range)
                 }
             }
             if let regex = Self.identifierRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttribute(.foregroundColor, value: Self.identifierColor, range: match.range)
                 }
             }
             if let regex = Self.stringRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttributes([
                         .font: activeBaseFont,
                         .foregroundColor: Self.stringColor,
@@ -1740,7 +1842,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
             if let regex = Self.lineCommentRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttributes([
                         .font: activeBaseFont,
                         .foregroundColor: NSColor.secondaryLabelColor,
@@ -1748,7 +1850,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
             if let regex = Self.blockCommentRegex {
-                for match in regex.matches(in: fullString, range: fullRange) {
+                for match in regex.matches(in: fullString, range: targetRange) {
                     storage.addAttributes([
                         .font: activeBaseFont,
                         .foregroundColor: NSColor.secondaryLabelColor,

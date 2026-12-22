@@ -8,6 +8,7 @@ use dbx_sql_core::{query_execution_sql, sql as sql_core, sql_risk};
 use dbx_types::models::connection::DatabaseType;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -117,6 +118,16 @@ pub struct NativeIndexInfo {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeForeignKeyInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: String,
+    pub on_update: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct NativeQueryResult {
     pub columns: Vec<String>,
     pub column_types: Vec<String>,
@@ -124,11 +135,13 @@ pub struct NativeQueryResult {
     pub rows_json: Vec<Vec<Option<String>>>,
     pub affected_rows: u64,
     pub execution_time_ms: u64,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NativeRedisKey {
     pub key: String,
+    pub key_raw_base64: String,
     pub key_type: String,
     pub ttl: i64,
 }
@@ -150,6 +163,7 @@ pub struct NativeRedisEntry {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NativeRedisValueDetail {
     pub key: String,
+    pub key_raw_base64: String,
     pub redis_type: String,
     pub ttl: i64,
     pub value_text: String,
@@ -158,14 +172,27 @@ pub struct NativeRedisValueDetail {
     pub raw_base64: Option<String>,
 }
 
+const MAX_PG_POOLS_PER_CONNECTION: usize = 8;
+
+struct PgPoolEntry {
+    pool: deadpool_postgres::Pool,
+    last_used: AtomicU64,
+}
+
+struct RedisPoolState {
+    conn: redis::aio::MultiplexedConnection,
+    selected_db: Option<u32>,
+}
+
 enum ActivePool {
     MySql(mysql_driver::MySqlPool),
     PostgreSql {
         default_db: String,
-        pools: RwLock<HashMap<String, deadpool_postgres::Pool>>,
+        pools: RwLock<HashMap<String, PgPoolEntry>>,
+        access_seq: AtomicU64,
         init_lock: tokio::sync::Mutex<()>,
     },
-    Redis(tokio::sync::Mutex<redis::aio::MultiplexedConnection>),
+    Redis(tokio::sync::Mutex<RedisPoolState>),
 }
 
 struct ActiveConnectionEntry {
@@ -238,8 +265,8 @@ impl<'a> Drop for ActiveQueryGuard<'a> {
 async fn close_connection_entry(entry: Arc<ActiveConnectionEntry>) {
     if let ActivePool::PostgreSql { pools, .. } = &entry.pool {
         let guard = pools.read().await;
-        for pool in guard.values() {
-            pool.close();
+        for pg_entry in guard.values() {
+            pg_entry.pool.close();
         }
     }
     if let Ok(owned) = Arc::try_unwrap(entry) {
@@ -422,6 +449,37 @@ fn decode_redis_blob(blob: &redis_driver::RedisBlob) -> String {
     decode_redis_blob_with_flag(blob).0
 }
 
+fn resolve_redis_key_bytes(key: &str, key_raw_base64: Option<&str>) -> Result<Vec<u8>, DbxError> {
+    if let Some(raw_b64) = key_raw_base64.map(str::trim).filter(|s| !s.is_empty()) {
+        redis_driver::redis_key_raw_to_bytes(raw_b64).map_err(|e| DbxError::Query { message: e })
+    } else {
+        Ok(key.as_bytes().to_vec())
+    }
+}
+
+async fn ensure_redis_db(state: &mut RedisPoolState, db_index: u32) -> Result<(), DbxError> {
+    if state.selected_db == Some(db_index) {
+        return Ok(());
+    }
+    redis_driver::select_db(&mut state.conn, db_index)
+        .await
+        .map_err(|e| DbxError::Query { message: e })?;
+    state.selected_db = Some(db_index);
+    Ok(())
+}
+
+fn pg_fk_action_from_code(code: &str) -> String {
+    match code.trim() {
+        "a" => "NO ACTION",
+        "r" => "RESTRICT",
+        "c" => "CASCADE",
+        "n" => "SET NULL",
+        "d" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+    .to_string()
+}
+
 fn to_dbx_database_type(engine: NativeEngineKind) -> DatabaseType {
     match engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => DatabaseType::Mysql,
@@ -565,6 +623,7 @@ impl DbxNativeEngine {
         let ActivePool::PostgreSql {
             default_db,
             pools,
+            access_seq,
             init_lock,
         } = &entry.pool
         else {
@@ -578,13 +637,17 @@ impl DbxNativeEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_db.as_str());
 
-        if let Some(pool) = pools.read().await.get(target_db).cloned() {
-            return Ok(pool);
+        if let Some(pg_entry) = pools.read().await.get(target_db) {
+            let seq = access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            pg_entry.last_used.store(seq, Ordering::Relaxed);
+            return Ok(pg_entry.pool.clone());
         }
 
         let _init_guard = init_lock.lock().await;
-        if let Some(pool) = pools.read().await.get(target_db).cloned() {
-            return Ok(pool);
+        if let Some(pg_entry) = pools.read().await.get(target_db) {
+            let seq = access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            pg_entry.last_used.store(seq, Ordering::Relaxed);
+            return Ok(pg_entry.pool.clone());
         }
 
         let url = build_connection_url(
@@ -597,10 +660,38 @@ impl DbxNativeEngine {
             .await
             .map_err(|e| DbxError::Connection { message: e })?;
 
-        pools
-            .write()
-            .await
-            .insert(target_db.to_string(), new_pool.clone());
+        let seq = access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut evicted_pool: Option<deadpool_postgres::Pool> = None;
+        {
+            let mut guard = pools.write().await;
+            if guard.len() >= MAX_PG_POOLS_PER_CONNECTION {
+                let evict_key = guard
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != default_db.as_str())
+                    .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                    .or_else(|| {
+                        guard
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = evict_key {
+                    if let Some(removed) = guard.remove(&key) {
+                        evicted_pool = Some(removed.pool);
+                    }
+                }
+            }
+            guard.insert(
+                target_db.to_string(),
+                PgPoolEntry {
+                    pool: new_pool.clone(),
+                    last_used: AtomicU64::new(seq),
+                },
+            );
+        }
+        if let Some(old_pool) = evicted_pool {
+            old_pool.close();
+        }
         Ok(new_pool)
     }
 
@@ -620,9 +711,11 @@ impl DbxNativeEngine {
         sql: String,
         database: Option<String>,
         schema: Option<String>,
+        max_rows: Option<u32>,
         cancel_token: Option<CancellationToken>,
     ) -> Result<NativeQueryResult, DbxError> {
         let entry = self.get_entry(connection_id).await?;
+        let row_limit = max_rows.map(|v| v as usize);
 
         let result = match &entry.pool {
             ActivePool::MySql(p) => {
@@ -693,7 +786,7 @@ impl DbxNativeEngine {
                                 conn,
                                 &sql,
                                 false,
-                                Some(10_000),
+                                row_limit,
                                 mysql_driver::MySqlQueryDialect::default(),
                             ) => Some(res),
                         }
@@ -703,7 +796,7 @@ impl DbxNativeEngine {
                                 conn,
                                 &sql,
                                 false,
-                                Some(10_000),
+                                row_limit,
                                 mysql_driver::MySqlQueryDialect::default(),
                             )
                             .await,
@@ -771,7 +864,7 @@ impl DbxNativeEngine {
                         Some(DatabaseType::Postgres),
                         s,
                         &sql,
-                        Some(10_000),
+                        row_limit,
                         cancel_token,
                         budget,
                         cancel_context,
@@ -783,7 +876,7 @@ impl DbxNativeEngine {
                     pg_driver::execute_query_with_max_rows_and_cancel(
                         &p,
                         &sql,
-                        Some(10_000),
+                        row_limit,
                         cancel_token,
                         budget,
                         cancel_context,
@@ -810,6 +903,7 @@ impl DbxNativeEngine {
                 .collect(),
             affected_rows: result.affected_rows,
             execution_time_ms: result.execution_time_ms as u64,
+            truncated: result.truncated,
         })
     }
 }
@@ -848,10 +942,17 @@ impl DbxNativeEngine {
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
                 let mut map = HashMap::new();
-                map.insert(default_db.clone(), p);
+                map.insert(
+                    default_db.clone(),
+                    PgPoolEntry {
+                        pool: p,
+                        last_used: AtomicU64::new(1),
+                    },
+                );
                 ActivePool::PostgreSql {
                     default_db,
                     pools: RwLock::new(map),
+                    access_seq: AtomicU64::new(1),
                     init_lock: tokio::sync::Mutex::new(()),
                 }
             }
@@ -859,7 +960,11 @@ impl DbxNativeEngine {
                 let conn = redis_driver::connect(&url, timeout)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
-                ActivePool::Redis(tokio::sync::Mutex::new(conn))
+                let initial_db = parse_redis_db_index(config.database.as_deref());
+                ActivePool::Redis(tokio::sync::Mutex::new(RedisPoolState {
+                    conn,
+                    selected_db: Some(initial_db),
+                }))
             }
         };
 
@@ -953,11 +1058,13 @@ impl DbxNativeEngine {
                     })
                     .collect())
             }
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                let dbs = redis_driver::list_databases(&mut *c)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+            ActivePool::Redis(state_lock) => {
+                let dbs = {
+                    let mut state = state_lock.lock().await;
+                    redis_driver::list_databases(&mut state.conn)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?
+                };
                 Ok(dbs
                     .into_iter()
                     .map(|d| NativeDatabaseInfo {
@@ -1036,7 +1143,6 @@ impl DbxNativeEngine {
         match &entry.pool {
             ActivePool::MySql(p) => {
                 let db_esc = escape_mysql_str(&database);
-                // 1. Tables & Views
                 let tables_sql = format!(
                     "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, TABLE_COMMENT, \
                      COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS SIZE_BYTES, \
@@ -1047,9 +1153,40 @@ impl DbxNativeEngine {
                      WHERE TABLE_SCHEMA = '{db_esc}' \
                      ORDER BY TABLE_NAME"
                 );
-                let res = mysql_driver::execute_query(p, &tables_sql, false)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+                let routines_sql = format!(
+                    "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_COMMENT, \
+                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT, \
+                     DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS UPDATED_AT \
+                     FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA = '{db_esc}' \
+                     ORDER BY ROUTINE_NAME"
+                );
+                let triggers_sql = format!(
+                    "SELECT TRIGGER_NAME, \
+                     CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION, ' ON ', EVENT_OBJECT_TABLE) AS INFO, \
+                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT \
+                     FROM information_schema.TRIGGERS \
+                     WHERE TRIGGER_SCHEMA = '{db_esc}' \
+                     ORDER BY TRIGGER_NAME"
+                );
+                let events_sql = format!(
+                    "SELECT EVENT_NAME, STATUS, EVENT_COMMENT, \
+                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT, \
+                     DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS UPDATED_AT \
+                     FROM information_schema.EVENTS \
+                     WHERE EVENT_SCHEMA = '{db_esc}' \
+                     ORDER BY EVENT_NAME"
+                );
+
+                let (tables_res, routines_res, triggers_res, events_res) = tokio::join!(
+                    mysql_driver::execute_query(p, &tables_sql, false),
+                    mysql_driver::execute_query(p, &routines_sql, false),
+                    mysql_driver::execute_query(p, &triggers_sql, false),
+                    mysql_driver::execute_query(p, &events_sql, false),
+                );
+
+                // 1. Tables & Views
+                let res = tables_res.map_err(|e| DbxError::Query { message: e })?;
                 for row in &res.rows {
                     let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
                     if name.is_empty() {
@@ -1075,15 +1212,7 @@ impl DbxNativeEngine {
                 }
 
                 // 2. Procedures & Functions
-                let routines_sql = format!(
-                    "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_COMMENT, \
-                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT, \
-                     DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS UPDATED_AT \
-                     FROM information_schema.ROUTINES \
-                     WHERE ROUTINE_SCHEMA = '{db_esc}' \
-                     ORDER BY ROUTINE_NAME"
-                );
-                if let Ok(res) = mysql_driver::execute_query(p, &routines_sql, false).await {
+                if let Ok(res) = routines_res {
                     for row in &res.rows {
                         let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
                         if name.is_empty() {
@@ -1110,15 +1239,7 @@ impl DbxNativeEngine {
                 }
 
                 // 3. Triggers
-                let triggers_sql = format!(
-                    "SELECT TRIGGER_NAME, \
-                     CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION, ' ON ', EVENT_OBJECT_TABLE) AS INFO, \
-                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT \
-                     FROM information_schema.TRIGGERS \
-                     WHERE TRIGGER_SCHEMA = '{db_esc}' \
-                     ORDER BY TRIGGER_NAME"
-                );
-                if let Ok(res) = mysql_driver::execute_query(p, &triggers_sql, false).await {
+                if let Ok(res) = triggers_res {
                     for row in &res.rows {
                         let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
                         if name.is_empty() {
@@ -1139,15 +1260,7 @@ impl DbxNativeEngine {
                 }
 
                 // 4. Events
-                let events_sql = format!(
-                    "SELECT EVENT_NAME, STATUS, EVENT_COMMENT, \
-                     DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s') AS CREATED_AT, \
-                     DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s') AS UPDATED_AT \
-                     FROM information_schema.EVENTS \
-                     WHERE EVENT_SCHEMA = '{db_esc}' \
-                     ORDER BY EVENT_NAME"
-                );
-                if let Ok(res) = mysql_driver::execute_query(p, &events_sql, false).await {
+                if let Ok(res) = events_res {
                     for row in &res.rows {
                         let name = row.first().and_then(json_cell_to_display).unwrap_or_default();
                         if name.is_empty() {
@@ -1178,7 +1291,6 @@ impl DbxNativeEngine {
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
 
-                // 1. Tables & Views
                 let tables_sql = "SELECT c.relname::text, c.relkind::text, \
                      CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END AS row_count, \
                      obj_description(c.oid, 'pg_class')::text AS comment, \
@@ -1187,12 +1299,27 @@ impl DbxNativeEngine {
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
                      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') \
                      ORDER BY c.relname";
-                let rows = client
-                    .query(tables_sql, &[&target_schema])
-                    .await
-                    .map_err(|e| DbxError::Query {
-                        message: pg_driver::pg_error_to_string_plain(e),
-                    })?;
+                let procs_sql = "SELECT p.proname::text, p.prokind::text, obj_description(p.oid, 'pg_proc')::text \
+                     FROM pg_proc p \
+                     JOIN pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 \
+                     ORDER BY p.proname";
+                let triggers_sql = "SELECT trigger_name::text, \
+                     (action_timing::text || ' ' || event_manipulation::text || ' ON ' || event_object_table::text)::text \
+                     FROM information_schema.triggers \
+                     WHERE trigger_schema = $1 \
+                     ORDER BY trigger_name";
+
+                let (tables_res, procs_res, triggers_res) = tokio::join!(
+                    async { client.query(tables_sql, &[&target_schema]).await },
+                    async { client.query(procs_sql, &[&target_schema]).await },
+                    async { client.query(triggers_sql, &[&target_schema]).await },
+                );
+
+                // 1. Tables & Views
+                let rows = tables_res.map_err(|e| DbxError::Query {
+                    message: pg_driver::pg_error_to_string_plain(e),
+                })?;
                 for row in rows {
                     let name = row
                         .try_get::<_, Option<String>>(0)
@@ -1226,12 +1353,7 @@ impl DbxNativeEngine {
                 }
 
                 // 2. Functions & Procedures
-                let procs_sql = "SELECT p.proname::text, p.prokind::text, obj_description(p.oid, 'pg_proc')::text \
-                     FROM pg_proc p \
-                     JOIN pg_namespace n ON n.oid = p.pronamespace \
-                     WHERE n.nspname = $1 \
-                     ORDER BY p.proname";
-                if let Ok(rows) = client.query(procs_sql, &[&target_schema]).await {
+                if let Ok(rows) = procs_res {
                     for row in rows {
                         let name = row
                             .try_get::<_, Option<String>>(0)
@@ -1266,12 +1388,7 @@ impl DbxNativeEngine {
                 }
 
                 // 3. Triggers
-                let triggers_sql = "SELECT trigger_name::text, \
-                     (action_timing::text || ' ' || event_manipulation::text || ' ON ' || event_object_table::text)::text \
-                     FROM information_schema.triggers \
-                     WHERE trigger_schema = $1 \
-                     ORDER BY trigger_name";
-                if let Ok(rows) = client.query(triggers_sql, &[&target_schema]).await {
+                if let Ok(rows) = triggers_res {
                     for row in rows {
                         let name = row
                             .try_get::<_, Option<String>>(0)
@@ -1446,6 +1563,156 @@ impl DbxNativeEngine {
         }
     }
 
+    pub async fn list_table_foreign_keys(
+        &self,
+        connection_id: String,
+        database: String,
+        schema: Option<String>,
+        table: String,
+    ) -> Result<Vec<NativeForeignKeyInfo>, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+
+        match &entry.pool {
+            ActivePool::MySql(p) => {
+                let db_esc = escape_mysql_str(&database);
+                let tbl_esc = escape_mysql_str(&table);
+                let sql = format!(
+                    "SELECT kcu.CONSTRAINT_NAME, \
+                            kcu.COLUMN_NAME, \
+                            kcu.REFERENCED_TABLE_NAME, \
+                            kcu.REFERENCED_COLUMN_NAME, \
+                            rc.DELETE_RULE, \
+                            rc.UPDATE_RULE \
+                     FROM information_schema.KEY_COLUMN_USAGE kcu \
+                     JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                       ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                      AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                      AND rc.TABLE_NAME = kcu.TABLE_NAME \
+                     WHERE kcu.TABLE_SCHEMA = '{db_esc}' \
+                       AND kcu.TABLE_NAME = '{tbl_esc}' \
+                       AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION"
+                );
+                let res = mysql_driver::execute_query(p, &sql, false)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+
+                let mut fks: Vec<NativeForeignKeyInfo> = Vec::new();
+                let mut idx_by_name: HashMap<String, usize> = HashMap::new();
+
+                for row in &res.rows {
+                    let Some(name) = row.first().and_then(json_cell_to_display) else {
+                        continue;
+                    };
+                    let Some(col) = row.get(1).and_then(json_cell_to_display) else {
+                        continue;
+                    };
+                    let Some(ref_table) = row.get(2).and_then(json_cell_to_display) else {
+                        continue;
+                    };
+                    let Some(ref_col) = row.get(3).and_then(json_cell_to_display) else {
+                        continue;
+                    };
+                    let on_delete = row
+                        .get(4)
+                        .and_then(json_cell_to_display)
+                        .unwrap_or_else(|| "NO ACTION".to_string());
+                    let on_update = row
+                        .get(5)
+                        .and_then(json_cell_to_display)
+                        .unwrap_or_else(|| "NO ACTION".to_string());
+
+                    if let Some(&idx) = idx_by_name.get(&name) {
+                        fks[idx].columns.push(col);
+                        fks[idx].referenced_columns.push(ref_col);
+                    } else {
+                        idx_by_name.insert(name.clone(), fks.len());
+                        fks.push(NativeForeignKeyInfo {
+                            name,
+                            columns: vec![col],
+                            referenced_table: ref_table,
+                            referenced_columns: vec![ref_col],
+                            on_delete,
+                            on_update,
+                        });
+                    }
+                }
+                Ok(fks)
+            }
+            ActivePool::PostgreSql { .. } => {
+                let p = Self::get_pg_pool(&entry, Some(&database)).await?;
+                let target_schema = schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("public");
+                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                let sql = "SELECT con.conname::text AS fk_name, \
+                            ref_cls.relname::text AS ref_table, \
+                            con.confdeltype::text AS del_type, \
+                            con.confupdtype::text AS upd_type, \
+                            (SELECT array_to_string(array_agg(a.attname ORDER BY u.ord), ',') \
+                             FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) \
+                             JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum)::text AS cols, \
+                            (SELECT array_to_string(array_agg(a.attname ORDER BY u.ord), ',') \
+                             FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) \
+                             JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum)::text AS ref_cols \
+                     FROM pg_constraint con \
+                     JOIN pg_class cls ON cls.oid = con.conrelid \
+                     JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace \
+                     JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid \
+                     WHERE nsp.nspname = $1 AND cls.relname = $2 AND con.contype = 'f' \
+                     ORDER BY con.conname";
+                let rows = client
+                    .query(sql, &[&target_schema, &table.as_str()])
+                    .await
+                    .map_err(|e| DbxError::Query {
+                        message: pg_driver::pg_error_to_string_plain(e),
+                    })?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let name = row.try_get::<_, Option<String>>(0).ok().flatten()?;
+                        let referenced_table = row.try_get::<_, Option<String>>(1).ok().flatten()?;
+                        let del_code = row
+                            .try_get::<_, Option<String>>(2)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let upd_code = row
+                            .try_get::<_, Option<String>>(3)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let columns: Vec<String> = row
+                            .try_get::<_, Option<String>>(4)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.split(',').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect())
+                            .unwrap_or_default();
+                        let referenced_columns: Vec<String> = row
+                            .try_get::<_, Option<String>>(5)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.split(',').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect())
+                            .unwrap_or_default();
+                        Some(NativeForeignKeyInfo {
+                            name,
+                            columns,
+                            referenced_table,
+                            referenced_columns,
+                            on_delete: pg_fk_action_from_code(&del_code),
+                            on_update: pg_fk_action_from_code(&upd_code),
+                        })
+                    })
+                    .collect())
+            }
+            ActivePool::Redis(_) => Ok(Vec::new()),
+        }
+    }
+
     pub async fn get_table_ddl(
         &self,
         connection_id: String,
@@ -1478,9 +1745,34 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let cols = pg_driver::get_columns(&p, target_schema, &table)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+
+                let idx_sql = "SELECT pg_get_indexdef(i.oid)::text \
+                     FROM pg_class t \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     JOIN pg_index ix ON t.oid = ix.indrelid \
+                     JOIN pg_class i ON i.oid = ix.indexrelid \
+                     WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary \
+                     ORDER BY i.relname";
+
+                let idx_fut = async {
+                    let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                        .await
+                        .ok()?;
+                    let rows = client.query(idx_sql, &[&target_schema, &table.as_str()]).await.ok()?;
+                    let defs: Vec<String> = rows
+                        .into_iter()
+                        .filter_map(|row| row.try_get::<_, Option<String>>(0).ok().flatten())
+                        .collect();
+                    Some(defs)
+                };
+
+                let (cols_res, idx_defs, comment_res) = tokio::join!(
+                    pg_driver::get_columns(&p, target_schema, &table),
+                    idx_fut,
+                    pg_driver::get_table_comment(&p, target_schema, &table),
+                );
+
+                let cols = cols_res.map_err(|e| DbxError::Query { message: e })?;
                 let mut lines = Vec::new();
                 for c in &cols {
                     let mut line = format!("    {} {}", quote_pg_ident(&c.name), c.data_type);
@@ -1505,30 +1797,14 @@ impl DbxNativeEngine {
                 let mut ddl = format!("CREATE TABLE {qualified_table} (\n{}\n);", lines.join(",\n"));
 
                 // Include non-primary index definitions
-                let idx_sql = "SELECT pg_get_indexdef(i.oid)::text \
-                     FROM pg_class t \
-                     JOIN pg_namespace n ON n.oid = t.relnamespace \
-                     JOIN pg_index ix ON t.oid = ix.indrelid \
-                     JOIN pg_class i ON i.oid = ix.indexrelid \
-                     WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary \
-                     ORDER BY i.relname";
-                if let Ok(client) =
-                    pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10)).await
-                {
-                    if let Ok(rows) = client
-                        .query(idx_sql, &[&target_schema, &table.as_str()])
-                        .await
-                    {
-                        for row in rows {
-                            if let Some(def) = row.try_get::<_, Option<String>>(0).ok().flatten() {
-                                ddl.push_str(&format!("\n\n{def};"));
-                            }
-                        }
+                if let Some(defs) = idx_defs {
+                    for def in defs {
+                        ddl.push_str(&format!("\n\n{def};"));
                     }
                 }
 
                 // Include table comment
-                if let Ok(Some(tbl_comment)) = pg_driver::get_table_comment(&p, target_schema, &table).await {
+                if let Ok(Some(tbl_comment)) = comment_res {
                     if !tbl_comment.is_empty() {
                         ddl.push_str(&format!(
                             "\n\nCOMMENT ON TABLE {qualified_table} IS '{}';",
@@ -1657,8 +1933,9 @@ impl DbxNativeEngine {
         sql: String,
         database: Option<String>,
         schema: Option<String>,
+        max_rows: Option<u32>,
     ) -> Result<NativeQueryResult, DbxError> {
-        self.execute_sql_inner(&connection_id, sql, database, schema, None)
+        self.execute_sql_inner(&connection_id, sql, database, schema, max_rows, None)
             .await
     }
 
@@ -1669,6 +1946,7 @@ impl DbxNativeEngine {
         sql: String,
         database: Option<String>,
         schema: Option<String>,
+        max_rows: Option<u32>,
     ) -> Result<NativeQueryResult, DbxError> {
         let token = CancellationToken::new();
         {
@@ -1683,7 +1961,7 @@ impl DbxNativeEngine {
             completed: false,
         };
         let res = self
-            .execute_sql_inner(&connection_id, sql, database, schema, Some(token))
+            .execute_sql_inner(&connection_id, sql, database, schema, max_rows, Some(token))
             .await;
         active_guard.completed = true;
         res
@@ -1964,14 +2242,14 @@ impl DbxNativeEngine {
         let entry = self.get_entry(&connection_id).await?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                let page = redis_driver::scan_keys_page(&mut *c, cursor, &pattern, count as usize)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+            ActivePool::Redis(state_lock) => {
+                let page = {
+                    let mut state = state_lock.lock().await;
+                    ensure_redis_db(&mut state, db_index).await?;
+                    redis_driver::scan_keys_page(&mut state.conn, cursor, &pattern, count as usize)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?
+                };
                 Ok(NativeRedisScanPage {
                     next_cursor: page.cursor,
                     keys: page
@@ -1979,6 +2257,7 @@ impl DbxNativeEngine {
                         .into_iter()
                         .map(|k| NativeRedisKey {
                             key: k.key_display,
+                            key_raw_base64: k.key_raw,
                             key_type: k.key_type,
                             ttl: k.ttl,
                         })
@@ -1996,16 +2275,16 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::delete_key(&mut *c, key.as_bytes())
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::delete_key(&mut state.conn, &key_bytes)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2020,17 +2299,17 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         old_key: String,
+        old_key_raw_base64: Option<String>,
         new_key: String,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let old_key_bytes = resolve_redis_key_bytes(&old_key, old_key_raw_base64.as_deref())?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::rename_key(&mut *c, old_key.as_bytes(), new_key.as_bytes())
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::rename_key(&mut state.conn, &old_key_bytes, new_key.as_bytes())
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2044,12 +2323,10 @@ impl DbxNativeEngine {
         let entry = self.get_entry(&connection_id).await?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::flush_db(&mut *c)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::flush_db(&mut state.conn)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2064,18 +2341,20 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
     ) -> Result<NativeRedisValueDetail, DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                let val = redis_driver::get_value(&mut *c, key.as_bytes())
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+            ActivePool::Redis(state_lock) => {
+                let val = {
+                    let mut state = state_lock.lock().await;
+                    ensure_redis_db(&mut state, db_index).await?;
+                    redis_driver::get_value(&mut state.conn, &key_bytes)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?
+                };
 
                 let mut entries = Vec::new();
                 let mut is_binary = false;
@@ -2154,6 +2433,7 @@ impl DbxNativeEngine {
 
                 Ok(NativeRedisValueDetail {
                     key: val.key_display,
+                    key_raw_base64: val.key_raw,
                     redis_type: val.redis_type,
                     ttl: val.ttl,
                     value_text,
@@ -2173,18 +2453,18 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         value: String,
         ttl: Option<i64>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::set_string(&mut *c, key.as_bytes(), &value, ttl)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::set_string(&mut state.conn, &key_bytes, &value, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2199,17 +2479,17 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         ttl: i64,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::set_ttl(&mut *c, key.as_bytes(), ttl)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::set_ttl(&mut state.conn, &key_bytes, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2224,18 +2504,18 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         field: String,
         value: String,
         ttl: Option<i64>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::hash_set(&mut *c, key.as_bytes(), &field, &value, ttl)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::hash_set(&mut state.conn, &key_bytes, &field, &value, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2250,16 +2530,16 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         field: String,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::hash_del(&mut *c, key.as_bytes(), &field)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::hash_del(&mut state.conn, &key_bytes, &field)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2274,19 +2554,19 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         value: String,
         ttl: Option<i64>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
                 redis_driver::list_push(
-                    &mut *c,
-                    key.as_bytes(),
+                    &mut state.conn,
+                    &key_bytes,
                     &value,
                     ttl,
                     redis_driver::ListPushSide::Right,
@@ -2305,17 +2585,17 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         index: i64,
         value: String,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::list_set(&mut *c, key.as_bytes(), index, &value)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::list_set(&mut state.conn, &key_bytes, index, &value)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2330,16 +2610,16 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         index: i64,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::list_remove(&mut *c, key.as_bytes(), index)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::list_remove(&mut state.conn, &key_bytes, index)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2354,17 +2634,17 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         member: String,
         ttl: Option<i64>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::set_add(&mut *c, key.as_bytes(), &member, ttl)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::set_add(&mut state.conn, &key_bytes, &member, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2379,16 +2659,16 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         member: String,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::set_remove(&mut *c, key.as_bytes(), &member)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::set_remove(&mut state.conn, &key_bytes, &member)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2403,18 +2683,18 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         member: String,
         score: f64,
         ttl: Option<i64>,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::zadd(&mut *c, key.as_bytes(), &member, score, ttl)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::zadd(&mut state.conn, &key_bytes, &member, score, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2429,16 +2709,16 @@ impl DbxNativeEngine {
         connection_id: String,
         db_index: u32,
         key: String,
+        key_raw_base64: Option<String>,
         member: String,
     ) -> Result<(), DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                redis_driver::select_db(&mut *c, db_index)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                redis_driver::zrem(&mut *c, key.as_bytes(), &member)
+            ActivePool::Redis(state_lock) => {
+                let mut state = state_lock.lock().await;
+                ensure_redis_db(&mut state, db_index).await?;
+                redis_driver::zrem(&mut state.conn, &key_bytes, &member)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2457,11 +2737,15 @@ impl DbxNativeEngine {
         let entry = self.get_entry(&connection_id).await?;
 
         match &entry.pool {
-            ActivePool::Redis(conn) => {
-                let mut c = conn.lock().await;
-                let res = redis_driver::execute_console_command(&mut *c, db_index, &command, false)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
+            ActivePool::Redis(state_lock) => {
+                let res = {
+                    let mut state = state_lock.lock().await;
+                    // Console command may execute SELECT directly, so invalidate cached DB index.
+                    state.selected_db = None;
+                    redis_driver::execute_console_command(&mut state.conn, db_index, &command, false)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?
+                };
                 let rendered = match res.value {
                     serde_json::Value::String(s) => s,
                     other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
@@ -2759,5 +3043,34 @@ mod tests {
             encoding: redis_driver::RedisBlobEncoding::Binary,
         };
         assert_eq!(decode_redis_blob_with_flag(&bin_blob), (raw_bin, true));
+    }
+
+    #[test]
+    fn resolve_redis_key_bytes_prefers_raw_base64_and_falls_back_to_utf8() {
+        let raw_bytes = vec![0xffu8, 0x00, b'k', b'e', b'y', 0xfe];
+        let b64 = redis_driver::redis_key_bytes_to_raw(&raw_bytes);
+        assert_eq!(
+            resolve_redis_key_bytes("fallback", Some(&b64)).unwrap(),
+            raw_bytes
+        );
+        assert_eq!(
+            resolve_redis_key_bytes("plain:key", None).unwrap(),
+            b"plain:key".to_vec()
+        );
+        assert_eq!(
+            resolve_redis_key_bytes("plain:key", Some("   ")).unwrap(),
+            b"plain:key".to_vec()
+        );
+        assert!(resolve_redis_key_bytes("bad", Some("not valid base64!!!")).is_err());
+    }
+
+    #[test]
+    fn pg_fk_action_from_code_maps_all_actions() {
+        assert_eq!(pg_fk_action_from_code("a"), "NO ACTION");
+        assert_eq!(pg_fk_action_from_code("r"), "RESTRICT");
+        assert_eq!(pg_fk_action_from_code("c"), "CASCADE");
+        assert_eq!(pg_fk_action_from_code("n"), "SET NULL");
+        assert_eq!(pg_fk_action_from_code("d"), "SET DEFAULT");
+        assert_eq!(pg_fk_action_from_code("x"), "NO ACTION");
     }
 }

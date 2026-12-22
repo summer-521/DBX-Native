@@ -499,7 +499,7 @@ struct ContentView: View {
             .padding(.bottom, 4)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(appState.connectionGroups) { group in
                         groupTreeNode(group, depth: 0)
                     }
@@ -539,7 +539,7 @@ struct ContentView: View {
         }
     }
 
-    private func groupTreeNode(_ group: ConnectionGroup, depth: Int) -> AnyView {
+    private func groupTreeNode(_ group: ConnectionGroup, depth: Int) -> some View {
         let isExpanded = appState.expandedGroupIDs.contains(group.id)
         let members = appState.profiles(inGroup: group.id)
         let hasConnectedMember = members.contains { appState.connectedIDs.contains($0.id) }
@@ -551,7 +551,7 @@ struct ContentView: View {
             }
         }
 
-        return AnyView(VStack(alignment: .leading, spacing: 1) {
+        return LazyVStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -628,7 +628,7 @@ struct ContentView: View {
                     }
                 }
             }
-        })
+        }
     }
 
     private func connectionTreeNode(_ profile: ConnectionProfile, depth: Int) -> some View {
@@ -644,7 +644,7 @@ struct ContentView: View {
             }
         }
 
-        return VStack(alignment: .leading, spacing: 1) {
+        return LazyVStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -993,7 +993,7 @@ struct ContentView: View {
             }
         }
 
-        return VStack(alignment: .leading, spacing: 1) {
+        return LazyVStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -1288,7 +1288,7 @@ struct ContentView: View {
             }
         }
 
-        return VStack(alignment: .leading, spacing: 1) {
+        return LazyVStack(alignment: .leading, spacing: 1) {
             SidebarRowView(
                 depth: depth,
                 hasChevron: true,
@@ -2346,6 +2346,17 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
                 .help("打开可视化 EXPLAIN 执行计划分析")
+            }
+
+            if !tab.showingMessages, let currentResult, currentResult.truncated {
+                Label("已截断（仅显示前 \(currentResult.rows.count) 行）", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                    .help("查询结果超过单次显示上限，已被截断。如需完整数据请缩小查询范围或使用导出功能。")
             }
 
             if !tab.showingMessages, let currentResult, let stats = selectionStatsText(result: currentResult) {

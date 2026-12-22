@@ -553,9 +553,9 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     
     func disconnect(connectionId: String) async 
     
-    func executeSql(connectionId: String, sql: String, database: String?, schema: String?) async throws  -> NativeQueryResult
+    func executeSql(connectionId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?) async throws  -> NativeQueryResult
     
-    func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?) async throws  -> NativeQueryResult
+    func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?) async throws  -> NativeQueryResult
     
     func executeSqlTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws  -> UInt64
     
@@ -571,43 +571,45 @@ public protocol DbxNativeEngineProtocol: AnyObject, Sendable {
     
     func listSchemas(connectionId: String, database: String) async throws  -> [String]
     
+    func listTableForeignKeys(connectionId: String, database: String, schema: String?, table: String) async throws  -> [NativeForeignKeyInfo]
+    
     func listTableIndexes(connectionId: String, database: String, schema: String?, table: String) async throws  -> [NativeIndexInfo]
     
     func listTables(connectionId: String, database: String, schema: String?) async throws  -> [NativeTableInfo]
     
-    func redisDeleteKey(connectionId: String, dbIndex: UInt32, key: String) async throws 
+    func redisDeleteKey(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws 
     
     func redisExecuteCommand(connectionId: String, dbIndex: UInt32, command: String) async throws  -> String
     
     func redisFlushDb(connectionId: String, dbIndex: UInt32) async throws 
     
-    func redisGetValue(connectionId: String, dbIndex: UInt32, key: String) async throws  -> NativeRedisValueDetail
+    func redisGetValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws  -> NativeRedisValueDetail
     
-    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String) async throws 
+    func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String) async throws 
     
-    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?) async throws 
+    func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, value: String, ttl: Int64?) async throws 
     
-    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws 
+    func redisListPush(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws 
     
-    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64) async throws 
+    func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64) async throws 
     
-    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String) async throws 
+    func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String) async throws 
     
-    func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String) async throws 
+    func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String) async throws 
     
     func redisScanKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws  -> NativeRedisScanPage
     
-    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?) async throws 
+    func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, ttl: Int64?) async throws 
     
-    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws 
+    func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws 
     
-    func redisSetString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?) async throws 
+    func redisSetString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws 
     
-    func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64) async throws 
+    func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64) async throws 
     
-    func redisZadd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?) async throws 
+    func redisZadd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?) async throws 
     
-    func redisZrem(connectionId: String, dbIndex: UInt32, key: String, member: String) async throws 
+    func redisZrem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String) async throws 
     
     func testConnection(config: NativeConnectionConfig) async throws  -> String
     
@@ -726,13 +728,13 @@ open func disconnect(connectionId: String)async   {
         )
 }
     
-open func executeSql(connectionId: String, sql: String, database: String?, schema: String?)async throws  -> NativeQueryResult  {
+open func executeSql(connectionId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?)async throws  -> NativeQueryResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema)
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema),FfiConverterOptionUInt32.lower(maxRows)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
@@ -743,13 +745,13 @@ open func executeSql(connectionId: String, sql: String, database: String?, schem
         )
 }
     
-open func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?)async throws  -> NativeQueryResult  {
+open func executeSqlCancellable(connectionId: String, queryId: String, sql: String, database: String?, schema: String?, maxRows: UInt32?)async throws  -> NativeQueryResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_execute_sql_cancellable(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterString.lower(queryId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema)
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(queryId),FfiConverterString.lower(sql),FfiConverterOptionString.lower(database),FfiConverterOptionString.lower(schema),FfiConverterOptionUInt32.lower(maxRows)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
@@ -879,6 +881,23 @@ open func listSchemas(connectionId: String, database: String)async throws  -> [S
         )
 }
     
+open func listTableForeignKeys(connectionId: String, database: String, schema: String?, table: String)async throws  -> [NativeForeignKeyInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dbx_ffi_fn_method_dbxnativeengine_list_table_foreign_keys(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(connectionId),FfiConverterString.lower(database),FfiConverterOptionString.lower(schema),FfiConverterString.lower(table)
+                )
+            },
+            pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dbx_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dbx_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeNativeForeignKeyInfo.lift,
+            errorHandler: FfiConverterTypeDbxError_lift
+        )
+}
+    
 open func listTableIndexes(connectionId: String, database: String, schema: String?, table: String)async throws  -> [NativeIndexInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -913,13 +932,13 @@ open func listTables(connectionId: String, database: String, schema: String?)asy
         )
 }
     
-open func redisDeleteKey(connectionId: String, dbIndex: UInt32, key: String)async throws   {
+open func redisDeleteKey(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_key(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -964,13 +983,13 @@ open func redisFlushDb(connectionId: String, dbIndex: UInt32)async throws   {
         )
 }
     
-open func redisGetValue(connectionId: String, dbIndex: UInt32, key: String)async throws  -> NativeRedisValueDetail  {
+open func redisGetValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?)async throws  -> NativeRedisValueDetail  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_value(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_rust_buffer,
@@ -981,13 +1000,13 @@ open func redisGetValue(connectionId: String, dbIndex: UInt32, key: String)async
         )
 }
     
-open func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field: String)async throws   {
+open func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_del(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(field)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(field)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -998,13 +1017,13 @@ open func redisHashDel(connectionId: String, dbIndex: UInt32, key: String, field
         )
 }
     
-open func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field: String, value: String, ttl: Int64?)async throws   {
+open func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, value: String, ttl: Int64?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_set(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(field),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(field),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1015,13 +1034,13 @@ open func redisHashSet(connectionId: String, dbIndex: UInt32, key: String, field
         )
 }
     
-open func redisListPush(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?)async throws   {
+open func redisListPush(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_push(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1032,13 +1051,13 @@ open func redisListPush(connectionId: String, dbIndex: UInt32, key: String, valu
         )
 }
     
-open func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, index: Int64)async throws   {
+open func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_remove(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterInt64.lower(index)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterInt64.lower(index)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1049,13 +1068,13 @@ open func redisListRemove(connectionId: String, dbIndex: UInt32, key: String, in
         )
 }
     
-open func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index: Int64, value: String)async throws   {
+open func redisListSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, index: Int64, value: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_set(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterInt64.lower(index),FfiConverterString.lower(value)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterInt64.lower(index),FfiConverterString.lower(value)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1066,13 +1085,13 @@ open func redisListSet(connectionId: String, dbIndex: UInt32, key: String, index
         )
 }
     
-open func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, newKey: String)async throws   {
+open func redisRenameKey(connectionId: String, dbIndex: UInt32, oldKey: String, oldKeyRawBase64: String?, newKey: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_rename_key(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(oldKey),FfiConverterString.lower(newKey)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(oldKey),FfiConverterOptionString.lower(oldKeyRawBase64),FfiConverterString.lower(newKey)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1100,13 +1119,13 @@ open func redisScanKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, p
         )
 }
     
-open func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member: String, ttl: Int64?)async throws   {
+open func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, ttl: Int64?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_add(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(member),FfiConverterOptionInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(member),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1117,13 +1136,13 @@ open func redisSetAdd(connectionId: String, dbIndex: UInt32, key: String, member
         )
 }
     
-open func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, member: String)async throws   {
+open func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_remove(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(member)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(member)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1134,13 +1153,13 @@ open func redisSetRemove(connectionId: String, dbIndex: UInt32, key: String, mem
         )
 }
     
-open func redisSetString(connectionId: String, dbIndex: UInt32, key: String, value: String, ttl: Int64?)async throws   {
+open func redisSetString(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_string(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(value),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1151,13 +1170,13 @@ open func redisSetString(connectionId: String, dbIndex: UInt32, key: String, val
         )
 }
     
-open func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, ttl: Int64)async throws   {
+open func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, ttl: Int64)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_ttl(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1168,13 +1187,13 @@ open func redisSetTtl(connectionId: String, dbIndex: UInt32, key: String, ttl: I
         )
 }
     
-open func redisZadd(connectionId: String, dbIndex: UInt32, key: String, member: String, score: Double, ttl: Int64?)async throws   {
+open func redisZadd(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String, score: Double, ttl: Int64?)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zadd(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(member),FfiConverterDouble.lower(score),FfiConverterOptionInt64.lower(ttl)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(member),FfiConverterDouble.lower(score),FfiConverterOptionInt64.lower(ttl)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1185,13 +1204,13 @@ open func redisZadd(connectionId: String, dbIndex: UInt32, key: String, member: 
         )
 }
     
-open func redisZrem(connectionId: String, dbIndex: UInt32, key: String, member: String)async throws   {
+open func redisZrem(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, member: String)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterString.lower(member)
+                    FfiConverterString.lower(connectionId),FfiConverterUInt32.lower(dbIndex),FfiConverterString.lower(key),FfiConverterOptionString.lower(keyRawBase64),FfiConverterString.lower(member)
                 )
             },
             pollFunc: ffi_dbx_ffi_rust_future_poll_void,
@@ -1739,6 +1758,108 @@ public func FfiConverterTypeNativeDatabaseObject_lower(_ value: NativeDatabaseOb
 }
 
 
+public struct NativeForeignKeyInfo {
+    public var name: String
+    public var columns: [String]
+    public var referencedTable: String
+    public var referencedColumns: [String]
+    public var onDelete: String
+    public var onUpdate: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, columns: [String], referencedTable: String, referencedColumns: [String], onDelete: String, onUpdate: String) {
+        self.name = name
+        self.columns = columns
+        self.referencedTable = referencedTable
+        self.referencedColumns = referencedColumns
+        self.onDelete = onDelete
+        self.onUpdate = onUpdate
+    }
+}
+
+#if compiler(>=6)
+extension NativeForeignKeyInfo: Sendable {}
+#endif
+
+
+extension NativeForeignKeyInfo: Equatable, Hashable {
+    public static func ==(lhs: NativeForeignKeyInfo, rhs: NativeForeignKeyInfo) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.columns != rhs.columns {
+            return false
+        }
+        if lhs.referencedTable != rhs.referencedTable {
+            return false
+        }
+        if lhs.referencedColumns != rhs.referencedColumns {
+            return false
+        }
+        if lhs.onDelete != rhs.onDelete {
+            return false
+        }
+        if lhs.onUpdate != rhs.onUpdate {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(columns)
+        hasher.combine(referencedTable)
+        hasher.combine(referencedColumns)
+        hasher.combine(onDelete)
+        hasher.combine(onUpdate)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeForeignKeyInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeForeignKeyInfo {
+        return
+            try NativeForeignKeyInfo(
+                name: FfiConverterString.read(from: &buf), 
+                columns: FfiConverterSequenceString.read(from: &buf), 
+                referencedTable: FfiConverterString.read(from: &buf), 
+                referencedColumns: FfiConverterSequenceString.read(from: &buf), 
+                onDelete: FfiConverterString.read(from: &buf), 
+                onUpdate: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeForeignKeyInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterSequenceString.write(value.columns, into: &buf)
+        FfiConverterString.write(value.referencedTable, into: &buf)
+        FfiConverterSequenceString.write(value.referencedColumns, into: &buf)
+        FfiConverterString.write(value.onDelete, into: &buf)
+        FfiConverterString.write(value.onUpdate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeForeignKeyInfo_lift(_ buf: RustBuffer) throws -> NativeForeignKeyInfo {
+    return try FfiConverterTypeNativeForeignKeyInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeForeignKeyInfo_lower(_ value: NativeForeignKeyInfo) -> RustBuffer {
+    return FfiConverterTypeNativeForeignKeyInfo.lower(value)
+}
+
+
 public struct NativeIndexInfo {
     public var name: String
     public var columns: [String]
@@ -1842,18 +1963,20 @@ public struct NativeQueryResult {
     public var rowsJson: [[String?]]
     public var affectedRows: UInt64
     public var executionTimeMs: UInt64
+    public var truncated: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(columns: [String], columnTypes: [String], 
         /**
          * Rows encoded as optional strings for zero-loss Swift interop (None -> NULL)
-         */rowsJson: [[String?]], affectedRows: UInt64, executionTimeMs: UInt64) {
+         */rowsJson: [[String?]], affectedRows: UInt64, executionTimeMs: UInt64, truncated: Bool) {
         self.columns = columns
         self.columnTypes = columnTypes
         self.rowsJson = rowsJson
         self.affectedRows = affectedRows
         self.executionTimeMs = executionTimeMs
+        self.truncated = truncated
     }
 }
 
@@ -1879,6 +2002,9 @@ extension NativeQueryResult: Equatable, Hashable {
         if lhs.executionTimeMs != rhs.executionTimeMs {
             return false
         }
+        if lhs.truncated != rhs.truncated {
+            return false
+        }
         return true
     }
 
@@ -1888,6 +2014,7 @@ extension NativeQueryResult: Equatable, Hashable {
         hasher.combine(rowsJson)
         hasher.combine(affectedRows)
         hasher.combine(executionTimeMs)
+        hasher.combine(truncated)
     }
 }
 
@@ -1904,7 +2031,8 @@ public struct FfiConverterTypeNativeQueryResult: FfiConverterRustBuffer {
                 columnTypes: FfiConverterSequenceString.read(from: &buf), 
                 rowsJson: FfiConverterSequenceSequenceOptionString.read(from: &buf), 
                 affectedRows: FfiConverterUInt64.read(from: &buf), 
-                executionTimeMs: FfiConverterUInt64.read(from: &buf)
+                executionTimeMs: FfiConverterUInt64.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1914,6 +2042,7 @@ public struct FfiConverterTypeNativeQueryResult: FfiConverterRustBuffer {
         FfiConverterSequenceSequenceOptionString.write(value.rowsJson, into: &buf)
         FfiConverterUInt64.write(value.affectedRows, into: &buf)
         FfiConverterUInt64.write(value.executionTimeMs, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
     }
 }
 
@@ -2021,13 +2150,15 @@ public func FfiConverterTypeNativeRedisEntry_lower(_ value: NativeRedisEntry) ->
 
 public struct NativeRedisKey {
     public var key: String
+    public var keyRawBase64: String
     public var keyType: String
     public var ttl: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, keyType: String, ttl: Int64) {
+    public init(key: String, keyRawBase64: String, keyType: String, ttl: Int64) {
         self.key = key
+        self.keyRawBase64 = keyRawBase64
         self.keyType = keyType
         self.ttl = ttl
     }
@@ -2043,6 +2174,9 @@ extension NativeRedisKey: Equatable, Hashable {
         if lhs.key != rhs.key {
             return false
         }
+        if lhs.keyRawBase64 != rhs.keyRawBase64 {
+            return false
+        }
         if lhs.keyType != rhs.keyType {
             return false
         }
@@ -2054,6 +2188,7 @@ extension NativeRedisKey: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(key)
+        hasher.combine(keyRawBase64)
         hasher.combine(keyType)
         hasher.combine(ttl)
     }
@@ -2069,6 +2204,7 @@ public struct FfiConverterTypeNativeRedisKey: FfiConverterRustBuffer {
         return
             try NativeRedisKey(
                 key: FfiConverterString.read(from: &buf), 
+                keyRawBase64: FfiConverterString.read(from: &buf), 
                 keyType: FfiConverterString.read(from: &buf), 
                 ttl: FfiConverterInt64.read(from: &buf)
         )
@@ -2076,6 +2212,7 @@ public struct FfiConverterTypeNativeRedisKey: FfiConverterRustBuffer {
 
     public static func write(_ value: NativeRedisKey, into buf: inout [UInt8]) {
         FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.keyRawBase64, into: &buf)
         FfiConverterString.write(value.keyType, into: &buf)
         FfiConverterInt64.write(value.ttl, into: &buf)
     }
@@ -2169,6 +2306,7 @@ public func FfiConverterTypeNativeRedisScanPage_lower(_ value: NativeRedisScanPa
 
 public struct NativeRedisValueDetail {
     public var key: String
+    public var keyRawBase64: String
     public var redisType: String
     public var ttl: Int64
     public var valueText: String
@@ -2178,8 +2316,9 @@ public struct NativeRedisValueDetail {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry], isBinary: Bool, rawBase64: String?) {
+    public init(key: String, keyRawBase64: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry], isBinary: Bool, rawBase64: String?) {
         self.key = key
+        self.keyRawBase64 = keyRawBase64
         self.redisType = redisType
         self.ttl = ttl
         self.valueText = valueText
@@ -2197,6 +2336,9 @@ extension NativeRedisValueDetail: Sendable {}
 extension NativeRedisValueDetail: Equatable, Hashable {
     public static func ==(lhs: NativeRedisValueDetail, rhs: NativeRedisValueDetail) -> Bool {
         if lhs.key != rhs.key {
+            return false
+        }
+        if lhs.keyRawBase64 != rhs.keyRawBase64 {
             return false
         }
         if lhs.redisType != rhs.redisType {
@@ -2222,6 +2364,7 @@ extension NativeRedisValueDetail: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(key)
+        hasher.combine(keyRawBase64)
         hasher.combine(redisType)
         hasher.combine(ttl)
         hasher.combine(valueText)
@@ -2241,6 +2384,7 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
         return
             try NativeRedisValueDetail(
                 key: FfiConverterString.read(from: &buf), 
+                keyRawBase64: FfiConverterString.read(from: &buf), 
                 redisType: FfiConverterString.read(from: &buf), 
                 ttl: FfiConverterInt64.read(from: &buf), 
                 valueText: FfiConverterString.read(from: &buf), 
@@ -2252,6 +2396,7 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
 
     public static func write(_ value: NativeRedisValueDetail, into buf: inout [UInt8]) {
         FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.keyRawBase64, into: &buf)
         FfiConverterString.write(value.redisType, into: &buf)
         FfiConverterInt64.write(value.ttl, into: &buf)
         FfiConverterString.write(value.valueText, into: &buf)
@@ -2669,6 +2814,30 @@ extension NativeEngineKind: Equatable, Hashable {}
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
     typealias SwiftType = Int64?
 
@@ -2857,6 +3026,31 @@ fileprivate struct FfiConverterSequenceTypeNativeDatabaseObject: FfiConverterRus
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeDatabaseObject.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeForeignKeyInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeForeignKeyInfo]
+
+    public static func write(_ value: [NativeForeignKeyInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeForeignKeyInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeForeignKeyInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeForeignKeyInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeForeignKeyInfo.read(from: &buf))
         }
         return seq
     }
@@ -3115,10 +3309,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_disconnect() != 7239) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql() != 42657) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql() != 23334) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_cancellable() != 57279) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_cancellable() != 62002) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_execute_sql_transaction() != 40059) {
@@ -3142,13 +3336,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_schemas() != 18577) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_table_foreign_keys() != 12612) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_table_indexes() != 9065) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_tables() != 35380) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_delete_key() != 53868) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_delete_key() != 19141) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_execute_command() != 21626) {
@@ -3157,46 +3354,46 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_flush_db() != 47483) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_value() != 3638) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_value() != 46356) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_del() != 27427) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_del() != 60293) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_set() != 28090) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_set() != 10196) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_push() != 49978) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_push() != 32992) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_remove() != 34334) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_remove() != 40487) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_set() != 53999) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_set() != 1121) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_rename_key() != 5641) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_rename_key() != 5506) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_scan_keys() != 59486) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_add() != 5162) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_add() != 31103) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_remove() != 57107) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_remove() != 57129) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_string() != 53668) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_string() != 31317) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_ttl() != 63877) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_ttl() != 40225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zadd() != 22309) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zadd() != 13860) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zrem() != 65278) {
+    if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zrem() != 5592) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dbx_ffi_checksum_method_dbxnativeengine_test_connection() != 14608) {
