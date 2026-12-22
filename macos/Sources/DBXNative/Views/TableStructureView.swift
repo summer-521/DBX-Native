@@ -6,11 +6,69 @@ struct TableStructureView: View {
     @Bindable var appState: AppState
     @State private var showAddColumnSheet: Bool = false
     @State private var newColName: String = ""
-    @State private var newColType: String = "VARCHAR(255)"
+    @State private var newColBaseType: String = "varchar"
+    @State private var newColLength: String = "255"
+    @State private var newColDecimals: String = ""
+    @State private var newColUnsigned: Bool = false
+    @State private var newColCustomType: String = ""
     @State private var newColNullable: Bool = true
     @State private var newColDefault: String = ""
     @State private var newColComment: String = ""
     @State private var selectedColumnID: String?
+
+    private static let customTypeTag = "__custom__"
+
+    private var isPostgreSQL: Bool {
+        guard let connID = appState.activeTab?.connectionID ?? appState.selectedProfileID else { return false }
+        return appState.isPostgreSQL(connectionID: connID)
+    }
+
+    private var presetTypes: [String] {
+        if isPostgreSQL {
+            return [
+                "varchar", "text", "char",
+                "bigint", "integer", "smallint", "serial", "bigserial",
+                "numeric", "real", "double precision",
+                "boolean", "timestamp", "timestamptz", "date", "time",
+                "jsonb", "json", "uuid", "bytea",
+            ]
+        }
+        return [
+            "varchar", "text", "char", "mediumtext", "longtext",
+            "bigint", "int", "smallint", "tinyint",
+            "decimal", "double", "float",
+            "datetime", "timestamp", "date", "time",
+            "json", "boolean", "blob",
+        ]
+    }
+
+    private var resolvedSQLType: String {
+        if newColBaseType == Self.customTypeTag {
+            return newColCustomType.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let spec = SQLTypeSpec.spec(for: newColBaseType)
+        let len = spec.supportsLength ? newColLength.trimmingCharacters(in: .whitespaces) : ""
+        let dec = spec.supportsDecimals ? newColDecimals.trimmingCharacters(in: .whitespaces) : ""
+        var result = newColBaseType
+        if !len.isEmpty && !result.contains("(") {
+            result += dec.isEmpty ? "(\(len))" : "(\(len),\(dec))"
+        }
+        if !isPostgreSQL && newColUnsigned && spec.supportsUnsigned {
+            result += " UNSIGNED"
+        }
+        return result
+    }
+
+    private func applyNewColTypeChange(_ nextType: String) {
+        newColBaseType = nextType
+        guard nextType != Self.customTypeTag else { return }
+        let spec = SQLTypeSpec.spec(for: nextType)
+        newColLength = spec.defaultLength
+        newColDecimals = spec.defaultDecimals
+        if !spec.supportsUnsigned {
+            newColUnsigned = false
+        }
+    }
 
     var body: some View {
         VSplitView {
@@ -22,7 +80,8 @@ struct TableStructureView: View {
                     Spacer()
                     Button {
                         newColName = ""
-                        newColType = "VARCHAR(255)"
+                        applyNewColTypeChange("varchar")
+                        newColCustomType = ""
                         newColNullable = true
                         newColDefault = ""
                         newColComment = ""
@@ -173,17 +232,55 @@ struct TableStructureView: View {
     }
 
     private var addColumnSheet: some View {
-        VStack(spacing: 0) {
+        let isCustom = newColBaseType == Self.customTypeTag
+        let spec = SQLTypeSpec.spec(for: newColBaseType)
+
+        return VStack(spacing: 0) {
             HStack {
                 Label("新增数据列", systemImage: "plus.rectangle")
                     .font(.title3.weight(.semibold))
                 Spacer()
+                if !resolvedSQLType.isEmpty {
+                    Text(resolvedSQLType)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
             }
             .padding(18)
 
             Form {
                 TextField("列名", text: $newColName, prompt: Text("例如：remark"))
-                TextField("数据类型", text: $newColType, prompt: Text("例如：VARCHAR(255) / INT / TIMESTAMP"))
+
+                Picker("数据类型", selection: Binding(
+                    get: { newColBaseType },
+                    set: { applyNewColTypeChange($0) }
+                )) {
+                    ForEach(presetTypes, id: \.self) { t in
+                        Text(t).tag(t)
+                    }
+                    Divider()
+                    Text("自定义类型…").tag(Self.customTypeTag)
+                }
+
+                if isCustom {
+                    TextField("自定义 SQL 类型", text: $newColCustomType, prompt: Text("例如：ENUM('a','b') / VARCHAR(64)"))
+                } else {
+                    if spec.supportsLength {
+                        HStack(spacing: 10) {
+                            TextField("长度", text: $newColLength, prompt: Text(spec.defaultLength.isEmpty ? "可选" : spec.defaultLength))
+                            if spec.supportsDecimals {
+                                TextField("小数位", text: $newColDecimals, prompt: Text(spec.defaultDecimals.isEmpty ? "可选" : spec.defaultDecimals))
+                            }
+                        }
+                    }
+                    if !isPostgreSQL && spec.supportsUnsigned {
+                        Toggle("无符号 (UNSIGNED)", isOn: $newColUnsigned)
+                    }
+                }
+
                 Toggle("允许为 NULL", isOn: $newColNullable)
                 TextField("默认值（可选）", text: $newColDefault, prompt: Text("例如：'' 或 0"))
                 TextField("注释（可选）", text: $newColComment)
@@ -197,10 +294,11 @@ struct TableStructureView: View {
                 Button("取消") { showAddColumnSheet = false }
                     .keyboardShortcut(.cancelAction)
                 Button("执行 ALTER TABLE") {
+                    let finalType = resolvedSQLType
                     Task {
                         await appState.addColumn(
                             name: newColName,
-                            dataType: newColType,
+                            dataType: finalType,
                             isNullable: newColNullable,
                             defaultValue: newColDefault,
                             comment: newColComment
@@ -210,11 +308,11 @@ struct TableStructureView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(newColName.trimmingCharacters(in: .whitespaces).isEmpty || newColType.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(newColName.trimmingCharacters(in: .whitespaces).isEmpty || resolvedSQLType.isEmpty)
             }
             .padding(14)
         }
-        .frame(width: 440, height: 320)
+        .frame(width: 460, height: 390)
     }
 }
 
