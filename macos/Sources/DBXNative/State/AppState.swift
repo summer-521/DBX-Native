@@ -103,7 +103,7 @@ final class AppState {
     var activeQueryID: String?
     var activeQueryBusyToken: UUID?
     var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
-    private var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
+    var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
     var errorMessage: String?
 

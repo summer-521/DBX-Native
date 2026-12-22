@@ -93,16 +93,16 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
             switch scalar.value {
             case 0x20, 0x09, 0x0a, 0x0d:
                 continue
-            case UInt32(ascii: "+"), UInt32(ascii: "/"):
+            case 0x2B, 0x2F: // "+", "/"
                 hasStandardChars = true
                 stripped.unicodeScalars.append(scalar)
-            case UInt32(ascii: "-"), UInt32(ascii: "_"):
+            case 0x2D, 0x5F: // "-", "_"
                 hasURLSafeChars = true
                 stripped.unicodeScalars.append(scalar)
-            case UInt32(ascii: "A")...UInt32(ascii: "Z"),
-                 UInt32(ascii: "a")...UInt32(ascii: "z"),
-                 UInt32(ascii: "0")...UInt32(ascii: "9"),
-                 UInt32(ascii: "="):
+            case 0x41...0x5A, // "A"..."Z"
+                 0x61...0x7A, // "a"..."z"
+                 0x30...0x39, // "0"..."9"
+                 0x3D:        // "="
                 stripped.unicodeScalars.append(scalar)
             default:
                 return nil
