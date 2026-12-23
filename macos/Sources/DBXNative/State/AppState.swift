@@ -254,7 +254,7 @@ final class AppState {
               let db = tab.database
         else { return false }
         if isReadOnlyConnection(tab.connectionID) { return false }
-        let scopeKey = objectScopeKey(connectionID: tab.connectionID, database: db, schema: tab.schema)
+        let scopeKey = objectCacheKey(connectionID: tab.connectionID, database: db, schema: tab.schema)
         if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
             return false
         }

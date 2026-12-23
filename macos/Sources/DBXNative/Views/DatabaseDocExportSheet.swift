@@ -122,7 +122,7 @@ enum DatabaseDocRenderer {
                 for ix in t.indexes {
                     let uniq = ix.isPrimary ? "PRIMARY" : (ix.isUnique ? "UNIQUE" : "INDEX")
                     let cols = ix.columns.map { "`\(escMD($0))`" }.joined(separator: ", ")
-                    lines.append("| `\(escMD(ix.name))` | \(escMD(ix.indexType)) | \(uniq) | \(cols) |")
+                    lines.append("| `\(escMD(ix.name))` | \(escMD(ix.indexType ?? "")) | \(uniq) | \(cols) |")
                 }
                 lines.append("")
             }
@@ -214,7 +214,7 @@ enum DatabaseDocRenderer {
                     ixRows += """
                     <tr>
                       <td><code>\(escHTML(ix.name))</code></td>
-                      <td>\(escHTML(ix.indexType))</td>
+                      <td>\(escHTML(ix.indexType ?? ""))</td>
                       <td>\(badge)</td>
                       <td>\(cols)</td>
                     </tr>\n
@@ -611,7 +611,7 @@ struct DatabaseDocExportSheet: View {
     private func loadTables() async {
         isLoadingTables = true
         defer { isLoadingTables = false }
-        let scopeKey = appState.objectScopeKey(
+        let scopeKey = appState.objectCacheKey(
             connectionID: target.connectionID,
             database: target.database,
             schema: target.schema

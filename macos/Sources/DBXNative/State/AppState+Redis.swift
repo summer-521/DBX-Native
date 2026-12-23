@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 extension AppState {
     // MARK: - Redis 完整读写、分页扫描、集合操作与命令行

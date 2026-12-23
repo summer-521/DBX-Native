@@ -239,6 +239,9 @@ struct TableDesignerDraft: Identifiable {
         let isPG = engine == .postgresql
         let q: (String) -> String = { SQLBuilder.quoteIdent($0, isPG: isPG) }
         let escStr: (String) -> String = { SQLBuilder.escapeStringBody($0, isPG: isPG) }
+        let scopeName: String = isPG
+            ? ((schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema!.trimmingCharacters(in: .whitespaces) : "public")
+            : database
         let tblName = tableName.trimmingCharacters(in: .whitespaces).isEmpty ? "untitled_table" : tableName.trimmingCharacters(in: .whitespaces)
         let target = SQLBuilder.qualifiedTableTarget(isPG: isPG, database: database, schema: schema, tableName: tblName)
 

@@ -189,7 +189,7 @@ extension AppState {
     ) -> Bool {
         guard isPostgreSQL(connectionID: connectionID) else { return false }
         guard !columns.contains(where: \.isPrimaryKey) else { return false }
-        let scopeKey = objectScopeKey(connectionID: connectionID, database: database, schema: schema)
+        let scopeKey = objectCacheKey(connectionID: connectionID, database: database, schema: schema)
         if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
             return false
         }
