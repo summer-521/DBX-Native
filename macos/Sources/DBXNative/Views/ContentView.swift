@@ -2562,7 +2562,18 @@ struct ContentView: View {
                     }
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !tab.showingMessages, tab.tableName == nil, let inferredTable = tab.inferredTableName, appState.canEditCurrentGrid {
+                Label("可编辑: \(inferredTable)", systemImage: "pencil.circle.fill")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.10), in: Capsule())
+                    .help("单表查询且包含主键，单击单元格可直接编辑并提交回表 \(inferredTable)")
+            }
 
             if !tab.showingMessages, let currentResult, ExplainPlanSheet.looksLikeExplainResult(currentResult) {
                 Button {

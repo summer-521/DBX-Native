@@ -511,7 +511,15 @@ final class SQLWorkspaceTab: Identifiable {
     var database: String?
     var schema: String?
     var tableName: String?
+    var inferredTableName: String? = nil
+    var inferredDatabase: String? = nil
+    var inferredSchema: String? = nil
+    var lastResultSQL: String? = nil
     var hasSQLContent: Bool
+
+    var effectiveEditableTableName: String? { tableName ?? inferredTableName }
+    var effectiveEditableDatabase: String? { database ?? inferredDatabase }
+    var effectiveEditableSchema: String? { schema ?? inferredSchema }
     var sqlText: String {
         didSet {
             let nonEmpty = sqlText.contains(where: { !$0.isWhitespace && !$0.isNewline })

@@ -76,6 +76,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         return scrollView
     }
 
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.clearCellUndoHistory(in: scrollView.window)
+    }
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
         let coordinator = context.coordinator
@@ -92,6 +96,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             || coordinator.lastActiveSearchMatch != activeSearchMatch
 
         if resultChanged || columnLayoutChanged {
+            coordinator.clearCellUndoHistory(in: tableView.window)
             if coordinator.lastColumns != result.columns
                 || coordinator.lastColumnTypes != result.columnTypes
                 || columnLayoutChanged
@@ -108,6 +113,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastActiveSearchMatch = activeSearchMatch
             tableView.reloadData()
         } else if insertsChanged && (tableView.editedRow == -1 || pendingInserts.count != coordinator.lastPendingInserts.count) {
+            coordinator.clearCellUndoHistory(in: tableView.window)
             let prevInsertCount = coordinator.lastPendingInserts.count
             coordinator.lastPendingInserts = pendingInserts
             coordinator.lastPendingEdits = pendingEdits
@@ -798,6 +804,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             return TemporalPickerKind.detect(from: parent.result.columnTypes[dataCol])
         }
 
+        func clearCellUndoHistory(for textView: NSText? = nil, in window: NSWindow? = nil) {
+            if let tv = textView as? NSTextView {
+                tv.undoManager?.removeAllActions()
+            }
+            if let win = window ?? tableView?.window {
+                if let editor = win.fieldEditor(false, for: nil) as? NSTextView {
+                    editor.undoManager?.removeAllActions()
+                }
+            }
+        }
+
         private func dismissDatePickerPopover() {
             datePickerPopover?.performClose(nil)
             datePickerPopover = nil
@@ -905,6 +922,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             tf.isEditable = true
             tf.isSelectable = true
             tableView.window?.makeFirstResponder(tf)
+            clearCellUndoHistory(for: tf.currentEditor(), in: tableView.window)
             tf.currentEditor()?.selectAll(nil)
         }
 
@@ -999,6 +1017,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ obj: Notification) {
             guard let tf = obj.object as? EditableGridTextField else { return }
+            clearCellUndoHistory(
+                for: obj.userInfo?["NSFieldEditor"] as? NSText ?? tf.currentEditor(),
+                in: tf.window
+            )
             tf.isEditable = false
             tf.isSelectable = false
 

@@ -249,26 +249,32 @@ final class AppState {
 
     var canEditCurrentGrid: Bool {
         guard let tab = activeTab,
-              let tableName = tab.tableName,
+              let tableName = tab.effectiveEditableTableName,
               let result = tab.result,
-              let db = tab.database
+              let db = tab.effectiveEditableDatabase,
+              !result.columns.isEmpty
         else { return false }
         if isReadOnlyConnection(tab.connectionID) { return false }
-        let scopeKey = objectCacheKey(connectionID: tab.connectionID, database: db, schema: tab.schema)
+        let scopeKey = objectCacheKey(connectionID: tab.connectionID, database: db, schema: tab.effectiveEditableSchema)
         if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
             return false
         }
-        if tab.columns.contains(where: \.isPrimaryKey) {
+        let pkCols = tab.columns.filter(\.isPrimaryKey)
+        if !pkCols.isEmpty {
+            // For SQL query tabs, ensure all primary key columns are present in the result set
+            if tab.tableName == nil {
+                return pkCols.allSatisfy { pk in result.columns.contains(pk.name) }
+            }
             return true
         }
         if isPostgreSQL(connectionID: tab.connectionID) {
             return result.columns.contains("__dbx_ctid")
         }
-        return !result.columns.isEmpty
+        return tab.tableName != nil && !result.columns.isEmpty
     }
 
     var isCurrentGridKeyless: Bool {
-        guard let tab = activeTab, tab.tableName != nil, canEditCurrentGrid else { return false }
+        guard let tab = activeTab, tab.effectiveEditableTableName != nil, canEditCurrentGrid else { return false }
         return !tab.columns.contains(where: \.isPrimaryKey)
     }
 

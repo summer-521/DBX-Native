@@ -480,9 +480,153 @@ extension AppState {
         else { return }
         sqlTabs[idx].showingMessages = false
         sqlTabs[idx].activeResultIndex = index
-        sqlTabs[idx].result = sqlTabs[idx].resultSets[index].result
-        sqlTabs[idx].selectedRowIndex = sqlTabs[idx].result?.rows.isEmpty == false ? 0 : nil
+        let selected = sqlTabs[idx].resultSets[index]
+        sqlTabs[idx].result = selected.result
+        sqlTabs[idx].lastResultSQL = selected.sql
+        sqlTabs[idx].selectedRowIndex = selected.result.rows.isEmpty ? nil : 0
         sqlTabs[idx].pendingEdits = [:]
+        sqlTabs[idx].pendingInserts = []
+        if sqlTabs[idx].tableName == nil {
+            let tabID = sqlTabs[idx].id
+            let connID = sqlTabs[idx].connectionID
+            let db = sqlTabs[idx].database
+            let schema = sqlTabs[idx].schema
+            Task {
+                await resolveInferredEditableTable(
+                    tabID: tabID,
+                    sql: selected.sql,
+                    connectionID: connID,
+                    defaultDatabase: db,
+                    defaultSchema: schema
+                )
+            }
+        }
+    }
+
+    /// 识别简单单表 SELECT（无 JOIN / UNION / GROUP BY / DISTINCT / 子查询），用于允许 SQL 查询结果直接编辑。
+    private static let singleTableSelectRegex = try? NSRegularExpression(
+        pattern: #"(?is)^SELECT\b.*?\bFROM\s+(?:(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?(?:\s+(?:WHERE|ORDER|LIMIT|OFFSET|FOR|FETCH|LOCK)\b|\s*;?\s*$)"#
+    )
+    private static let nonEditableSelectClauseRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:JOIN|UNION|INTERSECT|EXCEPT|GROUP\s+BY|HAVING|DISTINCT)\b"#
+    )
+    private static let stringLiteralMaskRegex = try? NSRegularExpression(
+        pattern: #"'(?:''|[^'])*'"#
+    )
+
+    func inferSingleTableTarget(
+        from rawSQL: String,
+        defaultDatabase: String?,
+        defaultSchema: String?,
+        isPG: Bool
+    ) -> (database: String?, schema: String?, tableName: String)? {
+        var sql = rawSQL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            if sql.hasPrefix("--") || (!isPG && sql.hasPrefix("#")) {
+                if let nl = sql.firstIndex(of: "\n") {
+                    sql = String(sql[sql.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                return nil
+            }
+            if sql.hasPrefix("/*"), let endRange = sql.range(of: "*/") {
+                sql = String(sql[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+        guard sql.uppercased().hasPrefix("SELECT") else { return nil }
+
+        let masked: String
+        if let maskRegex = Self.stringLiteralMaskRegex {
+            let fullRange = NSRange(location: 0, length: (sql as NSString).length)
+            masked = maskRegex.stringByReplacingMatches(in: sql, range: fullRange, withTemplate: "''")
+        } else {
+            masked = sql
+        }
+
+        let nsMasked = masked as NSString
+        let fullRange = NSRange(location: 0, length: nsMasked.length)
+        if let badRegex = Self.nonEditableSelectClauseRegex,
+           badRegex.firstMatch(in: masked, range: fullRange) != nil {
+            return nil
+        }
+
+        guard let regex = Self.singleTableSelectRegex,
+              let match = regex.firstMatch(in: masked, range: fullRange),
+              match.numberOfRanges >= 3,
+              match.range(at: 2).location != NSNotFound
+        else { return nil }
+
+        let trimQuotes = CharacterSet(charactersIn: "`\"")
+        let rawTable = nsMasked.substring(with: match.range(at: 2)).trimmingCharacters(in: trimQuotes)
+        guard !rawTable.isEmpty else { return nil }
+
+        let qualifier: String? = match.range(at: 1).location != NSNotFound
+            ? nsMasked.substring(with: match.range(at: 1)).trimmingCharacters(in: trimQuotes)
+            : nil
+
+        if isPG {
+            return (database: defaultDatabase, schema: qualifier ?? defaultSchema ?? "public", tableName: rawTable)
+        } else {
+            return (database: qualifier ?? defaultDatabase, schema: nil, tableName: rawTable)
+        }
+    }
+
+    func resolveInferredEditableTable(
+        tabID: UUID,
+        sql: String,
+        connectionID: String,
+        defaultDatabase: String?,
+        defaultSchema: String?
+    ) async {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        guard let inferred = inferSingleTableTarget(
+            from: sql,
+            defaultDatabase: defaultDatabase,
+            defaultSchema: defaultSchema,
+            isPG: isPG
+        ), let targetDB = inferred.database, !targetDB.isEmpty else {
+            if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
+                sqlTabs[idx].inferredTableName = nil
+                sqlTabs[idx].inferredDatabase = nil
+                sqlTabs[idx].inferredSchema = nil
+            }
+            return
+        }
+
+        let cacheKey = tableCacheKey(
+            connectionID: connectionID,
+            database: targetDB,
+            schema: inferred.schema,
+            table: inferred.tableName
+        )
+        let cols: [ColumnMetadata]
+        if let cached = columnsByTable[cacheKey], !cached.isEmpty {
+            cols = cached
+        } else if let loaded = try? await backend.getColumns(
+            connectionId: connectionID,
+            database: targetDB,
+            schema: inferred.schema,
+            table: inferred.tableName
+        ), !loaded.isEmpty {
+            columnsByTable[cacheKey] = loaded
+            cols = loaded
+        } else {
+            if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
+                sqlTabs[idx].inferredTableName = nil
+                sqlTabs[idx].inferredDatabase = nil
+                sqlTabs[idx].inferredSchema = nil
+            }
+            return
+        }
+
+        if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
+            sqlTabs[idx].inferredTableName = inferred.tableName
+            sqlTabs[idx].inferredDatabase = targetDB
+            sqlTabs[idx].inferredSchema = inferred.schema
+            sqlTabs[idx].columns = cols
+        }
     }
 
     func clearExecutionLogs() {
@@ -941,21 +1085,68 @@ extension AppState {
                     }
 
                     if let idx = tabIndex(for: resolvedTabID) {
-                        let preferredIndex = collectedResults.firstIndex(where: { !$0.result.columns.isEmpty }) ?? max(0, collectedResults.count - 1)
-                        let displayResult = execList.count > 1
-                            ? (collectedResults.indices.contains(preferredIndex) ? collectedResults[preferredIndex].result : combinedResult)
-                            : combinedResult
-                        sqlTabs[idx].resultSets = execList.count > 1 ? collectedResults : []
-                        sqlTabs[idx].activeResultIndex = execList.count > 1 ? preferredIndex : 0
+                        // 仅将有结果集的查询放入结果页签；INSERT/UPDATE/DELETE/DDL 统一记录在「消息」中，避免几十条写语句撑爆结果栏
+                        let tabularResults: [NamedQueryResult] = collectedResults
+                            .filter { !$0.result.columns.isEmpty }
+                            .enumerated()
+                            .map { i, item in
+                                NamedQueryResult(
+                                    title: "结果 \(i + 1)",
+                                    sql: item.sql,
+                                    result: item.result
+                                )
+                            }
+
+                        let displayResult: QueryResultSet
+                        let displaySQL: String?
+                        if tabularResults.count > 1 {
+                            sqlTabs[idx].resultSets = tabularResults
+                            sqlTabs[idx].activeResultIndex = 0
+                            displayResult = tabularResults[0].result
+                            displaySQL = tabularResults[0].sql
+                        } else if let onlyTabular = tabularResults.first {
+                            sqlTabs[idx].resultSets = []
+                            sqlTabs[idx].activeResultIndex = 0
+                            displayResult = onlyTabular.result
+                            displaySQL = onlyTabular.sql
+                        } else {
+                            sqlTabs[idx].resultSets = []
+                            sqlTabs[idx].activeResultIndex = 0
+                            displayResult = combinedResult
+                            displaySQL = nil
+                            if sqlTabs[idx].tableName == nil && execList.count > 1 {
+                                sqlTabs[idx].showingMessages = true
+                            }
+                        }
+
                         sqlTabs[idx].result = displayResult
+                        sqlTabs[idx].lastResultSQL = displaySQL
                         sqlTabs[idx].pendingEdits = [:]
                         sqlTabs[idx].pendingInserts = []
                         sqlTabs[idx].selectedRowIndex = displayResult.rows.isEmpty ? nil : 0
+
+                        if sqlTabs[idx].tableName == nil {
+                            if let displaySQL, !displayResult.columns.isEmpty {
+                                await resolveInferredEditableTable(
+                                    tabID: sqlTabs[idx].id,
+                                    sql: displaySQL,
+                                    connectionID: connID,
+                                    defaultDatabase: db,
+                                    defaultSchema: schema
+                                )
+                            } else {
+                                sqlTabs[idx].inferredTableName = nil
+                                sqlTabs[idx].inferredDatabase = nil
+                                sqlTabs[idx].inferredSchema = nil
+                            }
+                        }
+
                         let msg: String
                         if execList.count > 1 {
-                            let anyTruncated = collectedResults.contains { $0.result.truncated }
+                            let anyTruncated = tabularResults.contains { $0.result.truncated }
                             let truncSuffix = anyTruncated ? " · 部分结果已截断" : ""
-                            msg = "已执行 \(execList.count) 条语句 · 总耗时 \(totalTimeMs) ms\(truncSuffix)"
+                            let affectedSuffix = tabularResults.isEmpty ? " · 共影响 \(totalAffected) 行" : ""
+                            msg = "已执行 \(execList.count) 条语句\(affectedSuffix) · 总耗时 \(totalTimeMs) ms\(truncSuffix)"
                         } else {
                             let truncSuffix = displayResult.truncated ? "（结果已截断，仅显示前 \(displayResult.rows.count) 行）" : ""
                             msg = displayResult.columns.isEmpty
@@ -1242,18 +1433,20 @@ extension AppState {
     func commitPendingEdits() async {
         guard let idx = activeTabIndex,
               let result = sqlTabs[idx].result,
-              let db = sqlTabs[idx].database,
-              let table = sqlTabs[idx].tableName
+              let db = sqlTabs[idx].effectiveEditableDatabase,
+              let table = sqlTabs[idx].effectiveEditableTableName
         else { return }
 
         let targetTabID = sqlTabs[idx].id
+        let isQueryTab = sqlTabs[idx].tableName == nil
+        let refreshSQL = isQueryTab ? sqlTabs[idx].lastResultSQL : nil
         let edits = sqlTabs[idx].pendingEdits
         let inserts = sqlTabs[idx].pendingInserts
         guard !edits.isEmpty || !inserts.isEmpty else { return }
 
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "提交数据修改") else { return }
-        let schema = sqlTabs[idx].schema
+        let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
@@ -1329,8 +1522,8 @@ extension AppState {
             if updateCount > 0 { summaryParts.append("\(updateCount) 条更新") }
             if insertCount > 0 { summaryParts.append("\(insertCount) 条新增") }
             statusMessage = "已事务提交 " + summaryParts.joined(separator: "、")
-            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
-            if insertCount > 0 {
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            if insertCount > 0 && !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
             }
         } catch {
@@ -1342,15 +1535,17 @@ extension AppState {
     func deleteRow(at rowIdx: Int) async {
         guard let idx = activeTabIndex,
               let result = sqlTabs[idx].result,
-              let db = sqlTabs[idx].database,
-              let table = sqlTabs[idx].tableName,
+              let db = sqlTabs[idx].effectiveEditableDatabase,
+              let table = sqlTabs[idx].effectiveEditableTableName,
               rowIdx >= 0, rowIdx < result.rows.count
         else { return }
 
         let targetTabID = sqlTabs[idx].id
+        let isQueryTab = sqlTabs[idx].tableName == nil
+        let refreshSQL = isQueryTab ? sqlTabs[idx].lastResultSQL : nil
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "删除数据行") else { return }
-        let schema = sqlTabs[idx].schema
+        let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let row = result.rows[rowIdx]
@@ -1372,8 +1567,10 @@ extension AppState {
         do {
             _ = try await backend.executeSQL(connectionId: connID, sql: finalSQL, database: db, schema: schema)
             statusMessage = "已删除第 #\(rowIdx + 1) 行"
-            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
-            await fetchCurrentTableRowCount(tabID: targetTabID)
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            if !isQueryTab {
+                await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
         } catch {
             errorMessage = formatError(error)
             statusMessage = "删除行失败"
@@ -1390,14 +1587,16 @@ extension AppState {
 
         guard let idx = activeTabIndex,
               let result = sqlTabs[idx].result,
-              let db = sqlTabs[idx].database,
-              let table = sqlTabs[idx].tableName
+              let db = sqlTabs[idx].effectiveEditableDatabase,
+              let table = sqlTabs[idx].effectiveEditableTableName
         else { return }
 
         let targetTabID = sqlTabs[idx].id
+        let isQueryTab = sqlTabs[idx].tableName == nil
+        let refreshSQL = isQueryTab ? sqlTabs[idx].lastResultSQL : nil
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "批量删除数据行") else { return }
-        let schema = sqlTabs[idx].schema
+        let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
         let isPG = isPostgreSQL(connectionID: connID)
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
@@ -1431,8 +1630,10 @@ extension AppState {
                 schema: schema
             )
             statusMessage = "已事务删除 \(statements.count) 行"
-            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
-            await fetchCurrentTableRowCount(tabID: targetTabID)
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            if !isQueryTab {
+                await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
         } catch {
             errorMessage = formatError(error)
             statusMessage = "批量删除行失败（已回滚）"
