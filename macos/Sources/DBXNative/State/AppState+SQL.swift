@@ -1108,7 +1108,7 @@ extension AppState {
         let emptyRow = [String?](repeating: nil, count: result.columns.count)
         sqlTabs[idx].pendingInserts.append(emptyRow)
         sqlTabs[idx].selectedRowIndex = result.rows.count + sqlTabs[idx].pendingInserts.count - 1
-        statusMessage = "已在表格底部新增 1 行空白草稿，双击单元格填值后点击「提交修改」入库"
+        statusMessage = "已在表格底部新增 1 行空白草稿，单击单元格填值（按 Tab 切换字段）后点击「提交修改」入库"
     }
 
     func duplicateRowsAsDraft(at rowIndices: [Int]) {
@@ -1184,6 +1184,7 @@ extension AppState {
         guard let idx = activeTabIndex else { return }
         sqlTabs[idx].pendingEdits = [:]
         sqlTabs[idx].pendingInserts = []
+        errorMessage = nil
         if let result = sqlTabs[idx].result,
            let sel = sqlTabs[idx].selectedRowIndex,
            sel >= result.rows.count {

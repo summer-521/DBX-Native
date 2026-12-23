@@ -40,7 +40,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
 
-        let tableView = NSTableView()
+        let tableView = SingleClickGridTableView()
         tableView.style = .plain
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.usesAutomaticRowHeights = false
@@ -55,6 +55,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         tableView.dataSource = context.coordinator
         tableView.target = context.coordinator
         tableView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
+        tableView.onSingleClickCell = { [weak coordinator = context.coordinator] row, visualCol in
+            coordinator?.handleDirectSingleClick(row: row, visualCol: visualCol)
+        }
 
         let menu = NSMenu()
         menu.delegate = context.coordinator
@@ -160,6 +163,27 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
     }
 
+    private final class SingleClickGridTableView: NSTableView {
+        var onSingleClickCell: ((Int, Int) -> Void)?
+
+        override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let hitRow = row(at: point)
+            let hitCol = column(at: point)
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            super.mouseDown(with: event)
+
+            if event.clickCount == 1,
+               !mods.contains(.command),
+               !mods.contains(.shift),
+               hitRow >= 0,
+               hitCol >= 0 {
+                onSingleClickCell?(hitRow, hitCol)
+            }
+        }
+    }
+
     private final class EditableGridTextField: NSTextField {
         var rowIndex: Int = -1
         var colIndex: Int = -1
@@ -167,17 +191,279 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     }
 
     /// Zero-Auto-Layout cell view for 120fps scrolling on wide tables (50+ columns).
+    private enum TemporalPickerKind {
+        case date
+        case time
+        case dateTime
+
+        static func detect(from rawType: String) -> TemporalPickerKind? {
+            let lower = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty else { return nil }
+            if lower.contains("datetime") || lower.contains("timestamp") {
+                return .dateTime
+            }
+            if lower == "date" || lower.hasPrefix("date(") || lower.hasSuffix("_date") {
+                return .date
+            }
+            if lower == "time" || lower == "timetz" || lower.hasPrefix("time(") || lower.hasPrefix("time ") || lower.hasSuffix("_time") {
+                return .time
+            }
+            return nil
+        }
+
+        var pickerElements: NSDatePicker.ElementFlags {
+            switch self {
+            case .date: return .yearMonthDay
+            case .time: return .hourMinuteSecond
+            case .dateTime: return [.yearMonthDay, .hourMinuteSecond]
+            }
+        }
+
+        func format(_ date: Date) -> String {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            switch self {
+            case .date: df.dateFormat = "yyyy-MM-dd"
+            case .time: df.dateFormat = "HH:mm:ss"
+            case .dateTime: df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            }
+            return df.string(from: date)
+        }
+
+        func parse(_ text: String?) -> Date {
+            guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return Date()
+            }
+            let formats: [String]
+            switch self {
+            case .date:
+                formats = ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy-MM-dd HH:mm:ss"]
+            case .time:
+                formats = ["HH:mm:ss.SSS", "HH:mm:ss", "HH:mm"]
+            case .dateTime:
+                formats = [
+                    "yyyy-MM-dd HH:mm:ss.SSSSSS",
+                    "yyyy-MM-dd HH:mm:ss.SSS",
+                    "yyyy-MM-dd HH:mm:ss",
+                    "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                    "yyyy-MM-dd'T'HH:mm:ssZ",
+                    "yyyy-MM-dd'T'HH:mm:ss",
+                    "yyyy/MM/dd HH:mm:ss",
+                    "yyyy-MM-dd"
+                ]
+            }
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            for fmt in formats {
+                df.dateFormat = fmt
+                if let parsed = df.date(from: raw) {
+                    return parsed
+                }
+            }
+            return Date()
+        }
+    }
+
+    @MainActor
+    private final class DateTimePickerPopoverViewController: NSViewController {
+        private let kind: TemporalPickerKind
+        private let initialDate: Date
+        private let onConfirm: (String?) -> Void
+        private let onCancel: () -> Void
+
+        private let graphicalPicker = NSDatePicker()
+        private let textualPicker = NSDatePicker()
+
+        init(
+            kind: TemporalPickerKind,
+            initialDate: Date,
+            onConfirm: @escaping (String?) -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            self.kind = kind
+            self.initialDate = initialDate
+            self.onConfirm = onConfirm
+            self.onCancel = onCancel
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func loadView() {
+            let root = NSView()
+            root.translatesAutoresizingMaskIntoConstraints = false
+
+            graphicalPicker.datePickerStyle = .clockAndCalendar
+            graphicalPicker.datePickerMode = .single
+            graphicalPicker.datePickerElements = kind.pickerElements
+            graphicalPicker.dateValue = initialDate
+            graphicalPicker.target = self
+            graphicalPicker.action = #selector(graphicalChanged(_:))
+            graphicalPicker.translatesAutoresizingMaskIntoConstraints = false
+
+            textualPicker.datePickerStyle = .textFieldAndStepper
+            textualPicker.datePickerMode = .single
+            textualPicker.datePickerElements = kind.pickerElements
+            textualPicker.dateValue = initialDate
+            textualPicker.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+            textualPicker.target = self
+            textualPicker.action = #selector(textualChanged(_:))
+            textualPicker.translatesAutoresizingMaskIntoConstraints = false
+
+            let nowBtn = NSButton(title: "此刻", target: self, action: #selector(selectNow))
+            nowBtn.bezelStyle = .rounded
+            nowBtn.controlSize = .small
+
+            let nullBtn = NSButton(title: "NULL", target: self, action: #selector(selectNull))
+            nullBtn.bezelStyle = .rounded
+            nullBtn.controlSize = .small
+
+            let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancelClicked))
+            cancelBtn.bezelStyle = .rounded
+            cancelBtn.controlSize = .small
+            cancelBtn.keyEquivalent = "\u{1b}"
+
+            let okBtn = NSButton(title: "好", target: self, action: #selector(confirmClicked))
+            okBtn.bezelStyle = .rounded
+            okBtn.controlSize = .small
+            okBtn.keyEquivalent = "\r"
+
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+            let buttonRow = NSStackView(views: [nowBtn, nullBtn, spacer, cancelBtn, okBtn])
+            buttonRow.orientation = .horizontal
+            buttonRow.spacing = 6
+            buttonRow.alignment = .centerY
+            buttonRow.translatesAutoresizingMaskIntoConstraints = false
+
+            let stack = NSStackView(views: [graphicalPicker, textualPicker, buttonRow])
+            stack.orientation = .vertical
+            stack.alignment = .centerX
+            stack.spacing = 10
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            root.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+                stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+                stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+                stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+                buttonRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            ])
+
+            self.view = root
+        }
+
+        @objc private func graphicalChanged(_ sender: NSDatePicker) {
+            textualPicker.dateValue = sender.dateValue
+        }
+
+        @objc private func textualChanged(_ sender: NSDatePicker) {
+            graphicalPicker.dateValue = sender.dateValue
+        }
+
+        @objc private func selectNow() {
+            let now = Date()
+            graphicalPicker.dateValue = now
+            textualPicker.dateValue = now
+        }
+
+        @objc private func selectNull() {
+            onConfirm(nil)
+        }
+
+        @objc private func cancelClicked() {
+            onCancel()
+        }
+
+        @objc private func confirmClicked() {
+            onConfirm(kind.format(textualPicker.dateValue))
+        }
+    }
+
     private final class FastGridCellView: NSTableCellView {
         var leadingInset: CGFloat = 4
         var trailingInset: CGFloat = 4
+        var normalBackgroundColor: NSColor? = nil
+        var normalTextColor: NSColor = .labelColor
+        var isPlaceholderText: Bool = false
+        var accessoryButton: NSButton?
+        var onAccessoryTap: (() -> Void)?
+
+        override var backgroundStyle: NSView.BackgroundStyle {
+            didSet {
+                applySelectionAppearance()
+            }
+        }
+
+        func setAccessoryVisible(_ visible: Bool, onTap: (() -> Void)? = nil) {
+            onAccessoryTap = visible ? onTap : nil
+            if visible {
+                if accessoryButton == nil {
+                    let btn = NSButton(title: "···", target: self, action: #selector(handleAccessoryTap))
+                    btn.bezelStyle = .inline
+                    btn.isBordered = false
+                    btn.wantsLayer = true
+                    btn.layer?.cornerRadius = 3
+                    btn.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.45).cgColor
+                    btn.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+                    btn.contentTintColor = .labelColor
+                    btn.toolTip = "选择日期 / 时间"
+                    btn.refusesFirstResponder = true
+                    addSubview(btn)
+                    accessoryButton = btn
+                }
+                accessoryButton?.isHidden = false
+            } else {
+                accessoryButton?.isHidden = true
+            }
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+
+        @objc private func handleAccessoryTap() {
+            onAccessoryTap?()
+        }
+
+        func applySelectionAppearance() {
+            guard let tf = textField, !tf.isEditable else { return }
+            if backgroundStyle == .emphasized {
+                if tf.drawsBackground {
+                    tf.drawsBackground = false
+                }
+                tf.textColor = isPlaceholderText
+                    ? NSColor.white.withAlphaComponent(0.72)
+                    : NSColor.white
+            } else {
+                if let bg = normalBackgroundColor {
+                    tf.drawsBackground = true
+                    tf.backgroundColor = bg
+                } else if tf.drawsBackground {
+                    tf.drawsBackground = false
+                }
+                tf.textColor = normalTextColor
+            }
+        }
 
         override func layout() {
             super.layout()
             guard let tf = textField else { return }
             let h: CGFloat = 17
             let y = floor((bounds.height - h) / 2.0)
-            let w = max(0, bounds.width - leadingInset - trailingInset)
+            let showAccessory = (accessoryButton?.isHidden == false)
+            let btnWidth: CGFloat = 22
+            let extraTrailing: CGFloat = showAccessory ? (btnWidth + 4) : 0
+            let w = max(0, bounds.width - leadingInset - trailingInset - extraTrailing)
             tf.frame = NSRect(x: leadingInset, y: y, width: w, height: h)
+            if showAccessory, let btn = accessoryButton {
+                let btnH: CGFloat = min(19, bounds.height - 4)
+                let btnY = floor((bounds.height - btnH) / 2.0)
+                btn.frame = NSRect(x: bounds.width - btnWidth - 2, y: btnY, width: btnWidth, height: btnH)
+            }
         }
     }
 
@@ -217,6 +503,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastSortColumn: String? = nil
         var lastSortAscending: Bool = true
         weak var tableView: NSTableView?
+        private var datePickerPopover: NSPopover?
+        private weak var activeAccessoryCell: FastGridCellView?
+        private var isCommittingDatePicker = false
 
         init(_ parent: VirtualizedDataGrid) {
             self.parent = parent
@@ -395,12 +684,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 if draft {
                     label.stringValue = "+"
                     label.font = Self.semiboldFont
-                    label.textColor = .systemGreen
+                    cell.normalTextColor = .systemGreen
                 } else {
                     label.stringValue = "\(row + 1)"
                     label.font = Self.rowNumberFont
-                    label.textColor = .secondaryLabelColor
+                    cell.normalTextColor = .secondaryLabelColor
                 }
+                cell.normalBackgroundColor = nil
+                cell.isPlaceholderText = false
+                cell.applySelectionAppearance()
                 return cell
             }
 
@@ -462,19 +754,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }()
 
             if draft {
-                textField.drawsBackground = true
-                textField.backgroundColor = Self.draftInsertBgColor
+                cell.normalBackgroundColor = Self.draftInsertBgColor
             } else if isActiveMatch {
-                textField.drawsBackground = true
-                textField.backgroundColor = Self.activeSearchMatchBgColor
+                cell.normalBackgroundColor = Self.activeSearchMatchBgColor
             } else if isDirty {
-                textField.drawsBackground = true
-                textField.backgroundColor = Self.dirtyBgColor
+                cell.normalBackgroundColor = Self.dirtyBgColor
             } else if isSearchMatch {
-                textField.drawsBackground = true
-                textField.backgroundColor = Self.searchMatchBgColor
-            } else if textField.drawsBackground {
-                textField.drawsBackground = false
+                cell.normalBackgroundColor = Self.searchMatchBgColor
+            } else {
+                cell.normalBackgroundColor = nil
             }
 
             if let value = displayValue {
@@ -488,16 +776,76 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     textField.stringValue = value
                 }
                 textField.font = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
-                textField.textColor = isDirty ? .systemOrange : (draft ? .systemGreen : .labelColor)
+                cell.normalTextColor = isDirty ? .systemOrange : (draft ? .systemGreen : .labelColor)
+                cell.isPlaceholderText = false
             } else {
                 textField.stringValue = draft ? "DEFAULT / NULL" : "NULL"
                 textField.font = Self.nullFont
-                textField.textColor = .tertiaryLabelColor
+                cell.normalTextColor = .tertiaryLabelColor
+                cell.isPlaceholderText = true
             }
+            if cell !== activeAccessoryCell {
+                cell.setAccessoryVisible(false)
+            }
+            cell.applySelectionAppearance()
             return cell
         }
 
         // MARK: - 双击稳定进入单元格内联编辑
+
+        private func temporalKind(forDataCol dataCol: Int) -> TemporalPickerKind? {
+            guard dataCol >= 0, dataCol < parent.result.columnTypes.count else { return nil }
+            return TemporalPickerKind.detect(from: parent.result.columnTypes[dataCol])
+        }
+
+        private func dismissDatePickerPopover() {
+            datePickerPopover?.performClose(nil)
+            datePickerPopover = nil
+        }
+
+        private func showDatePickerPopover(
+            row: Int,
+            dataCol: Int,
+            kind: TemporalPickerKind,
+            anchorView: NSView,
+            cell: FastGridCellView,
+            currentText: String?
+        ) {
+            dismissDatePickerPopover()
+            let initialDate = kind.parse(currentText)
+            let popover = NSPopover()
+            popover.behavior = .transient
+            popover.animates = true
+            let vc = DateTimePickerPopoverViewController(
+                kind: kind,
+                initialDate: initialDate,
+                onConfirm: { [weak self, weak cell] formatted in
+                    guard let self else { return }
+                    self.isCommittingDatePicker = true
+                    self.dismissDatePickerPopover()
+                    if let tf = cell?.textField as? EditableGridTextField {
+                        tf.isEditable = false
+                        tf.isSelectable = false
+                        if let window = tf.window, window.firstResponder === tf.currentEditor() {
+                            window.makeFirstResponder(self.tableView)
+                        }
+                    }
+                    cell?.setAccessoryVisible(false)
+                    if self.activeAccessoryCell === cell {
+                        self.activeAccessoryCell = nil
+                    }
+                    self.parent.onCellEdited(row, dataCol, formatted)
+                    cell?.applySelectionAppearance()
+                    self.isCommittingDatePicker = false
+                },
+                onCancel: { [weak self] in
+                    self?.dismissDatePickerPopover()
+                }
+            )
+            popover.contentViewController = vc
+            self.datePickerPopover = popover
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
+        }
 
         private func beginEditing(row: Int, dataCol: Int) {
             guard parent.isEditable,
@@ -506,10 +854,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                   row < totalRowCount,
                   dataCol < parent.result.columns.count,
                   let visualCol = tableColumnIndex(forDataCol: dataCol, in: tableView),
-                  let cell = tableView.view(atColumn: visualCol, row: row, makeIfNecessary: false) as? NSTableCellView,
+                  let cell = tableView.view(atColumn: visualCol, row: row, makeIfNecessary: true) as? FastGridCellView,
                   let tf = cell.textField as? EditableGridTextField
             else {
                 return
+            }
+
+            if activeAccessoryCell !== cell {
+                activeAccessoryCell?.setAccessoryVisible(false)
+                activeAccessoryCell = nil
             }
 
             let currentVal = effectiveValue(row: row, col: dataCol)
@@ -526,14 +879,43 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 tf.stringValue = val
             } else {
                 tf.stringValue = ""
-                tf.font = Self.regularFont
-                tf.textColor = .labelColor
+            }
+            tf.font = Self.regularFont
+            tf.textColor = .labelColor
+            tf.drawsBackground = true
+            tf.backgroundColor = .textBackgroundColor
+
+            if let kind = temporalKind(forDataCol: dataCol) {
+                activeAccessoryCell = cell
+                cell.setAccessoryVisible(true) { [weak self, weak cell, weak tf] in
+                    guard let self, let cell else { return }
+                    let text = tf?.stringValue.isEmpty == false ? tf?.stringValue : self.effectiveValue(row: row, col: dataCol)
+                    let anchor: NSView = cell.accessoryButton ?? cell
+                    self.showDatePickerPopover(
+                        row: row,
+                        dataCol: dataCol,
+                        kind: kind,
+                        anchorView: anchor,
+                        cell: cell,
+                        currentText: text
+                    )
+                }
             }
 
             tf.isEditable = true
             tf.isSelectable = true
             tableView.window?.makeFirstResponder(tf)
             tf.currentEditor()?.selectAll(nil)
+        }
+
+        func handleDirectSingleClick(row: Int, visualCol: Int) {
+            guard parent.isEditable,
+                  let tableView,
+                  row >= 0, row < totalRowCount,
+                  visualCol >= 0, visualCol < tableView.tableColumns.count,
+                  let dataCol = dataColIndex(for: tableView.tableColumns[visualCol])
+            else { return }
+            beginEditing(row: row, dataCol: dataCol)
         }
 
         @objc func handleDoubleClick(_ sender: Any?) {
@@ -548,17 +930,104 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             beginEditing(row: clickedRow, dataCol: dataCol)
         }
 
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard let tf = control as? EditableGridTextField,
+                  let tableView,
+                  tf.rowIndex >= 0,
+                  tf.colIndex >= 0
+            else {
+                return false
+            }
+
+            let step: Int
+            if commandSelector == #selector(NSResponder.insertTab(_:)) {
+                step = 1
+            } else if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
+                step = -1
+            } else {
+                return false
+            }
+
+            let dataVisualCols: [(visual: Int, data: Int)] = tableView.tableColumns.enumerated().compactMap { idx, col in
+                guard let dataCol = dataColIndex(for: col) else { return nil }
+                return (idx, dataCol)
+            }
+            guard let currentPos = dataVisualCols.firstIndex(where: { $0.data == tf.colIndex }) else {
+                return false
+            }
+
+            var targetRow = tf.rowIndex
+            var targetPos = currentPos + step
+            if targetPos >= dataVisualCols.count {
+                if targetRow + 1 < totalRowCount {
+                    targetRow += 1
+                    targetPos = 0
+                } else {
+                    targetPos = dataVisualCols.count - 1
+                    // Already at very last cell; just commit edit.
+                    tableView.window?.makeFirstResponder(tableView)
+                    return true
+                }
+            } else if targetPos < 0 {
+                if targetRow > 0 {
+                    targetRow -= 1
+                    targetPos = dataVisualCols.count - 1
+                } else {
+                    tableView.window?.makeFirstResponder(tableView)
+                    return true
+                }
+            }
+
+            let targetVisualCol = dataVisualCols[targetPos].visual
+            let targetDataCol = dataVisualCols[targetPos].data
+
+            // Commit current cell edit first, then jump to the target cell on the next run-loop turn.
+            dismissDatePickerPopover()
+            tableView.window?.makeFirstResponder(tableView)
+            DispatchQueue.main.async { [weak self, weak tableView] in
+                guard let self, let tableView,
+                      targetRow >= 0, targetRow < self.totalRowCount,
+                      targetVisualCol < tableView.tableColumns.count
+                else { return }
+                tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                tableView.scrollRowToVisible(targetRow)
+                tableView.scrollColumnToVisible(targetVisualCol)
+                self.beginEditing(row: targetRow, dataCol: targetDataCol)
+            }
+            return true
+        }
+
         func controlTextDidEndEditing(_ obj: Notification) {
             guard let tf = obj.object as? EditableGridTextField else { return }
             tf.isEditable = false
             tf.isSelectable = false
+
+            if isCommittingDatePicker {
+                return
+            }
+
+            if let cell = tf.superview as? FastGridCellView {
+                if datePickerPopover?.isShown != true {
+                    cell.setAccessoryVisible(false)
+                    if activeAccessoryCell === cell {
+                        activeAccessoryCell = nil
+                    }
+                }
+                cell.applySelectionAppearance()
+            }
 
             guard tf.rowIndex >= 0, tf.colIndex >= 0 else { return }
             let raw = tf.stringValue
             if tf.wasNullBeforeEdit && raw.isEmpty {
                 tf.stringValue = isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL"
                 tf.font = Self.nullFont
-                tf.textColor = .tertiaryLabelColor
+                if let cell = tf.superview as? FastGridCellView {
+                    cell.normalTextColor = .tertiaryLabelColor
+                    cell.isPlaceholderText = true
+                    cell.applySelectionAppearance()
+                } else {
+                    tf.textColor = .tertiaryLabelColor
+                }
                 parent.onCellEdited(tf.rowIndex, tf.colIndex, nil)
                 return
             }

@@ -756,6 +756,26 @@ struct TableDesignerView: View {
     private let colWNotNull: CGFloat = 56
     private let colWPrimaryKey: CGFloat = 52
 
+    private var fieldsListContent: some View {
+        ForEach($draft.fields) { $field in
+            DesignerFieldRowItemView(
+                field: $field,
+                isSelected: selectedFieldID == field.id,
+                focusedFieldID: $focusedFieldID,
+                commonTypes: commonTypes,
+                colWSelector: colWSelector,
+                colWName: colWName,
+                colWType: colWType,
+                colWLength: colWLength,
+                colWDecimals: colWDecimals,
+                colWNotNull: colWNotNull,
+                colWPrimaryKey: colWPrimaryKey,
+                onSelect: { selectedFieldID = field.id }
+            )
+            .id(field.id)
+        }
+    }
+
     private var fieldsEditorView: some View {
         VSplitView {
             VStack(spacing: 0) {
@@ -799,130 +819,17 @@ struct TableDesignerView: View {
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach($draft.fields) { $field in
-                                let isSelected = selectedFieldID == field.id
-                                let typeSpec = SQLTypeSpec.spec(for: field.baseType)
-                                VStack(spacing: 0) {
-                                    HStack(spacing: 0) {
-                                        Button {
-                                            selectedFieldID = field.id
-                                        } label: {
-                                            ZStack {
-                                                Color.clear
-                                                if isSelected {
-                                                    Image(systemName: "arrowtriangle.right.fill")
-                                                        .font(.system(size: 7))
-                                                        .foregroundStyle(Color.accentColor)
-                                                }
-                                            }
-                                            .frame(width: colWSelector, height: 30)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        columnDivider
-
-                                        TextField("字段名", text: $field.name)
-                                            .textFieldStyle(.plain)
-                                            .font(.callout.monospaced())
-                                            .focused($focusedFieldID, equals: field.id)
-                                            .padding(.horizontal, 8)
-                                            .frame(width: colWName, alignment: .leading)
-
-                                        columnDivider
-
-                                        NativeTypePopUpButton(
-                                            selection: field.baseType,
-                                            options: commonTypes
-                                        ) { newType in
-                                            field.applyTypeChange(newType)
-                                        }
-                                        .padding(.horizontal, 4)
-                                        .frame(width: colWType, height: 26)
-
-                                        columnDivider
-
-                                        Group {
-                                            if typeSpec.supportsLength {
-                                                TextField("-", text: $field.length)
-                                                    .textFieldStyle(.plain)
-                                                    .font(.callout.monospacedDigit())
-                                            } else {
-                                                Text("—")
-                                                    .font(.callout)
-                                                    .foregroundStyle(.quaternary)
-                                            }
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .frame(width: colWLength, alignment: .leading)
-
-                                        columnDivider
-
-                                        Group {
-                                            if typeSpec.supportsDecimals {
-                                                TextField("-", text: $field.decimals)
-                                                    .textFieldStyle(.plain)
-                                                    .font(.callout.monospacedDigit())
-                                            } else {
-                                                Text("—")
-                                                    .font(.callout)
-                                                    .foregroundStyle(.quaternary)
-                                            }
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .frame(width: colWDecimals, alignment: .leading)
-
-                                        columnDivider
-
-                                        Toggle("", isOn: $field.notNull)
-                                            .labelsHidden()
-                                            .toggleStyle(.checkbox)
-                                            .controlSize(.small)
-                                            .frame(width: colWNotNull, alignment: .center)
-
-                                        columnDivider
-
-                                        Button {
-                                            field.isPrimaryKey.toggle()
-                                            if field.isPrimaryKey { field.notNull = true }
-                                        } label: {
-                                            Image(systemName: field.isPrimaryKey ? "key.fill" : "key")
-                                                .font(.caption)
-                                                .foregroundStyle(field.isPrimaryKey ? Color.orange : Color.secondary.opacity(0.3))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .frame(width: colWPrimaryKey, alignment: .center)
-
-                                        columnDivider
-
-                                        TextField("添加注释…", text: $field.comment)
-                                            .textFieldStyle(.plain)
-                                            .font(.callout)
-                                            .padding(.horizontal, 8)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .padding(.trailing, 8)
-                                    .frame(height: 30)
-                                    .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
-                                    .overlay(alignment: .leading) {
-                                        if isSelected {
-                                            Rectangle()
-                                                .fill(Color.accentColor)
-                                                .frame(width: 2.5)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        selectedFieldID = field.id
-                                    }
-
-                                    Divider().opacity(0.45)
-                                }
-                                .id(field.id)
+                        if draft.fields.count > 200 {
+                            LazyVStack(spacing: 0) {
+                                fieldsListContent
                             }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                        } else {
+                            VStack(spacing: 0) {
+                                fieldsListContent
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
                     .background(Color(nsColor: .textBackgroundColor))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1486,6 +1393,171 @@ struct TableDesignerView: View {
 }
 
 /// 原生 AppKit `NSPopUpButton` 封装：文字严格左对齐、箭头固定靠右
+private struct DesignerFieldRowItemView: View {
+    @Binding var field: DesignerFieldRow
+    let isSelected: Bool
+    var focusedFieldID: FocusState<UUID?>.Binding
+    let commonTypes: [String]
+    let colWSelector: CGFloat
+    let colWName: CGFloat
+    let colWType: CGFloat
+    let colWLength: CGFloat
+    let colWDecimals: CGFloat
+    let colWNotNull: CGFloat
+    let colWPrimaryKey: CGFloat
+    let onSelect: () -> Void
+
+    private var columnDivider: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor).opacity(0.45))
+            .frame(width: 1)
+    }
+
+    var body: some View {
+        let typeSpec = SQLTypeSpec.spec(for: field.baseType)
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Button(action: onSelect) {
+                    ZStack {
+                        Color.clear
+                        if isSelected {
+                            Image(systemName: "arrowtriangle.right.fill")
+                                .font(.system(size: 7))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .frame(width: colWSelector, height: 30)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                columnDivider
+
+                TextField("字段名", text: $field.name)
+                    .textFieldStyle(.plain)
+                    .font(.callout.monospaced())
+                    .focused(focusedFieldID, equals: field.id)
+                    .padding(.horizontal, 8)
+                    .frame(width: colWName, alignment: .leading)
+
+                columnDivider
+
+                Menu {
+                    if !field.baseType.isEmpty && !commonTypes.contains(field.baseType) {
+                        Button(field.baseType) {
+                            field.applyTypeChange(field.baseType)
+                        }
+                        Divider()
+                    }
+                    ForEach(commonTypes, id: \.self) { t in
+                        Button {
+                            field.applyTypeChange(t)
+                        } label: {
+                            if t == field.baseType {
+                                Label(t, systemImage: "checkmark")
+                            } else {
+                                Text(t)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(field.baseType)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(width: colWType, height: 26, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: colWType, height: 26)
+
+                columnDivider
+
+                Group {
+                    if typeSpec.supportsLength {
+                        TextField("-", text: $field.length)
+                            .textFieldStyle(.plain)
+                            .font(.callout.monospacedDigit())
+                    } else {
+                        Text("—")
+                            .font(.callout)
+                            .foregroundStyle(.quaternary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(width: colWLength, alignment: .leading)
+
+                columnDivider
+
+                Group {
+                    if typeSpec.supportsDecimals {
+                        TextField("-", text: $field.decimals)
+                            .textFieldStyle(.plain)
+                            .font(.callout.monospacedDigit())
+                    } else {
+                        Text("—")
+                            .font(.callout)
+                            .foregroundStyle(.quaternary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(width: colWDecimals, alignment: .leading)
+
+                columnDivider
+
+                Toggle("", isOn: $field.notNull)
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .frame(width: colWNotNull, alignment: .center)
+
+                columnDivider
+
+                Button {
+                    field.isPrimaryKey.toggle()
+                    if field.isPrimaryKey { field.notNull = true }
+                } label: {
+                    Image(systemName: field.isPrimaryKey ? "key.fill" : "key")
+                        .font(.caption)
+                        .foregroundStyle(field.isPrimaryKey ? Color.orange : Color.secondary.opacity(0.3))
+                }
+                .buttonStyle(.plain)
+                .frame(width: colWPrimaryKey, alignment: .center)
+
+                columnDivider
+
+                TextField("添加注释…", text: $field.comment)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.trailing, 8)
+            .frame(height: 30)
+            .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+
+            Divider().opacity(0.45)
+        }
+    }
+}
+
 private struct NativeTypePopUpButton: NSViewRepresentable {
     let selection: String
     let options: [String]

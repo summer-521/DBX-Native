@@ -2167,7 +2167,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private func resultGridArea(tab: SQLWorkspaceTab, showExecuteButton: Bool) -> some View {
-        ZStack(alignment: .bottomTrailing) {
+        VStack(spacing: 0) {
             Group {
                 if let error = tab.errorMessage {
                     VStack(spacing: 14) {
@@ -2320,68 +2320,110 @@ struct ContentView: View {
                 }
             }
 
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    if appState.hasPendingGridChanges {
-                        let editCount = appState.pendingEdits.count
-                        let insertCount = appState.pendingInserts.count
-                        let summary = [
-                            editCount > 0 ? "改 \(editCount)" : nil,
-                            insertCount > 0 ? "增 \(insertCount)" : nil
-                        ].compactMap { $0 }.joined(separator: " · ")
-
-                        Button {
-                            appState.discardPendingEdits()
-                        } label: {
-                            Text("放弃修改")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Task { await appState.commitPendingEdits() }
-                        } label: {
-                            Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(insertCount > 0 && editCount == 0 ? .green : .orange)
-                        }
-                        .buttonStyle(.plain)
-
-                        Divider()
-                            .frame(height: 14)
+            if tab.errorMessage == nil, let err = appState.errorMessage, !err.isEmpty {
+                Divider()
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.system(size: 11.5).monospaced())
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .help(err)
+                    Spacer(minLength: 8)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(err, forType: .string)
+                        appState.statusMessage = "已复制错误信息"
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
-
-                    if appState.isBusy {
-                        ProgressView()
-                            .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .help("复制错误信息")
+                    Button {
+                        appState.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                     }
-                    Text(appState.statusMessage)
-                        .font(.caption.monospacedDigit().weight(tab.errorMessage != nil ? .semibold : .regular))
-                        .foregroundStyle(tab.errorMessage != nil ? Color.red : Color.secondary)
-
-                    if showExecuteButton {
-                        Divider()
-                            .frame(height: 14)
-
-                        Button {
-                            let override = editorController.hasSelection ? editorController.selectedText : nil
-                            Task { await appState.runCurrentSQL(overrideSQL: override) }
-                        } label: {
-                            Label(
-                                editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
-                                systemImage: "play.fill"
-                            )
-                            .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .buttonStyle(.plain)
+                    .help("关闭错误提示")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassEffect(.regular, in: .capsule)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.08))
             }
-            .padding(14)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if appState.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                let hasError = tab.errorMessage != nil || (appState.errorMessage?.isEmpty == false)
+                Text(appState.statusMessage)
+                    .font(.caption.monospacedDigit().weight(hasError ? .semibold : .regular))
+                    .foregroundStyle(hasError ? Color.red : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                if appState.hasPendingGridChanges {
+                    let editCount = appState.pendingEdits.count
+                    let insertCount = appState.pendingInserts.count
+                    let summary = [
+                        editCount > 0 ? "改 \(editCount)" : nil,
+                        insertCount > 0 ? "增 \(insertCount)" : nil
+                    ].compactMap { $0 }.joined(separator: " · ")
+
+                    Button {
+                        appState.discardPendingEdits()
+                    } label: {
+                        Text("放弃修改")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await appState.commitPendingEdits() }
+                    } label: {
+                        Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(insertCount > 0 && editCount == 0 ? .green : .orange)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if showExecuteButton {
+                    if appState.hasPendingGridChanges {
+                        Divider()
+                            .frame(height: 14)
+                    }
+
+                    Button {
+                        let override = editorController.hasSelection ? editorController.selectedText : nil
+                        Task { await appState.runCurrentSQL(overrideSQL: override) }
+                    } label: {
+                        Label(
+                            editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
+                            systemImage: "play.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(.bar)
         }
     }
 
