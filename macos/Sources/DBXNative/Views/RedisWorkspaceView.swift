@@ -186,6 +186,7 @@ struct RedisWorkspaceView: View {
     @State private var editingListIndex: Int64?
     @State private var editingListValue: String = ""
     @State private var cliHistoryCursor: Int? = nil
+    @State private var showRawSlowlogJSON: Bool = false
     @State private var cachedFilteredKeys: [RedisKeyItem] = []
     @State private var cachedVisibleTreeRows: [RedisVisibleTreeRow] = []
 
@@ -1782,8 +1783,92 @@ struct RedisWorkspaceView: View {
 
     // MARK: - 慢日志标签页
 
+    private struct ParsedSlowlogEntry: Identifiable {
+        let id: Int64
+        let timeText: String
+        let durationMicros: Int64
+        let durationText: String
+        let commandName: String
+        let commandLine: String
+        let clientAddr: String
+        let clientName: String
+
+        var durationColor: Color {
+            if durationMicros >= 100_000 { return .red }
+            if durationMicros >= 10_000 { return .orange }
+            return .secondary
+        }
+    }
+
+    private static let slowlogTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df
+    }()
+
+    private func parseSlowlogEntries(from raw: String) -> [ParsedSlowlogEntry]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["),
+              let data = trimmed.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [Any]
+        else { return nil }
+
+        func toInt64(_ v: Any?) -> Int64? {
+            if let n = v as? NSNumber { return n.int64Value }
+            if let s = v as? String { return Int64(s) }
+            return nil
+        }
+
+        func formatDuration(_ us: Int64) -> String {
+            if us >= 1_000_000 {
+                return String(format: "%.2f s", Double(us) / 1_000_000.0)
+            } else if us >= 1_000 {
+                return String(format: "%.2f ms", Double(us) / 1_000.0)
+            } else {
+                return "\(us) µs"
+            }
+        }
+
+        var entries: [ParsedSlowlogEntry] = []
+        for item in array {
+            guard let row = item as? [Any], row.count >= 4,
+                  let id = toInt64(row[0]),
+                  let ts = toInt64(row[1]),
+                  let duration = toInt64(row[2])
+            else { continue }
+
+            let argv: [String]
+            if let args = row[3] as? [Any] {
+                argv = args.map { "\($0)" }
+            } else {
+                argv = ["\(row[3])"]
+            }
+            let cmdName = argv.first?.uppercased() ?? ""
+            let cmdLine = argv.joined(separator: " ")
+            let clientAddr = row.count > 4 ? (row[4] as? String ?? "") : ""
+            let clientName = row.count > 5 ? (row[5] as? String ?? "") : ""
+            let dateStr = Self.slowlogTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+
+            entries.append(
+                ParsedSlowlogEntry(
+                    id: id,
+                    timeText: dateStr,
+                    durationMicros: duration,
+                    durationText: formatDuration(duration),
+                    commandName: cmdName,
+                    commandLine: cmdLine,
+                    clientAddr: clientAddr,
+                    clientName: clientName
+                )
+            )
+        }
+        return entries
+    }
+
     private var slowlogPane: some View {
-        VStack(spacing: 0) {
+        let parsed = parseSlowlogEntries(from: appState.redisSlowlogText)
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.caption)
@@ -1791,7 +1876,22 @@ struct RedisWorkspaceView: View {
                 Text("SLOWLOG GET 30")
                     .font(.caption.monospaced().weight(.medium))
                     .foregroundStyle(.secondary)
+                if let parsed {
+                    Text("共 \(parsed.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
+                if parsed != nil {
+                    Picker("", selection: $showRawSlowlogJSON) {
+                        Text("表格").tag(false)
+                        Text("原始 JSON").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 120)
+                }
                 Button {
                     Task { await appState.loadRedisSlowlog() }
                 } label: {
@@ -1807,15 +1907,116 @@ struct RedisWorkspaceView: View {
 
             Divider()
 
-            ScrollView([.vertical, .horizontal]) {
-                Text(appState.redisSlowlogText.isEmpty ? "暂无慢日志记录（点击右上角刷新加载 SLOWLOG GET 30）" : appState.redisSlowlogText)
-                    .font(.callout.monospaced())
-                    .foregroundStyle(appState.redisSlowlogText.isEmpty ? .tertiary : .primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .padding(12)
+            if let parsed, !showRawSlowlogJSON {
+                if parsed.isEmpty {
+                    ContentUnavailableView(
+                        "暂无慢日志记录",
+                        systemImage: "checkmark.circle",
+                        description: Text("当前 Redis 实例没有超过 slowlog-log-slower-than 阈值的慢查询。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+                } else {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 10) {
+                            Text("ID")
+                                .frame(width: 48, alignment: .trailing)
+                            Text("执行时间")
+                                .frame(width: 142, alignment: .leading)
+                            Text("耗时")
+                                .frame(width: 82, alignment: .trailing)
+                            Text("命令")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("客户端")
+                                .frame(width: 170, alignment: .leading)
+                            Color.clear.frame(width: 24, height: 1)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(.bar)
+
+                        Divider()
+
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(parsed.enumerated()), id: \.element.id) { idx, entry in
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Text("#\(entry.id)")
+                                            .font(.system(size: 11.5).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 48, alignment: .trailing)
+
+                                        Text(entry.timeText)
+                                            .font(.system(size: 11.5).monospacedDigit())
+                                            .foregroundStyle(.primary)
+                                            .frame(width: 142, alignment: .leading)
+
+                                        Text(entry.durationText)
+                                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(entry.durationColor)
+                                            .frame(width: 82, alignment: .trailing)
+
+                                        Text(entry.commandLine)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                            .lineLimit(3)
+                                            .help(entry.commandLine)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            if !entry.clientAddr.isEmpty {
+                                                Text(entry.clientAddr)
+                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            if !entry.clientName.isEmpty {
+                                                Text(entry.clientName)
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.tertiary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(width: 170, alignment: .leading)
+
+                                        Button {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(entry.commandLine, forType: .string)
+                                            appState.statusMessage = "已复制慢日志命令"
+                                        } label: {
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("复制完整命令")
+                                        .frame(width: 24)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(idx.isMultiple(of: 2) ? Color.clear : Color.secondary.opacity(0.04))
+
+                                    Divider().opacity(0.4)
+                                }
+                            }
+                        }
+                        .background(Color(nsColor: .textBackgroundColor))
+                    }
+                }
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(appState.redisSlowlogText.isEmpty ? "暂无慢日志记录（点击右上角刷新加载 SLOWLOG GET 30）" : appState.redisSlowlogText)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(appState.redisSlowlogText.isEmpty ? .tertiary : .primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(12)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
             }
-            .background(Color(nsColor: .textBackgroundColor))
         }
     }
 

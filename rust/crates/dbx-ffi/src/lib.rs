@@ -515,6 +515,56 @@ fn decode_redis_blob(blob: &redis_driver::RedisBlob) -> String {
     decode_redis_blob_with_flag(blob).0
 }
 
+fn is_allowed_redis_ops_command(raw: &str) -> bool {
+    let mut parts = raw.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return false;
+    };
+    let cmd_upper = cmd.to_ascii_uppercase();
+    let sub_upper = parts.next().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+
+    match cmd_upper.as_str() {
+        "CLIENT" => matches!(
+            sub_upper.as_str(),
+            "LIST" | "INFO" | "ID" | "GETNAME" | "TRACKINGINFO" | "KILL"
+        ),
+        "SLOWLOG" => matches!(sub_upper.as_str(), "GET" | "LEN"),
+        "MEMORY" => matches!(
+            sub_upper.as_str(),
+            "USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS"
+        ),
+        "CONFIG" => sub_upper == "GET",
+        "PUBSUB" | "PUBLISH" => true,
+        "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => true,
+        "SCRIPT" => matches!(sub_upper.as_str(), "EXISTS" | "LOAD"),
+        "CLUSTER" => matches!(
+            sub_upper.as_str(),
+            "INFO"
+                | "NODES"
+                | "SLOTS"
+                | "SHARDS"
+                | "KEYSLOT"
+                | "COUNTKEYSINSLOT"
+                | "GETKEYSINSLOT"
+                | "MYID"
+                | "MYSHARDID"
+        ),
+        "LATENCY" => matches!(
+            sub_upper.as_str(),
+            "LATEST" | "HISTORY" | "DOCTOR" | "GRAPH" | "HISTOGRAM"
+        ),
+        "ACL" => matches!(
+            sub_upper.as_str(),
+            "LIST" | "WHOAMI" | "USERS" | "GETUSER" | "CAT"
+        ),
+        "MODULE" => sub_upper == "LIST",
+        "FUNCTION" => matches!(sub_upper.as_str(), "LIST" | "STATS"),
+        "TIME" | "ROLE" | "XINFO" | "XADD" | "XRANGE" | "XREVRANGE" | "XLEN" | "XDEL"
+        | "XTRIM" | "PFADD" | "PFMERGE" | "GEOADD" | "SETBIT" | "BITOP" => true,
+        _ => false,
+    }
+}
+
 fn resolve_redis_key_bytes(key: &str, key_raw_base64: Option<&str>) -> Result<Vec<u8>, DbxError> {
     if let Some(raw_b64) = key_raw_base64.map(str::trim).filter(|s| !s.is_empty()) {
         redis_driver::redis_key_raw_to_bytes(raw_b64).map_err(|e| DbxError::Query { message: e })
@@ -3507,6 +3557,7 @@ impl DbxNativeEngine {
         command: String,
     ) -> Result<String, DbxError> {
         let entry = self.get_entry(&connection_id).await?;
+        let skip_safety = is_allowed_redis_ops_command(&command);
 
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(state_lock)) => {
@@ -3514,7 +3565,7 @@ impl DbxNativeEngine {
                     let mut state = state_lock.lock().await;
                     // Console command may execute SELECT directly, so invalidate cached DB index.
                     state.selected_db = None;
-                    redis_driver::execute_console_command(&mut state.conn, db_index, &command, false)
+                    redis_driver::execute_console_command(&mut state.conn, db_index, &command, skip_safety)
                         .await
                         .map_err(|e| DbxError::Query { message: e })?
                 };
@@ -3528,7 +3579,7 @@ impl DbxNativeEngine {
                 let mut conn = redis_driver::cluster_any_connection_in_db(cluster_pool, db_index)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?;
-                let res = redis_driver::execute_console_command(&mut conn, db_index, &command, false)
+                let res = redis_driver::execute_console_command(&mut conn, db_index, &command, skip_safety)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?;
                 let rendered = match res.value {
@@ -4079,5 +4130,22 @@ mod tests {
         let engine = DbxNativeEngine::new();
         assert!(engine.redis_pubsub_poll("missing".to_string()).await.is_empty());
         engine.redis_pubsub_unsubscribe("missing".to_string()).await;
+    }
+
+    #[test]
+    fn redis_ops_command_allowlist_permits_monitoring_and_blocks_dangerous_commands() {
+        assert!(is_allowed_redis_ops_command("CLIENT LIST"));
+        assert!(is_allowed_redis_ops_command("client kill id 12"));
+        assert!(is_allowed_redis_ops_command("SLOWLOG GET 30"));
+        assert!(is_allowed_redis_ops_command("MEMORY USAGE mykey"));
+        assert!(is_allowed_redis_ops_command("CONFIG GET maxmemory"));
+        assert!(is_allowed_redis_ops_command("PUBSUB CHANNELS *"));
+        assert!(is_allowed_redis_ops_command("EVAL \"return 1\" 0"));
+
+        assert!(!is_allowed_redis_ops_command("SHUTDOWN NOSAVE"));
+        assert!(!is_allowed_redis_ops_command("DEBUG SEGFAULT"));
+        assert!(!is_allowed_redis_ops_command("CONFIG SET dir /tmp"));
+        assert!(!is_allowed_redis_ops_command("FLUSHALL"));
+        assert!(!is_allowed_redis_ops_command("SLOWLOG RESET"));
     }
 }
