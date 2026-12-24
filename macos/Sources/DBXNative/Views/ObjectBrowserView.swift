@@ -206,7 +206,7 @@ struct ObjectBrowserView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                TextField("搜索表、视图、函数、触发器或存储过程…", text: $appState.objectSearchText)
+                TextField("搜索表、视图、序列、函数、触发器或存储过程…", text: $appState.objectSearchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                 if !appState.objectSearchText.isEmpty {

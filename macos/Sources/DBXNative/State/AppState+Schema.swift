@@ -74,6 +74,7 @@ extension AppState {
             case .view: keyword = "VIEW"
             case .procedure: keyword = "PROCEDURE"
             case .function: keyword = "FUNCTION"
+            case .sequence: keyword = "SEQUENCE"
             case .trigger: keyword = "TRIGGER"
             case .event: keyword = "EVENT"
             }
@@ -705,6 +706,7 @@ extension AppState {
             var extraObjectsCount = 0
             if tableName == nil {
                 let orderedKinds: [(DatabaseObjectKind, String, Bool)] = [
+                    (.sequence, "Sequence", false),
                     (.view, "View", false),
                     (.function, "Function", !isPG),
                     (.procedure, "Procedure", !isPG),
@@ -735,6 +737,8 @@ extension AppState {
                         block += "-- ----------------------------\n"
                         if kind == .view {
                             block += "DROP VIEW IF EXISTS \(objIdent);\n"
+                        } else if kind == .sequence {
+                            block += "DROP SEQUENCE IF EXISTS \(objIdent);\n"
                         } else if !isPG {
                             block += "DROP \(kind.rawValue) IF EXISTS \(objIdent);\n"
                         }

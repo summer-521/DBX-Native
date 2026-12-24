@@ -217,6 +217,7 @@ enum DatabaseObjectKind: String, CaseIterable, Identifiable, Hashable, Sendable 
     case view = "VIEW"
     case procedure = "PROCEDURE"
     case function = "FUNCTION"
+    case sequence = "SEQUENCE"
     case trigger = "TRIGGER"
     case event = "EVENT"
 
@@ -228,6 +229,7 @@ enum DatabaseObjectKind: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .view: "视图"
         case .procedure: "存储过程"
         case .function: "函数"
+        case .sequence: "序列"
         case .trigger: "触发器"
         case .event: "事件"
         }
@@ -239,6 +241,7 @@ enum DatabaseObjectKind: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .view: "eye"
         case .procedure: "scroll"
         case .function: "curlybraces"
+        case .sequence: "list.number"
         case .trigger: "bolt"
         case .event: "clock"
         }
@@ -250,6 +253,7 @@ enum DatabaseObjectKind: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .view: .purple
         case .procedure: .blue
         case .function: .orange
+        case .sequence: .teal
         case .trigger: .yellow
         case .event: .orange
         }

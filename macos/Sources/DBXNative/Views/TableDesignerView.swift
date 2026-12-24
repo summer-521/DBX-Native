@@ -57,7 +57,7 @@ struct SQLTypeSpec {
             return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "", defaultDecimals: "")
         case "tinyint":
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "1", defaultDecimals: "")
-        case "datetime", "timestamp", "timestamptz", "time":
+        case "datetime", "timestamp", "timestamptz", "time", "timetz":
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
         case "text", "longtext", "mediumtext", "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial":
             return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
@@ -137,11 +137,31 @@ struct DesignerFieldRow: Identifiable, Hashable {
         if let open = withoutUnsigned.firstIndex(of: "("),
            let close = withoutUnsigned.lastIndex(of: ")"),
            open < close {
-            base = String(withoutUnsigned[..<open]).trimmingCharacters(in: .whitespaces)
+            let prefix = String(withoutUnsigned[..<open]).trimmingCharacters(in: .whitespaces)
+            let suffix = String(withoutUnsigned[withoutUnsigned.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+            base = suffix.isEmpty ? prefix : "\(prefix) \(suffix)"
             let inside = String(withoutUnsigned[withoutUnsigned.index(after: open)..<close])
             let parts = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             if let first = parts.first { len = first }
             if parts.count > 1 { dec = parts[1] }
+        }
+
+        // 将 PostgreSQL format_type() 返回的 SQL 标准长名规范化为常用简写，既清晰又匹配下拉列表
+        switch base.lowercased() {
+        case "character varying":
+            base = "varchar"
+        case "character":
+            base = "char"
+        case "timestamp without time zone":
+            base = "timestamp"
+        case "timestamp with time zone":
+            base = "timestamptz"
+        case "time without time zone":
+            base = "time"
+        case "time with time zone":
+            base = "timetz"
+        default:
+            break
         }
 
         let defStr = col.columnDefault ?? ""
@@ -749,14 +769,19 @@ struct TableDesignerView: View {
     // MARK: - 字段设计页
 
     private let colWSelector: CGFloat = 28
-    private let colWName: CGFloat = 168
-    private let colWType: CGFloat = 128
-    private let colWLength: CGFloat = 76
-    private let colWDecimals: CGFloat = 68
-    private let colWNotNull: CGFloat = 56
-    private let colWPrimaryKey: CGFloat = 52
+    @State private var colWName: CGFloat = 180
+    @State private var colWType: CGFloat = 152
+    @State private var colWLength: CGFloat = 76
+    @State private var colWDecimals: CGFloat = 68
+    @State private var colWNotNull: CGFloat = 56
+    @State private var colWPrimaryKey: CGFloat = 52
+    @State private var colWComment: CGFloat = 260
 
-    private var fieldsListContent: some View {
+    private var fieldsContentMinWidth: CGFloat {
+        colWSelector + colWName + colWType + colWLength + colWDecimals + colWNotNull + colWPrimaryKey + colWComment + 16
+    }
+
+    private func fieldsListContent(commentWidth: CGFloat) -> some View {
         ForEach($draft.fields) { $field in
             DesignerFieldRowItemView(
                 field: $field,
@@ -770,6 +795,7 @@ struct TableDesignerView: View {
                 colWDecimals: colWDecimals,
                 colWNotNull: colWNotNull,
                 colWPrimaryKey: colWPrimaryKey,
+                colWComment: commentWidth,
                 onSelect: { selectedFieldID = field.id }
             )
             .id(field.id)
@@ -778,71 +804,81 @@ struct TableDesignerView: View {
 
     private var fieldsEditorView: some View {
         VSplitView {
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    Color.clear
-                        .frame(width: colWSelector)
-                    columnDivider
-                    Text("名称")
-                        .padding(.horizontal, 8)
-                        .frame(width: colWName, alignment: .leading)
-                    columnDivider
-                    Text("类型")
-                        .padding(.horizontal, 8)
-                        .frame(width: colWType, alignment: .leading)
-                    columnDivider
-                    Text("长度")
-                        .padding(.horizontal, 8)
-                        .frame(width: colWLength, alignment: .leading)
-                    columnDivider
-                    Text("小数点")
-                        .padding(.horizontal, 8)
-                        .frame(width: colWDecimals, alignment: .leading)
-                    columnDivider
-                    Text("非空")
-                        .frame(width: colWNotNull, alignment: .center)
-                    columnDivider
-                    Text("主键")
-                        .frame(width: colWPrimaryKey, alignment: .center)
-                    columnDivider
-                    Text("注释")
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.trailing, 8)
-                .frame(height: 26)
-                .background(.bar)
+            GeometryReader { geo in
+                let fixedPrefixWidth = colWSelector + colWName + colWType + colWLength + colWDecimals + colWNotNull + colWPrimaryKey + 15
+                let effectiveCommentWidth = max(colWComment, geo.size.width - fixedPrefixWidth)
+                let totalTableWidth = max(geo.size.width, fixedPrefixWidth + effectiveCommentWidth)
 
-                Divider()
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            Color.clear
+                                .frame(width: colWSelector)
+                            columnDivider
+                            Text("名称")
+                                .padding(.horizontal, 8)
+                                .frame(width: colWName, alignment: .leading)
+                            ColumnResizeHandle(width: $colWName, defaultWidth: 180, minWidth: 90, maxWidth: 480)
+                            Text("类型")
+                                .padding(.horizontal, 8)
+                                .frame(width: colWType, alignment: .leading)
+                            ColumnResizeHandle(width: $colWType, defaultWidth: 152, minWidth: 96, maxWidth: 360)
+                            Text("长度")
+                                .padding(.horizontal, 8)
+                                .frame(width: colWLength, alignment: .leading)
+                            ColumnResizeHandle(width: $colWLength, defaultWidth: 76, minWidth: 52, maxWidth: 180)
+                            Text("小数点")
+                                .padding(.horizontal, 8)
+                                .frame(width: colWDecimals, alignment: .leading)
+                            ColumnResizeHandle(width: $colWDecimals, defaultWidth: 68, minWidth: 52, maxWidth: 160)
+                            Text("非空")
+                                .frame(width: colWNotNull, alignment: .center)
+                            ColumnResizeHandle(width: $colWNotNull, defaultWidth: 56, minWidth: 44, maxWidth: 120)
+                            Text("主键")
+                                .frame(width: colWPrimaryKey, alignment: .center)
+                            ColumnResizeHandle(width: $colWPrimaryKey, defaultWidth: 52, minWidth: 44, maxWidth: 120)
+                            Text("注释")
+                                .padding(.horizontal, 8)
+                                .frame(width: effectiveCommentWidth, alignment: .leading)
+                            ColumnResizeHandle(width: $colWComment, defaultWidth: 260, minWidth: 140, maxWidth: 800)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: totalTableWidth, height: 26, alignment: .leading)
+                        .background(.bar)
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        if draft.fields.count > 200 {
-                            LazyVStack(spacing: 0) {
-                                fieldsListContent
+                        Divider()
+
+                        ScrollViewReader { proxy in
+                            ScrollView(.vertical) {
+                                if draft.fields.count > 200 {
+                                    LazyVStack(spacing: 0) {
+                                        fieldsListContent(commentWidth: effectiveCommentWidth)
+                                    }
+                                    .frame(width: totalTableWidth, alignment: .topLeading)
+                                } else {
+                                    VStack(spacing: 0) {
+                                        fieldsListContent(commentWidth: effectiveCommentWidth)
+                                    }
+                                    .frame(width: totalTableWidth, alignment: .topLeading)
+                                }
                             }
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                        } else {
-                            VStack(spacing: 0) {
-                                fieldsListContent
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .frame(width: totalTableWidth)
+                            .frame(maxHeight: .infinity)
+                            .onChange(of: scrollToFieldID) { _, targetID in
+                                guard let targetID else { return }
+                                DispatchQueue.main.async {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        proxy.scrollTo(targetID, anchor: .bottom)
+                                    }
+                                    focusedFieldID = targetID
+                                    scrollToFieldID = nil
+                                }
                             }
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
                         }
                     }
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onChange(of: scrollToFieldID) { _, targetID in
-                        guard let targetID else { return }
-                        DispatchQueue.main.async {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                proxy.scrollTo(targetID, anchor: .bottom)
-                            }
-                            focusedFieldID = targetID
-                            scrollToFieldID = nil
-                        }
-                    }
+                    .frame(width: totalTableWidth, height: geo.size.height)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
@@ -1037,25 +1073,23 @@ struct TableDesignerView: View {
 
                                         columnDivider
 
-                                        NativeTypePopUpButton(
+                                        AlignedMenuDropdown(
                                             selection: idx.indexKind,
-                                            options: ["NORMAL", "UNIQUE", "FULLTEXT"]
+                                            options: ["NORMAL", "UNIQUE", "FULLTEXT"],
+                                            width: idxWKind
                                         ) { newKind in
                                             idx.indexKind = newKind
                                         }
-                                        .padding(.horizontal, 4)
-                                        .frame(width: idxWKind, height: 26)
 
                                         columnDivider
 
-                                        NativeTypePopUpButton(
+                                        AlignedMenuDropdown(
                                             selection: idx.indexMethod,
-                                            options: ["BTREE", "HASH"]
+                                            options: ["BTREE", "HASH"],
+                                            width: idxWMethod
                                         ) { newMethod in
                                             idx.indexMethod = newMethod
                                         }
-                                        .padding(.horizontal, 4)
-                                        .frame(width: idxWMethod, height: 26)
 
                                         columnDivider
                                         Spacer()
@@ -1392,7 +1426,64 @@ struct TableDesignerView: View {
     }
 }
 
-/// 原生 AppKit `NSPopUpButton` 封装：文字严格左对齐、箭头固定靠右
+/// 可拖拽列宽分隔手柄（悬停显示左右调整光标，双击恢复默认宽度）
+private struct ColumnResizeHandle: View {
+    @Binding var width: CGFloat
+    let defaultWidth: CGFloat
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
+
+    @State private var dragStartWidth: CGFloat?
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(isHovering ? Color.accentColor.opacity(0.65) : Color(nsColor: .separatorColor).opacity(0.5))
+                .frame(width: isHovering ? 2 : 1, height: 16)
+        }
+        .frame(width: 1, height: 26)
+        .overlay {
+            Color.clear
+                .frame(width: 9, height: 26)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    if hovering != isHovering {
+                        isHovering = hovering
+                        if hovering {
+                            NSCursor.resizeLeftRight.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                }
+                .onTapGesture(count: 2) {
+                    width = defaultWidth
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStartWidth == nil {
+                                dragStartWidth = width
+                            }
+                            let next = (dragStartWidth ?? width) + value.translation.width
+                            width = min(maxWidth, max(minWidth, next))
+                        }
+                        .onEnded { _ in
+                            dragStartWidth = nil
+                        }
+                )
+        }
+        .onDisappear {
+            if isHovering {
+                isHovering = false
+                NSCursor.pop()
+            }
+        }
+    }
+}
+
+/// 字段设计行视图：类型列使用严格左对齐文字 + 右侧固定箭头 + 透明原生 Menu 叠层
 private struct DesignerFieldRowItemView: View {
     @Binding var field: DesignerFieldRow
     let isSelected: Bool
@@ -1405,6 +1496,7 @@ private struct DesignerFieldRowItemView: View {
     let colWDecimals: CGFloat
     let colWNotNull: CGFloat
     let colWPrimaryKey: CGFloat
+    let colWComment: CGFloat
     let onSelect: () -> Void
 
     private var columnDivider: some View {
@@ -1442,42 +1534,13 @@ private struct DesignerFieldRowItemView: View {
 
                 columnDivider
 
-                Menu {
-                    if !field.baseType.isEmpty && !commonTypes.contains(field.baseType) {
-                        Button(field.baseType) {
-                            field.applyTypeChange(field.baseType)
-                        }
-                        Divider()
-                    }
-                    ForEach(commonTypes, id: \.self) { t in
-                        Button {
-                            field.applyTypeChange(t)
-                        } label: {
-                            if t == field.baseType {
-                                Label(t, systemImage: "checkmark")
-                            } else {
-                                Text(t)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(field.baseType)
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(width: colWType, height: 26, alignment: .leading)
-                    .contentShape(Rectangle())
+                AlignedMenuDropdown(
+                    selection: field.baseType,
+                    options: commonTypes,
+                    width: colWType
+                ) { newType in
+                    field.applyTypeChange(newType)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(width: colWType, height: 26)
 
                 columnDivider
 
@@ -1538,10 +1601,9 @@ private struct DesignerFieldRowItemView: View {
                     .textFieldStyle(.plain)
                     .font(.callout)
                     .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: colWComment, alignment: .leading)
             }
-            .padding(.trailing, 8)
-            .frame(height: 30)
+            .frame(height: 30, alignment: .leading)
             .background(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .textBackgroundColor))
             .overlay(alignment: .leading) {
                 if isSelected {
@@ -1558,55 +1620,102 @@ private struct DesignerFieldRowItemView: View {
     }
 }
 
-private struct NativeTypePopUpButton: NSViewRepresentable {
+/// 左对齐文字 + 右侧固定箭头 + 原生 NSMenu 弹出（避免 SwiftUI borderlessButton 样式错位及 NSViewRepresentable 滚动卡顿）
+private struct AlignedMenuDropdown: View {
     let selection: String
     let options: [String]
+    let width: CGFloat
     let onSelect: (String) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
+    @State private var isHovering: Bool = false
 
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let button = NSPopUpButton(frame: .zero, pullsDown: false)
-        button.isBordered = false
-        button.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        button.alignment = .left
-        button.controlSize = .small
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.selectionChanged(_:))
-        syncItems(button)
-        return button
-    }
-
-    func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.parent = self
-        syncItems(button)
-    }
-
-    private func syncItems(_ button: NSPopUpButton) {
-        var all = options
-        if !selection.isEmpty && !all.contains(selection) {
-            all.insert(selection, at: 0)
+    var body: some View {
+        Button {
+            presentNativeMenu()
+        } label: {
+            HStack(spacing: 4) {
+                Text(selection)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHovering ? .primary : .secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(width: width, height: 26, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(isHovering ? Color.primary.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
         }
-        if button.itemTitles != all {
-            button.removeAllItems()
-            button.addItems(withTitles: all)
-        }
-        if button.titleOfSelectedItem != selection {
-            button.selectItem(withTitle: selection)
+        .buttonStyle(.plain)
+        .frame(width: width, height: 26)
+        .onHover { hovering in
+            isHovering = hovering
         }
     }
 
     @MainActor
-    final class Coordinator: NSObject {
-        var parent: NativeTypePopUpButton
-        init(_ parent: NativeTypePopUpButton) { self.parent = parent }
+    private func presentNativeMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
 
-        @objc func selectionChanged(_ sender: NSPopUpButton) {
-            guard let title = sender.titleOfSelectedItem else { return }
-            parent.onSelect(title)
+        let coordinator = NativeMenuActionCoordinator(onSelect: onSelect)
+        var selectedMenuItem: NSMenuItem?
+
+        let makeItem: (String, Bool) -> NSMenuItem = { title, isCurrent in
+            let item = NSMenuItem(title: title, action: #selector(NativeMenuActionCoordinator.handleSelect(_:)), keyEquivalent: "")
+            item.target = coordinator
+            item.representedObject = title
+            item.state = isCurrent ? .on : .off
+            item.isEnabled = true
+            if isCurrent {
+                selectedMenuItem = item
+            }
+            return item
         }
+
+        if !selection.isEmpty && !options.contains(selection) {
+            menu.addItem(makeItem(selection, true))
+            menu.addItem(.separator())
+        }
+        for option in options {
+            menu.addItem(makeItem(option, option == selection))
+        }
+
+        let targetWindow = NSApp.currentEvent?.window ?? NSApp.keyWindow
+        guard let window = targetWindow, let contentView = window.contentView else { return }
+
+        let locationInWindow: NSPoint
+        if let event = NSApp.currentEvent, event.window === window {
+            locationInWindow = event.locationInWindow
+        } else {
+            locationInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        }
+        let point = contentView.convert(locationInWindow, from: nil)
+
+        withExtendedLifetime(coordinator) {
+            menu.popUp(positioning: selectedMenuItem, at: point, in: contentView)
+        }
+    }
+}
+
+@MainActor
+private final class NativeMenuActionCoordinator: NSObject {
+    let onSelect: (String) -> Void
+
+    init(onSelect: @escaping (String) -> Void) {
+        self.onSelect = onSelect
+    }
+
+    @objc func handleSelect(_ sender: NSMenuItem) {
+        guard let title = sender.representedObject as? String else { return }
+        onSelect(title)
     }
 }
 

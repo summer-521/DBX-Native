@@ -1607,12 +1607,12 @@ impl DbxNativeEngine {
                     .map_err(|e| DbxError::Connection { message: e })?;
 
                 let tables_sql = "SELECT c.relname::text, c.relkind::text, \
-                     CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END AS row_count, \
+                     CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END AS row_count, \
                      obj_description(c.oid, 'pg_class')::text AS comment, \
-                     pg_total_relation_size(c.oid)::bigint AS size_bytes \
+                     CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_total_relation_size(c.oid)::bigint ELSE NULL END AS size_bytes \
                      FROM pg_class c \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') \
+                     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S') \
                      ORDER BY c.relname";
                 let procs_sql = "SELECT p.proname::text, p.prokind::text, obj_description(p.oid, 'pg_proc')::text \
                      FROM pg_proc p \
@@ -1649,7 +1649,12 @@ impl DbxNativeEngine {
                         .ok()
                         .flatten()
                         .unwrap_or_default();
-                    let obj_type = if relkind == "v" || relkind == "m" { "VIEW" } else { "TABLE" }.to_string();
+                    let obj_type = match relkind.as_str() {
+                        "v" | "m" => "VIEW",
+                        "S" => "SEQUENCE",
+                        _ => "TABLE",
+                    }
+                    .to_string();
                     objects.push(NativeDatabaseObject {
                         name,
                         object_type: obj_type,
@@ -2099,6 +2104,20 @@ impl DbxNativeEngine {
                          JOIN pg_class c ON c.oid = t.tgrelid \
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
                          WHERE n.nspname = $1 AND t.tgname = $2 AND NOT t.tgisinternal \
+                         LIMIT 1"
+                    }
+                    "SEQUENCE" => {
+                        "SELECT (CASE WHEN last_value IS NOT NULL THEN '-- Current last_value: ' || last_value::text || E'\\n' ELSE '' END \
+                         || 'CREATE SEQUENCE ' || quote_ident(schemaname) || '.' || quote_ident(sequencename) \
+                         || E'\\n  AS ' || data_type::text \
+                         || E'\\n  INCREMENT BY ' || increment_by::text \
+                         || E'\\n  MINVALUE ' || min_value::text \
+                         || E'\\n  MAXVALUE ' || max_value::text \
+                         || E'\\n  START WITH ' || start_value::text \
+                         || E'\\n  CACHE ' || cache_size::text \
+                         || E'\\n  ' || CASE WHEN cycle THEN 'CYCLE;' ELSE 'NO CYCLE;' END)::text \
+                         FROM pg_sequences \
+                         WHERE schemaname = $1 AND sequencename = $2 \
                          LIMIT 1"
                     }
                     _ => {

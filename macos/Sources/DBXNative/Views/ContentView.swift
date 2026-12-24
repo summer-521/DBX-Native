@@ -1173,6 +1173,7 @@ struct ContentView: View {
         let viewItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .view)
         let procItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .procedure)
         let funcItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .function)
+        let sequenceItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .sequence)
         let triggerItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .trigger)
         let eventItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .event)
         let savedList = appState.savedQueries(for: profile.id, database: db.name, schema: schema)
@@ -1257,6 +1258,29 @@ struct ContentView: View {
             } else {
                 ForEach(funcItems) { item in
                     objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+                }
+            }
+        }
+
+        if profile.engine == .postgresql {
+            objectCategoryNode(
+                key: "\(scopePrefix)::sequences",
+                depth: depth,
+                connectionID: profile.id,
+                database: db.name,
+                schema: schema,
+                filter: .kind(.sequence),
+                title: "序列",
+                count: sequenceItems.count,
+                systemImage: "list.number",
+                color: .teal
+            ) {
+                if sequenceItems.isEmpty {
+                    emptyCategoryLeaf("暂无序列", depth: depth + 1)
+                } else {
+                    ForEach(sequenceItems) { item in
+                        objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+                    }
                 }
             }
         }
