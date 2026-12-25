@@ -301,7 +301,8 @@ struct ConnectionEditorSheet: View {
                             profile,
                             password: password,
                             sshPassword: sshPassword,
-                            sshPassphrase: sshPassphrase
+                            sshPassphrase: sshPassphrase,
+                            redisSentinelPassword: redisSentinelPassword
                         )
                         dismiss()
                     }
@@ -403,9 +404,6 @@ struct ConnectionEditorSheet: View {
             )
             : nil
         let profileID = appState.editingProfile?.id ?? UUID().uuidString
-        if engine == .redis && redisMode == .sentinel {
-            KeychainService.savePassword(redisSentinelPassword, account: "\(profileID)::redis_sentinel")
-        }
         return ConnectionProfile(
             id: profileID,
             name: name.isEmpty ? "\(engine.displayName) @ \(host)" : name,
@@ -438,7 +436,7 @@ struct ConnectionEditorSheet: View {
         }
 
         let parsedEngine: DatabaseEngine
-        var parsedTLS = useTLS
+        var parsedTLS = false
         switch scheme {
         case "mysql", "mysql2":
             parsedEngine = .mysql
@@ -460,6 +458,9 @@ struct ConnectionEditorSheet: View {
             engine = parsedEngine
         }
         useTLS = parsedTLS
+        if parsedTLS {
+            tlsMode = "require"
+        }
 
         host = parsedHost
         portText = String(comps.port ?? Int(engine.defaultPort))
@@ -484,8 +485,24 @@ struct ConnectionEditorSheet: View {
                 let val = (item.value ?? "").lowercased()
                 if (key == "ssl" || key == "tls") && (val == "true" || val == "1" || val == "require") {
                     useTLS = true
-                } else if key == "sslmode" && val != "disable" && !val.isEmpty {
-                    useTLS = true
+                    tlsMode = "require"
+                } else if key == "sslmode" && !val.isEmpty {
+                    switch val {
+                    case "disable":
+                        useTLS = false
+                    case "verify-full", "verify_identity":
+                        useTLS = true
+                        tlsMode = "verify-full"
+                    case "verify-ca", "verify_ca":
+                        useTLS = true
+                        tlsMode = "verify-ca"
+                    case "prefer":
+                        useTLS = true
+                        tlsMode = "prefer"
+                    default:
+                        useTLS = true
+                        tlsMode = "require"
+                    }
                 }
             }
         }
@@ -503,7 +520,8 @@ struct ConnectionEditorSheet: View {
             buildProfile(),
             password: password,
             sshPassword: sshPassword,
-            sshPassphrase: sshPassphrase
+            sshPassphrase: sshPassphrase,
+            redisSentinelPassword: (engine == .redis && redisMode == .sentinel) ? redisSentinelPassword : nil
         )
         switch outcome {
         case .success(let msg):

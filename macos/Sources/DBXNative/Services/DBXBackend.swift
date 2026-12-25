@@ -17,7 +17,7 @@ enum DBXBackendError: LocalizedError {
 protocol DBXBackend: Sendable {
     func connect(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String
     func disconnect(connectionId: String) async
-    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String
+    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?, redisSentinelPassword: String?) async throws -> String
     func listDatabases(connectionId: String) async throws -> [DatabaseNode]
     func listSchemas(connectionId: String, database: String) async throws -> [String]
     func listTables(connectionId: String, database: String, schema: String?) async throws -> [TableNode]
@@ -115,7 +115,7 @@ actor PreviewDBXBackend: DBXBackend {
         connectedProfiles.removeValue(forKey: connectionId)
     }
 
-    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String {
+    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?, redisSentinelPassword: String?) async throws -> String {
         "OK — \(profile.engine.displayName) @ \(profile.host):\(profile.port)"
     }
 

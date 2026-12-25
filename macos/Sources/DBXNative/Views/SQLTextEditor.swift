@@ -274,6 +274,9 @@ struct SQLTextEditor: NSViewRepresentable {
         var onTriggerCompletion: (() -> Void)?
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard window?.firstResponder === self else {
+                return super.performKeyEquivalent(with: event)
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -2107,6 +2110,12 @@ enum SQLFormatter {
         return out.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
     }
 
+    private static let majorClauseRegexes: [(clause: String, regex: NSRegularExpression)] = majorClauses.compactMap { clause in
+        let pattern = "(?i)(^|\\s+)\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (clause, regex)
+    }
+
     private static func formatCodeSegment(_ segment: String, atStart: Bool) -> String {
         let hadLeadingWS = segment.first?.isWhitespace == true
         let hadTrailingWS = segment.last?.isWhitespace == true
@@ -2121,16 +2130,13 @@ enum SQLFormatter {
             return segment.contains("\n") ? "\n" : " "
         }
 
-        for clause in majorClauses {
-            let pattern = "(?i)(^|\\s+)\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(location: 0, length: (collapsed as NSString).length)
-                collapsed = regex.stringByReplacingMatches(
-                    in: collapsed,
-                    range: range,
-                    withTemplate: "\n\(clause)"
-                )
-            }
+        for item in majorClauseRegexes {
+            let range = NSRange(location: 0, length: (collapsed as NSString).length)
+            collapsed = item.regex.stringByReplacingMatches(
+                in: collapsed,
+                range: range,
+                withTemplate: "\n\(item.clause)"
+            )
         }
 
         if atStart, collapsed.hasPrefix("\n") {

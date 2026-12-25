@@ -128,27 +128,39 @@ struct SQLResultPanelView: View {
 
         let hiddenCols = appState.activeTab?.hiddenColumns ?? []
         let caseSensitive = resultSearchCaseSensitive
-
-        func matches(_ text: String) -> Bool {
-            caseSensitive ? text.contains(q) : text.localizedCaseInsensitiveContains(q)
+        let compareOptions: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        let visibleColumnIndices = result.columns.indices.filter { colIdx in
+            let colName = result.columns[colIdx]
+            return colName != "__dbx_ctid" && !hiddenCols.contains(colName)
         }
 
+        func matches(_ text: String) -> Bool {
+            text.range(of: q, options: compareOptions) != nil
+        }
+
+        var coords: [CellCoordinate] = []
+        let maxMatches = 2_000
+
         if resultSearchFilterRowsOnly {
-            if filteredGridCache == nil
-                || filteredGridCache?.sourceResultID != result.id
-                || filteredGridCache?.query != q
-                || filteredGridCache?.caseSensitive != caseSensitive
-            {
+            let cacheValid = filteredGridCache != nil
+                && filteredGridCache?.sourceResultID == result.id
+                && filteredGridCache?.query == q
+                && filteredGridCache?.caseSensitive == caseSensitive
+            if !cacheValid {
                 var matchedRows: [[String?]] = []
                 var sourceIndices: [Int] = []
                 for (idx, row) in result.rows.enumerated() {
-                    let hit = row.enumerated().contains { colIdx, val in
-                        guard colIdx < result.columns.count else { return false }
-                        let colName = result.columns[colIdx]
-                        if colName == "__dbx_ctid" || hiddenCols.contains(colName) { return false }
-                        return matches(val ?? "NULL")
+                    var rowMatched = false
+                    let displayRowIndex = matchedRows.count
+                    for colIdx in visibleColumnIndices where colIdx < row.count {
+                        if matches(row[colIdx] ?? "NULL") {
+                            rowMatched = true
+                            if coords.count < maxMatches {
+                                coords.append(CellCoordinate(row: displayRowIndex, col: colIdx))
+                            }
+                        }
                     }
-                    if hit {
+                    if rowMatched {
                         matchedRows.append(row)
                         sourceIndices.append(idx)
                     }
@@ -168,24 +180,28 @@ struct SQLResultPanelView: View {
                     displayResult: display,
                     sourceRowIndices: sourceIndices
                 )
+            } else if let targetResult = activeDisplayResult {
+                outer: for (rIdx, row) in targetResult.rows.enumerated() {
+                    for colIdx in visibleColumnIndices where colIdx < row.count {
+                        if matches(row[colIdx] ?? "NULL") {
+                            coords.append(CellCoordinate(row: rIdx, col: colIdx))
+                            if coords.count >= maxMatches { break outer }
+                        }
+                    }
+                }
             }
         } else {
             filteredGridCache = nil
-        }
-
-        let targetResult = activeDisplayResult ?? result
-        var coords: [CellCoordinate] = []
-        let maxMatches = 2_000
-        outer: for (rIdx, row) in targetResult.rows.enumerated() {
-            for (cIdx, val) in row.enumerated() where cIdx < targetResult.columns.count {
-                let colName = targetResult.columns[cIdx]
-                if colName == "__dbx_ctid" || hiddenCols.contains(colName) { continue }
-                if matches(val ?? "NULL") {
-                    coords.append(CellCoordinate(row: rIdx, col: cIdx))
-                    if coords.count >= maxMatches { break outer }
+            outer: for (rIdx, row) in result.rows.enumerated() {
+                for colIdx in visibleColumnIndices where colIdx < row.count {
+                    if matches(row[colIdx] ?? "NULL") {
+                        coords.append(CellCoordinate(row: rIdx, col: colIdx))
+                        if coords.count >= maxMatches { break outer }
+                    }
                 }
             }
         }
+
         resultSearchMatches = coords
         if coords.isEmpty {
             resultSearchMatchIndex = 0

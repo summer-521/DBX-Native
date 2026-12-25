@@ -679,9 +679,11 @@ extension AppState {
         }
         if let idx = tabIndex(for: prevQueryTabID ?? activeTabID) {
             let wasTx = sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
+            let sessionID = sqlTabs[idx].id.uuidString
             if wasTx {
                 sqlTabs[idx].hasOpenTransaction = false
                 sqlTabs[idx].manualTransactionMode = false
+                Task { await backend.closeTransactionSession(sessionId: sessionID) }
             }
             sqlTabs[idx].statusMessage = wasTx ? "查询已取消（事务会话已自动断开并回滚）" : "查询已取消"
             appendExecutionLog(

@@ -51,8 +51,10 @@ struct SQLTypeSpec {
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "36", defaultDecimals: "")
         case "decimal", "numeric":
             return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "10", defaultDecimals: "2")
-        case "double", "float", "double precision", "real":
+        case "double", "float":
             return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+        case "double precision", "real":
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
         case "bigint", "int", "integer", "smallint", "int4", "int8", "int2":
             return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "", defaultDecimals: "")
         case "tinyint":
@@ -89,8 +91,10 @@ struct DesignerFieldRow: Identifiable, Hashable {
     var fullSQLType: String {
         let trimmedBase = baseType.trimmingCharacters(in: .whitespaces)
         let spec = SQLTypeSpec.spec(for: trimmedBase)
-        let len = spec.supportsLength ? length.trimmingCharacters(in: .whitespaces) : ""
-        let dec = spec.supportsDecimals ? decimals.trimmingCharacters(in: .whitespaces) : ""
+        let rawLen = spec.supportsLength ? length.trimmingCharacters(in: .whitespaces) : ""
+        let rawDec = spec.supportsDecimals ? decimals.trimmingCharacters(in: .whitespaces) : ""
+        let len = rawLen.allSatisfy(\.isNumber) ? rawLen : ""
+        let dec = rawDec.allSatisfy(\.isNumber) ? rawDec : ""
         var result = trimmedBase
         if !len.isEmpty && !trimmedBase.contains("(") {
             if !dec.isEmpty {
@@ -302,12 +306,12 @@ struct TableDesignerDraft: Identifiable {
                 let refSchemaTrimmed = (fk.referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
                 let refScope = refSchemaTrimmed.isEmpty ? scopeName : refSchemaTrimmed
                 let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
-                lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate)")
+                lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(safeFKAction(fk.onDelete)) ON UPDATE \(safeFKAction(fk.onUpdate))")
             }
 
             var tail = ""
             if !isPG {
-                tail = " ENGINE=\(storageEngine) DEFAULT CHARSET=\(charset) COLLATE=\(collation)"
+                tail = " ENGINE=\(safeSQLIdentifierToken(storageEngine, fallback: "InnoDB")) DEFAULT CHARSET=\(safeSQLIdentifierToken(charset, fallback: "utf8mb4")) COLLATE=\(safeSQLIdentifierToken(collation, fallback: "utf8mb4_unicode_ci"))"
                 let tc = tableComment.trimmingCharacters(in: .whitespaces)
                 if !tc.isEmpty {
                     tail += " COMMENT='\(escStr(tc))'"
@@ -318,7 +322,8 @@ struct TableDesignerDraft: Identifiable {
                 for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
                     let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
                     let unique = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
-                    stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(target) (\(cols));")
+                    let usingClause = safePGIndexUsingClause(idx.indexMethod)
+                    stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(target)\(usingClause) (\(cols));")
                 }
                 let tc = tableComment.trimmingCharacters(in: .whitespaces)
                 if !tc.isEmpty {
@@ -364,7 +369,7 @@ struct TableDesignerDraft: Identifiable {
                                 if defTrim.isEmpty {
                                     stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) DROP DEFAULT;")
                                 } else {
-                                    stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET DEFAULT \(defTrim);")
+                                    stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET DEFAULT \(formatDefaultClause(defTrim, isPG: true));")
                                 }
                             }
                             if f.comment != f.originalComment {
@@ -439,20 +444,22 @@ struct TableDesignerDraft: Identifiable {
                 if let origIdxName = idx.originalName {
                     if idx.isModified {
                         if isPG {
+                            let usingClause = safePGIndexUsingClause(idx.indexMethod)
                             stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(origIdxName));")
-                            stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
+                            stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget)\(usingClause) (\(cols));")
                         } else {
                             let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
-                            let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(idx.indexMethod)"
+                            let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(safeMySQLIndexMethod(idx.indexMethod))"
                             stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(origIdxName)), ADD \(kind)INDEX \(q(idx.name)) (\(cols))\(usingClause);")
                         }
                     }
                 } else {
                     if isPG {
-                        stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
+                        let usingClause = safePGIndexUsingClause(idx.indexMethod)
+                        stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget)\(usingClause) (\(cols));")
                     } else {
                         let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
-                        let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(idx.indexMethod)"
+                        let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(safeMySQLIndexMethod(idx.indexMethod))"
                         stmts.append("ALTER TABLE \(origTarget) ADD \(kind)INDEX \(q(idx.name)) (\(cols))\(usingClause);")
                     }
                 }
@@ -487,7 +494,7 @@ struct TableDesignerDraft: Identifiable {
                 let refSchemaTrimmed = (fk.referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
                 let refScope = refSchemaTrimmed.isEmpty ? scopeName : refSchemaTrimmed
                 let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
-                stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(fk.onDelete) ON UPDATE \(fk.onUpdate);")
+                stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(safeFKAction(fk.onDelete)) ON UPDATE \(safeFKAction(fk.onUpdate));")
             }
 
             // 5. 表选项与注释变更
@@ -506,10 +513,10 @@ struct TableDesignerDraft: Identifiable {
                     tableOpts.append("COMMENT='\(escStr(tableComment.trimmingCharacters(in: .whitespaces)))'")
                 }
                 if storageEngine != originalStorageEngine {
-                    tableOpts.append("ENGINE=\(storageEngine)")
+                    tableOpts.append("ENGINE=\(safeSQLIdentifierToken(storageEngine, fallback: "InnoDB"))")
                 }
                 if charset != originalCharset || collation != originalCollation {
-                    tableOpts.append("CONVERT TO CHARACTER SET \(charset) COLLATE \(collation)")
+                    tableOpts.append("CONVERT TO CHARACTER SET \(safeSQLIdentifierToken(charset, fallback: "utf8mb4")) COLLATE \(safeSQLIdentifierToken(collation, fallback: "utf8mb4_unicode_ci"))")
                 }
                 if !tableOpts.isEmpty {
                     stmts.append("ALTER TABLE \(origTarget) \(tableOpts.joined(separator: " "));")
@@ -529,10 +536,80 @@ struct TableDesignerDraft: Identifiable {
         }
     }
 
+    private func safeFKAction(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "CASCADE": return "CASCADE"
+        case "SET NULL": return "SET NULL"
+        case "SET DEFAULT": return "SET DEFAULT"
+        case "RESTRICT": return "RESTRICT"
+        default: return "NO ACTION"
+        }
+    }
+
+    private func safeMySQLIndexMethod(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "HASH": return "HASH"
+        default: return "BTREE"
+        }
+    }
+
+    private func safePGIndexUsingClause(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "HASH": return " USING hash"
+        case "GIN": return " USING gin"
+        case "GIST": return " USING gist"
+        case "BRIN": return " USING brin"
+        case "BTREE": return " USING btree"
+        default: return ""
+        }
+    }
+
+    private func safeSQLIdentifierToken(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") })
+        else {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private func formatDefaultClause(_ raw: String, isPG: Bool) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        if ["NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "LOCALTIME", "LOCALTIMESTAMP"].contains(upper) {
+            return upper
+        }
+        if !trimmed.contains(";"),
+           Double(trimmed) != nil {
+            return trimmed
+        }
+        if trimmed.count >= 2 && trimmed.hasPrefix("'") && trimmed.hasSuffix("'") && !trimmed.contains(";") {
+            return trimmed
+        }
+        if !trimmed.contains(";"),
+           (trimmed.hasSuffix("()") || trimmed.hasPrefix("(") && trimmed.hasSuffix(")") || upper.hasPrefix("NEXTVA") || upper.hasPrefix("CURRENT_TIMESTAMP(") || (isPG && trimmed.contains("::"))) {
+            return trimmed
+        }
+        let esc = isPG
+            ? trimmed.replacingOccurrences(of: "'", with: "''")
+            : trimmed.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\0", with: "\\0")
+                .replacingOccurrences(of: "'", with: "''")
+        return "'\(esc)'"
+    }
+
     private func columnDefinition(_ f: DesignerFieldRow, colName: String, isPG: Bool, q: (String) -> String) -> String {
         var line = "\(q(colName)) "
         if isPG && f.autoIncrement {
-            line += "BIGSERIAL"
+            switch f.baseType.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "smallint", "int2":
+                line += "SMALLSERIAL"
+            case "int", "integer", "int4":
+                line += "SERIAL"
+            default:
+                line += "BIGSERIAL"
+            }
         } else {
             line += f.fullSQLType
         }
@@ -546,7 +623,7 @@ struct TableDesignerDraft: Identifiable {
         }
         let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
         if !defTrim.isEmpty {
-            line += " DEFAULT \(defTrim)"
+            line += " DEFAULT \(formatDefaultClause(defTrim, isPG: isPG))"
         }
         let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
         if !isPG && !comTrim.isEmpty {

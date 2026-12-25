@@ -203,8 +203,18 @@ struct RedisPubSubView: View {
         Task { await backend.redisPubSubUnsubscribe(sessionId: sid) }
     }
 
+    private static let timestampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
     private func sendPublish() async {
         guard let connID = connectionID else { return }
+        if appState.isReadOnlyConnection(connID) {
+            errorText = "当前连接为只读模式，禁止执行 PUBLISH。"
+            return
+        }
         let ch = publishChannel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ch.isEmpty else { return }
         let escapedCh = escapeRedisArg(ch)
@@ -225,9 +235,7 @@ struct RedisPubSubView: View {
 
     private func formatTimestamp(_ ms: UInt64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
-        return f.string(from: date)
+        return Self.timestampFormatter.string(from: date)
     }
 }
 
@@ -247,7 +255,7 @@ struct RedisMemoryAnalysisView: View {
     var onJumpToKey: (RedisKeyItem) -> Void
 
     @State private var scanPattern: String = "*"
-    @State private var scanLimit: Int = 300
+    @State private var scanLimit: Int = 500
     @State private var isScanning: Bool = false
     @State private var scannedCount: Int = 0
     @State private var results: [RedisMemoryKeyEntry] = []

@@ -1337,28 +1337,36 @@ pub fn mysql_value_to_json_with_data_charset(
                 })
                 .unwrap_or(serde_json::Value::Null);
         }
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => {
+            if let Some(value) = row_get::<NaiveDate, _>(row, idx)
+                .map(|v| v.to_string())
+                .or_else(|| row_get::<NaiveDateTime, _>(row, idx).map(|v| v.date().to_string()))
+            {
+                return serde_json::Value::String(value);
+            }
+        }
+        ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => {
+            if let Some(value) = row_get::<NaiveTime, _>(row, idx) {
+                return serde_json::Value::String(value.to_string());
+            }
+        }
         ColumnType::MYSQL_TYPE_TIMESTAMP
         | ColumnType::MYSQL_TYPE_TIMESTAMP2
         | ColumnType::MYSQL_TYPE_DATETIME
-        | ColumnType::MYSQL_TYPE_DATETIME2
-        | ColumnType::MYSQL_TYPE_DATE
-        | ColumnType::MYSQL_TYPE_TIME
-        | ColumnType::MYSQL_TYPE_TIME2
-        | ColumnType::MYSQL_TYPE_NEWDATE => {
-            if let Some(value) = mysql_temporal_value_to_json(
-                column.column_type(),
-                row_get::<NaiveDateTime, _>(row, idx),
-                row_get::<NaiveDate, _>(row, idx),
-                row_get::<NaiveTime, _>(row, idx),
-            ) {
-                return value;
+        | ColumnType::MYSQL_TYPE_DATETIME2 => {
+            if let Some(value) = row_get::<NaiveDateTime, _>(row, idx)
+                .map(|v| v.to_string())
+                .or_else(|| row_get::<NaiveDate, _>(row, idx).map(|v| v.to_string()))
+                .or_else(|| row_get::<NaiveTime, _>(row, idx).map(|v| v.to_string()))
+            {
+                return serde_json::Value::String(value);
             }
         }
         _ => {}
     }
 
     row_get::<String, _>(row, idx)
-        .map(|s| serde_json::Value::String(fix_potential_double_encoding(&s)))
+        .map(|s| serde_json::Value::String(if s.is_ascii() { s } else { fix_potential_double_encoding(&s) }))
         .or_else(|| row_get::<i64, _>(row, idx).map(super::safe_i64_to_json))
         .or_else(|| row_get::<u64, _>(row, idx).map(super::safe_u64_to_json))
         .or_else(|| row_get::<i32, _>(row, idx).map(|v| serde_json::Value::Number(v.into())))
@@ -1795,6 +1803,7 @@ fn mysql_row_to_json_with_srids_and_previews(
     (values, srids, large_value_cells)
 }
 
+#[cfg(test)]
 fn mysql_temporal_value_to_json(
     column_type: ColumnType,
     datetime: Option<NaiveDateTime>,
@@ -6733,6 +6742,9 @@ where
 ///   → each byte → CP1252 char → UTF-8 re-encoded → garbled text
 ///   → reversal: map each char back to its CP1252 byte, decode as UTF-8
 pub fn fix_potential_double_encoding(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
     // Map each character to its CP1252 byte value
     let mut bytes = Vec::with_capacity(s.len());
     for c in s.chars() {

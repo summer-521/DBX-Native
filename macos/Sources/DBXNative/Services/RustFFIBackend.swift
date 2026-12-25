@@ -13,8 +13,8 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         await engine.disconnect(connectionId: connectionId)
     }
 
-    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?) async throws -> String {
-        try await engine.testConnection(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase))
+    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?, redisSentinelPassword: String?) async throws -> String {
+        try await engine.testConnection(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase, redisSentinelPasswordOverride: redisSentinelPassword))
     }
 
     func listDatabases(connectionId: String) async throws -> [DatabaseNode] {
@@ -416,7 +416,8 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         _ profile: ConnectionProfile,
         password: String,
         sshPassword: String?,
-        sshPassphrase: String?
+        sshPassphrase: String?,
+        redisSentinelPasswordOverride: String? = nil
     ) -> NativeConnectionConfig {
         let nativeSSH: NativeSshTunnelConfig?
         if let ssh = profile.sshTunnel, ssh.enabled, !ssh.host.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -432,9 +433,12 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             nativeSSH = nil
         }
 
-        let sentinelPassword = profile.engine == .redis && profile.redisMode == .sentinel
-            ? KeychainService.loadPassword(account: "\(profile.id)::redis_sentinel")
-            : ""
+        let sentinelPassword: String
+        if profile.engine == .redis && profile.redisMode == .sentinel {
+            sentinelPassword = redisSentinelPasswordOverride ?? KeychainService.loadPassword(account: "\(profile.id)::redis_sentinel")
+        } else {
+            sentinelPassword = ""
+        }
 
         return NativeConnectionConfig(
             id: profile.id,

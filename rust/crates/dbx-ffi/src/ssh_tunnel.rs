@@ -392,10 +392,10 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                             .await
                             {
                                 Ok(Ok(ch)) => ChannelOpenOutcome::Opened(ch),
-                                Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
+                                Ok(Err(russh::Error::ChannelOpenFailure(_))) | Err(_) => {
                                     ChannelOpenOutcome::RefusedByTarget
                                 }
-                                Ok(Err(_)) | Err(_) => ChannelOpenOutcome::TransportError,
+                                Ok(Err(_)) => ChannelOpenOutcome::TransportError,
                             }
                         };
 
@@ -430,21 +430,13 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                                         };
                                         if let Some(new_handle) = reconnected {
                                             let new_arc = Arc::new(new_handle);
-                                            let old_arc = {
+                                            let _old_arc = {
                                                 let mut w = slot.write().await;
                                                 std::mem::replace(&mut *w, Arc::clone(&new_arc))
                                             };
-                                            tokio::spawn(async move {
-                                                let _ = tokio::time::timeout(
-                                                    Duration::from_secs(2),
-                                                    old_arc.disconnect(
-                                                        russh::Disconnect::ByApplication,
-                                                        "reconnected",
-                                                        "",
-                                                    ),
-                                                )
-                                                .await;
-                                            });
+                                            // Do not forcibly disconnect old_arc here: other healthy
+                                            // DB connections multiplexed on it can finish gracefully
+                                            // and drop old_arc once closed.
                                             Some(new_arc)
                                         } else {
                                             None

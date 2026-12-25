@@ -455,9 +455,6 @@ struct RedisWorkspaceView: View {
         .onChange(of: expandedFolders) { _, _ in
             rebuildVisibleTreeRowsFromTrie()
         }
-        .onChange(of: appState.redisPattern) { _, _ in
-            rebuildKeyTreeCache()
-        }
         .onChange(of: appState.redisServerInfoRaw) { _, _ in
             refreshParsedRedisInfo()
         }
@@ -1292,8 +1289,22 @@ struct RedisWorkspaceView: View {
         }
     }
 
+    private func decoderInput(for decoder: RedisValueDecoder) -> String {
+        switch decoder {
+        case .gzip, .zlib, .deflate, .protobuf, .msgpack:
+            if appState.redisValueDetail?.isBinary == true,
+               let rawB64 = appState.redisValueDetail?.rawBase64,
+               !rawB64.isEmpty {
+                return rawB64
+            }
+            return appState.redisValueText
+        case .none, .base64, .url, .unicode, .phpSerialize:
+            return appState.redisValueText
+        }
+    }
+
     private var decodedDisplayResult: Result<String, Error> {
-        selectedDecoder.decode(appState.redisValueText)
+        selectedDecoder.decode(decoderInput(for: selectedDecoder))
     }
 
     private var stringDetailContent: some View {
@@ -1312,7 +1323,7 @@ struct RedisWorkspaceView: View {
                                 selectedDecoder = decoder
                                 if decoder == .none {
                                     autoSelectStringViewerFormat()
-                                } else if case .success(let decoded) = decoder.decode(appState.redisValueText),
+                                } else if case .success(let decoded) = decoder.decode(decoderInput(for: decoder)),
                                           isValidJSONString(decoded) {
                                     stringViewFormat = .json
                                 } else if stringViewFormat != .hex && stringViewFormat != .base64 {
@@ -1726,6 +1737,18 @@ struct RedisWorkspaceView: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.plain)
+                        } else if kind == "stream" {
+                            if let entryID = entry.field, !entryID.isEmpty {
+                                Text(entryID)
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(width: 150, alignment: .leading)
+                            }
+                            Text(entry.value)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
                             Text(entry.value)
                                 .font(.callout.monospaced())

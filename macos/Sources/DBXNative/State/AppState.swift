@@ -1170,12 +1170,19 @@ final class AppState {
     }
 
     func disconnect(profile: ConnectionProfile) async {
+        let txSessionIDs = sqlTabs
+            .filter { $0.connectionID == profile.id && $0.manualTransactionMode && $0.hasOpenTransaction }
+            .map { $0.id.uuidString }
+        for sid in txSessionIDs {
+            await backend.closeTransactionSession(sessionId: sid)
+        }
         await backend.disconnect(connectionId: profile.id)
         connectedIDs.remove(profile.id)
         expandedConnectionIDs.remove(profile.id)
         openedDatabaseKeys = openedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         openedRedisDatabases.removeValue(forKey: profile.id)
         redisDBSnapshots = redisDBSnapshots.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        redisSnapshotOrder.removeAll { $0.hasPrefix("\(profile.id)::") }
         expandedDatabaseKeys = expandedDatabaseKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         expandedSchemaKeys = expandedSchemaKeys.filter { !$0.hasPrefix("\(profile.id)::") }
         expandedCategoryKeys = expandedCategoryKeys.filter { !$0.hasPrefix("\(profile.id)::") }
@@ -1184,6 +1191,7 @@ final class AppState {
         tablesByDatabase = tablesByDatabase.filter { !$0.key.hasPrefix("\(profile.id)::") }
         objectsByDatabase = objectsByDatabase.filter { !$0.key.hasPrefix("\(profile.id)::") }
         columnsByTable = columnsByTable.filter { !$0.key.hasPrefix("\(profile.id)::") }
+        columnsCacheOrder.removeAll { $0.hasPrefix("\(profile.id)::") }
         sqlTabs.removeAll { $0.connectionID == profile.id }
         designerTabs.removeAll { $0.connectionID == profile.id }
         if activeTabIndex == nil {
@@ -1234,7 +1242,8 @@ final class AppState {
         _ profile: ConnectionProfile,
         password: String,
         sshPassword: String = "",
-        sshPassphrase: String = ""
+        sshPassphrase: String = "",
+        redisSentinelPassword: String = ""
     ) async {
         creatingConnectionGroupID = nil
         var keychainFailed = false
@@ -1251,6 +1260,13 @@ final class AppState {
         } else {
             KeychainService.deletePassword(account: "\(profile.id)::ssh")
             KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
+        }
+        if profile.engine == .redis && profile.redisMode == .sentinel {
+            if !KeychainService.savePassword(redisSentinelPassword, account: "\(profile.id)::redis_sentinel") {
+                keychainFailed = true
+            }
+        } else {
+            KeychainService.deletePassword(account: "\(profile.id)::redis_sentinel")
         }
 
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
@@ -1383,6 +1399,16 @@ final class AppState {
     func closeDatabase(connectionID: String, database: String) {
         let dbKey = databaseKey(connectionID: connectionID, database: database)
         let prefix = "\(dbKey)::"
+        let txSessionIDs = sqlTabs
+            .filter { $0.connectionID == connectionID && $0.database == database && $0.manualTransactionMode && $0.hasOpenTransaction }
+            .map { $0.id.uuidString }
+        if !txSessionIDs.isEmpty {
+            Task {
+                for sid in txSessionIDs {
+                    await backend.closeTransactionSession(sessionId: sid)
+                }
+            }
+        }
         openedDatabaseKeys.remove(dbKey)
         expandedDatabaseKeys.remove(dbKey)
         expandedSchemaKeys = expandedSchemaKeys.filter { $0 != dbKey && !$0.hasPrefix(prefix) }
@@ -1391,6 +1417,7 @@ final class AppState {
         tablesByDatabase = tablesByDatabase.filter { $0.key != dbKey && !$0.key.hasPrefix(prefix) }
         objectsByDatabase = objectsByDatabase.filter { $0.key != dbKey && !$0.key.hasPrefix(prefix) }
         columnsByTable = columnsByTable.filter { !$0.key.hasPrefix(prefix) }
+        columnsCacheOrder.removeAll { $0.hasPrefix(prefix) }
 
         sqlTabs.removeAll { $0.connectionID == connectionID && $0.database == database }
         designerTabs.removeAll { $0.connectionID == connectionID && $0.database == database }
@@ -1423,14 +1450,16 @@ final class AppState {
         _ profile: ConnectionProfile,
         password: String,
         sshPassword: String = "",
-        sshPassphrase: String = ""
+        sshPassphrase: String = "",
+        redisSentinelPassword: String? = nil
     ) async -> Result<String, Error> {
         do {
             let msg = try await backend.testConnection(
                 profile: profile,
                 password: password,
                 sshPassword: sshPassword.isEmpty ? nil : sshPassword,
-                sshPassphrase: sshPassphrase.isEmpty ? nil : sshPassphrase
+                sshPassphrase: sshPassphrase.isEmpty ? nil : sshPassphrase,
+                redisSentinelPassword: redisSentinelPassword
             )
             return .success(msg)
         } catch {

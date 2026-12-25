@@ -977,6 +977,12 @@ pub enum PgColType {
     Bytea,
     Json,
     Bool,
+    Text,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
     Point,
     Interval,
     DateRange,
@@ -1075,6 +1081,24 @@ pub fn classify_pg_type(type_name: &str) -> PgColType {
     if upper == "BOOL" {
         return PgColType::Bool;
     }
+    if matches!(upper.as_str(), "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR") {
+        return PgColType::Text;
+    }
+    if upper == "INT8" {
+        return PgColType::Int8;
+    }
+    if upper == "INT4" {
+        return PgColType::Int4;
+    }
+    if upper == "INT2" {
+        return PgColType::Int2;
+    }
+    if upper == "FLOAT8" {
+        return PgColType::Float8;
+    }
+    if upper == "FLOAT4" {
+        return PgColType::Float4;
+    }
     if upper == "POINT" {
         return PgColType::Point;
     }
@@ -1165,6 +1189,36 @@ pub fn pg_value_to_json_classified(row: &impl ValueRow, idx: usize, col_type: Pg
             serde_json::Value::Null
         }
         PgColType::Bool => pg_bool_value_to_json(row, idx),
+        PgColType::Text => match row.try_get::<_, Option<String>>(idx) {
+            Ok(Some(v)) => serde_json::Value::String(v),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
+        PgColType::Int8 => match row.try_get::<_, Option<i64>>(idx) {
+            Ok(Some(v)) => super::safe_i64_to_json(v),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
+        PgColType::Int4 => match row.try_get::<_, Option<i32>>(idx) {
+            Ok(Some(v)) => serde_json::Value::Number(v.into()),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
+        PgColType::Int2 => match row.try_get::<_, Option<i16>>(idx) {
+            Ok(Some(v)) => serde_json::Value::Number(v.into()),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
+        PgColType::Float8 => match row.try_get::<_, Option<f64>>(idx) {
+            Ok(Some(v)) => pg_float_number(v),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
+        PgColType::Float4 => match row.try_get::<_, Option<f32>>(idx) {
+            Ok(Some(v)) => pg_float4_number(v),
+            Ok(None) => serde_json::Value::Null,
+            Err(_) => pg_fallback_value_to_json(row, idx),
+        },
         PgColType::Point => row
             .try_get::<_, PgPoint>(idx)
             .map(|point| serde_json::Value::String(format_pg_point(point)))
@@ -1495,7 +1549,22 @@ fn pg_vector_value_to_json(row: &impl ValueRow, idx: usize) -> serde_json::Value
     serde_json::Value::Null
 }
 
+struct PgNullProbe;
+
+impl<'a> FromSql<'a> for PgNullProbe {
+    fn from_sql(_ty: &Type, _raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self)
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
 fn pg_fallback_value_to_json(row: &impl ValueRow, idx: usize) -> serde_json::Value {
+    if matches!(row.try_get::<_, Option<PgNullProbe>>(idx), Ok(None)) {
+        return serde_json::Value::Null;
+    }
     row.try_get::<_, String>(idx)
         .map(serde_json::Value::String)
         .or_else(|e| pg_system_u32_to_json(row, idx).ok_or(e))
@@ -14495,8 +14564,14 @@ mod tests {
         assert_eq!(classify_pg_type("vector(3)"), PgColType::Vector);
         assert_eq!(classify_pg_type("geometry"), PgColType::Geometry);
         assert_eq!(classify_pg_type("geography"), PgColType::Geometry);
-        assert_eq!(classify_pg_type("int4"), PgColType::Other);
-        assert_eq!(classify_pg_type("varchar"), PgColType::Other);
+        assert_eq!(classify_pg_type("int4"), PgColType::Int4);
+        assert_eq!(classify_pg_type("int8"), PgColType::Int8);
+        assert_eq!(classify_pg_type("int2"), PgColType::Int2);
+        assert_eq!(classify_pg_type("float4"), PgColType::Float4);
+        assert_eq!(classify_pg_type("float8"), PgColType::Float8);
+        assert_eq!(classify_pg_type("varchar"), PgColType::Text);
+        assert_eq!(classify_pg_type("text"), PgColType::Text);
+        assert_eq!(classify_pg_type("custom_enum"), PgColType::Other);
         assert_eq!(classify_pg_type(""), PgColType::Other);
     }
 

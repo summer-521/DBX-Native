@@ -329,7 +329,12 @@ async fn close_pinned_tx_entry(entry: Arc<TxSessionEntry>) {
             }
         }
         PinnedTxConn::PostgreSql { client, .. } => {
-            if client.batch_execute("ROLLBACK").await.is_err() {
+            let rollback_ok = matches!(
+                tokio::time::timeout(Duration::from_secs(5), client.batch_execute("ROLLBACK"))
+                    .await,
+                Ok(Ok(()))
+            );
+            if !rollback_ok {
                 let _ = deadpool_postgres::Object::take(client);
             }
         }
@@ -883,7 +888,7 @@ fn strip_leading_sql_comments<'a>(stmt: &'a str, allow_hash_comment: bool) -> &'
             } else {
                 return "";
             }
-        } else if rest.starts_with("/*") {
+        } else if rest.starts_with("/*") && !(allow_hash_comment && rest.starts_with("/*!")) {
             if let Some(pos) = rest.find("*/") {
                 rest = rest[pos + 2..].trim_start();
             } else {
@@ -1222,7 +1227,11 @@ impl DbxNativeEngine {
                         res.result
                     }
                     Some(Err(e)) => {
-                        let _ = guard.disarm();
+                        if let Some(conn) = guard.disarm() {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(3), conn.disconnect())
+                                    .await;
+                        }
                         return Err(DbxError::Query { message: e });
                     }
                     None => {
@@ -1447,13 +1456,14 @@ impl DbxNativeEngine {
             _tunnel: tunnel,
         });
 
-        let previous = self.pools.write().await.insert(config.id.clone(), entry);
+        let previous = self.pools.write().await.remove(&config.id);
         if let Some(prev) = previous {
             self.cancel_queries_for_connection(&config.id);
             self.close_tx_sessions_for_connection(&config.id).await;
             self.close_pubsub_sessions_for_connection(&config.id).await;
             close_connection_entry(prev).await;
         }
+        self.pools.write().await.insert(config.id.clone(), entry);
         Ok(format!("Connected to {}", config.name))
     }
 
@@ -2895,6 +2905,7 @@ impl DbxNativeEngine {
                 if let Err(e) =
                     mysql_driver::execute_transaction_statement_on_conn(conn, "COMMIT", None).await
                 {
+                    must_discard = true;
                     Err(DbxError::Query {
                         message: format_mysql_tx_error(e),
                     })
@@ -2918,6 +2929,7 @@ impl DbxNativeEngine {
             }
             PinnedTxConn::PostgreSql { client, .. } => {
                 if let Err(e) = client.batch_execute("COMMIT").await {
+                    must_discard = true;
                     Err(DbxError::Query {
                         message: pg_driver::pg_error_to_string_plain(e),
                     })
@@ -4225,6 +4237,10 @@ mod tests {
         assert!(is_write_sql(
             NativeEngineKind::MySql,
             "# comment\nDELETE FROM t".to_string()
+        ));
+        assert!(is_write_sql(
+            NativeEngineKind::MySql,
+            "/*!50000 DROP TABLE users */".to_string()
         ));
         assert!(is_write_sql(
             NativeEngineKind::PostgreSql,
