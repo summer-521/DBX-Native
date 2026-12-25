@@ -209,6 +209,7 @@ enum XLSXCodec {
         </worksheet>
         """
         try flushChunk()
+        try sheetHandle.close()
 
         let stagedZip = fm.temporaryDirectory.appendingPathComponent("dbx-xlsx-out-\(UUID().uuidString).xlsx")
         defer { try? fm.removeItem(at: stagedZip) }
@@ -329,6 +330,13 @@ private final class SharedStringsParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if insideSI && phoneticDepth == 0 && insideT {
             currentItem.append(string)
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if insideSI && phoneticDepth == 0 && insideT,
+           let str = String(data: CDATABlock, encoding: .utf8) {
+            currentItem.append(str)
         }
     }
 
@@ -462,6 +470,13 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if capturingValue && phoneticDepth == 0 {
             buffer.append(string)
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if capturingValue && phoneticDepth == 0,
+           let str = String(data: CDATABlock, encoding: .utf8) {
+            buffer.append(str)
         }
     }
 

@@ -559,15 +559,19 @@ struct RedisWorkspaceView: View {
 
                 Spacer()
 
+                let allVisibleChecked = !filteredKeys.isEmpty && filteredKeys.allSatisfy { checkedKeys.contains($0.id) }
                 Button {
-                    let allVisible = Set(filteredKeys.map(\.id))
-                    if !allVisible.isEmpty && allVisible.isSubset(of: checkedKeys) {
-                        checkedKeys.subtract(allVisible)
+                    if allVisibleChecked {
+                        for item in filteredKeys {
+                            checkedKeys.remove(item.id)
+                        }
                     } else {
-                        checkedKeys.formUnion(allVisible)
+                        for item in filteredKeys {
+                            checkedKeys.insert(item.id)
+                        }
                     }
                 } label: {
-                    Text(!filteredKeys.isEmpty && Set(filteredKeys.map(\.id)).isSubset(of: checkedKeys) ? "取消全选" : "全选")
+                    Text(allVisibleChecked ? "取消全选" : "全选")
                         .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.plain)

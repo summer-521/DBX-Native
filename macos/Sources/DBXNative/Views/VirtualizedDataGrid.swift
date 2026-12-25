@@ -243,17 +243,47 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
         }
 
-        func format(_ date: Date) -> String {
+        @MainActor
+        private static let dateFormatter: DateFormatter = {
             let df = DateFormatter()
             df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd"
+            return df
+        }()
+
+        @MainActor
+        private static let timeFormatter: DateFormatter = {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "HH:mm:ss"
+            return df
+        }()
+
+        @MainActor
+        private static let dateTimeFormatter: DateFormatter = {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            return df
+        }()
+
+        @MainActor
+        private static let parseFormatter: DateFormatter = {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            return df
+        }()
+
+        @MainActor
+        func format(_ date: Date) -> String {
             switch self {
-            case .date: df.dateFormat = "yyyy-MM-dd"
-            case .time: df.dateFormat = "HH:mm:ss"
-            case .dateTime: df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            case .date: return Self.dateFormatter.string(from: date)
+            case .time: return Self.timeFormatter.string(from: date)
+            case .dateTime: return Self.dateTimeFormatter.string(from: date)
             }
-            return df.string(from: date)
         }
 
+        @MainActor
         func parse(_ text: String?) -> Date {
             guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
                 return Date()
@@ -276,8 +306,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     "yyyy-MM-dd"
                 ]
             }
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
+            let df = Self.parseFormatter
             for fmt in formats {
                 df.dateFormat = fmt
                 if let parsed = df.date(from: raw) {
@@ -777,10 +806,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             let isSearchMatch: Bool = {
                 guard !draft, !searchQ.isEmpty else { return false }
                 let text = displayValue ?? "NULL"
-                if parent.searchCaseSensitive {
-                    return text.contains(searchQ)
-                }
-                return text.localizedCaseInsensitiveContains(searchQ)
+                let opts: String.CompareOptions = parent.searchCaseSensitive ? [] : [.caseInsensitive]
+                return text.range(of: searchQ, options: opts) != nil
             }()
 
             if draft {
@@ -796,10 +823,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             if let value = displayValue {
-                // 超长单元格仅渲染前 200 字符并折叠换行，避免 CoreText 排版大段 JSON/文本拖慢滚动
-                if value.count > 200 || value.contains("\n") || value.contains("\r") {
-                    let prefix = value.count > 200 ? String(value.prefix(200)) + "…" : value
+                // 超长单元格仅渲染前 200 字符并折叠换行，避免 O(N) count 扫描和 CoreText 排版大段 JSON/文本拖慢滚动
+                if let cutoff = value.index(value.startIndex, offsetBy: 200, limitedBy: value.endIndex), cutoff < value.endIndex {
+                    let prefix = String(value[..<cutoff]) + "…"
                     textField.stringValue = prefix
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: "")
+                } else if value.utf8.contains(10) || value.utf8.contains(13) {
+                    textField.stringValue = value
                         .replacingOccurrences(of: "\n", with: " ")
                         .replacingOccurrences(of: "\r", with: "")
                 } else {

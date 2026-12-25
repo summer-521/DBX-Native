@@ -1191,8 +1191,11 @@ extension AppState {
                 }
 
                 let upper = trimmed.uppercased()
-                if (upper.contains("DROP ") || upper.contains("CREATE ") || upper.contains("ALTER ") || upper.contains("TRUNCATE ")),
+                if (upper.contains("DROP ") || upper.contains("CREATE ") || upper.contains("ALTER ") || upper.contains("TRUNCATE ") || upper.contains("RENAME ")),
                    let db {
+                    let dbPrefix = "\(databaseKey(connectionID: connID, database: db))::"
+                    columnsByTable = columnsByTable.filter { !$0.key.hasPrefix(dbPrefix) }
+                    columnsCacheOrder.removeAll { $0.hasPrefix(dbPrefix) }
                     if upper.contains("DATABASE") || upper.contains("SCHEMA") {
                         if let dbs = try? await backend.listDatabases(connectionId: connID) {
                             databasesByConnection[connID] = dbs
@@ -1534,9 +1537,10 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            let affected = try await backend.executeSQLTransaction(
-                connectionId: connID,
+            let (affected, inManualTx) = try await executeGridDML(
                 statements: statements,
+                tabID: targetTabID,
+                connectionId: connID,
                 database: db,
                 schema: schema
             )
@@ -1549,10 +1553,12 @@ extension AppState {
             if insertCount > 0 { summaryParts.append("\(insertCount) 条新增") }
             if affected == 0 && updateCount > 0 && insertCount == 0 {
                 statusMessage = "事务已执行，但实际影响 0 行（目标行可能已被修改，或无主键表浮点/JSON 列未精确匹配）"
+            } else if inManualTx {
+                statusMessage = "已在当前手动事务中执行 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行，待提交）"
             } else {
                 statusMessage = "已事务提交 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行）"
             }
-            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if insertCount > 0 && !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
             }
@@ -1560,6 +1566,49 @@ extension AppState {
             errorMessage = formatError(error)
             statusMessage = "提交修改失败（已回滚）"
         }
+    }
+
+    private func executeGridDML(
+        statements: [String],
+        tabID: UUID,
+        connectionId: String,
+        database: String?,
+        schema: String?
+    ) async throws -> (affected: UInt64, inManualTx: Bool) {
+        let inManualTx: Bool = {
+            guard let idx = tabIndex(for: tabID) else { return false }
+            return sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
+        }()
+        if inManualTx {
+            let sessionID = tabID.uuidString
+            var totalAffected: UInt64 = 0
+            for stmt in statements {
+                let res = try await backend.executeSQLInSession(
+                    sessionId: sessionID,
+                    sql: stmt,
+                    queryId: nil,
+                    maxRows: nil
+                )
+                totalAffected += res.affectedRows
+            }
+            return (totalAffected, true)
+        }
+        if statements.count == 1, let single = statements.first {
+            let res = try await backend.executeSQL(
+                connectionId: connectionId,
+                sql: single,
+                database: database,
+                schema: schema
+            )
+            return (res.affectedRows, false)
+        }
+        let affected = try await backend.executeSQLTransaction(
+            connectionId: connectionId,
+            statements: statements,
+            database: database,
+            schema: schema
+        )
+        return (affected, false)
     }
 
     func deleteRow(at rowIdx: Int) async {
@@ -1595,13 +1644,19 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            let delRes = try await backend.executeSQL(connectionId: connID, sql: finalSQL, database: db, schema: schema)
-            if delRes.affectedRows == 0 {
+            let (affected, inManualTx) = try await executeGridDML(
+                statements: [finalSQL],
+                tabID: targetTabID,
+                connectionId: connID,
+                database: db,
+                schema: schema
+            )
+            if affected == 0 {
                 statusMessage = "未匹配到第 #\(rowIdx + 1) 行（影响 0 行，可能已被删除或无主键列值不精确匹配）"
             } else {
-                statusMessage = "已删除第 #\(rowIdx + 1) 行"
+                statusMessage = inManualTx ? "已在当前手动事务中删除第 #\(rowIdx + 1) 行（待提交）" : "已删除第 #\(rowIdx + 1) 行"
             }
-            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
             }
@@ -1657,14 +1712,15 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            _ = try await backend.executeSQLTransaction(
-                connectionId: connID,
+            let (_, inManualTx) = try await executeGridDML(
                 statements: statements,
+                tabID: targetTabID,
+                connectionId: connID,
                 database: db,
                 schema: schema
             )
-            statusMessage = "已事务删除 \(statements.count) 行"
-            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
+            statusMessage = inManualTx ? "已在当前手动事务中删除 \(statements.count) 行（待提交）" : "已事务删除 \(statements.count) 行"
+            await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
             }
@@ -1706,9 +1762,15 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            _ = try await backend.executeSQL(connectionId: connID, sql: sql, database: db, schema: schema)
-            statusMessage = "已插入 1 行新数据"
-            await runCurrentSQL(bypassSafetyCheck: true, targetTabID: targetTabID)
+            let (_, inManualTx) = try await executeGridDML(
+                statements: [sql],
+                tabID: targetTabID,
+                connectionId: connID,
+                database: db,
+                schema: schema
+            )
+            statusMessage = inManualTx ? "已在当前手动事务中插入 1 行新数据（待提交）" : "已插入 1 行新数据"
+            await runCurrentSQL(bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             await fetchCurrentTableRowCount(tabID: targetTabID)
         } catch {
             errorMessage = formatError(error)

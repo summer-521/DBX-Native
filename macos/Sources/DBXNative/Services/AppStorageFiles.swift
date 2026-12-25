@@ -34,7 +34,10 @@ enum AppStorageFiles {
         legacyUserDefaultsKey: String? = nil
     ) -> T? {
         let url = fileURL(for: filename)
-        if let data = try? Data(contentsOf: url),
+        let existingData: Data? = ioQueue.sync {
+            try? Data(contentsOf: url)
+        }
+        if let data = existingData,
            let decoded = try? JSONDecoder().decode(type, from: data)
         {
             return decoded

@@ -50,15 +50,7 @@ struct ContentView: View {
 
             ToolbarItemGroup(placement: .primaryAction) {
                 if appState.activeProfile?.engine.isSQL == true {
-                    Button {
-                        let override = (appState.activeTab?.tableName == nil && editorController.hasSelection) ? editorController.selectedText : nil
-                        Task { await appState.runCurrentSQL(overrideSQL: override) }
-                    } label: {
-                        Label((appState.activeTab?.tableName == nil && editorController.hasSelection) ? "执行选中" : "执行", systemImage: "play.fill")
-                    }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(appState.isBusy || appState.activeTab == nil || appState.activeTab?.tableName != nil)
-                    .help((appState.activeTab?.tableName == nil && editorController.hasSelection) ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
+                    SQLRunToolbarButton(appState: appState, editorController: editorController)
 
                     Button {
                         showExportPopover.toggle()
@@ -314,5 +306,23 @@ struct ContentView: View {
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct SQLRunToolbarButton: View {
+    let appState: AppState
+    let editorController: SQLEditorController
+
+    var body: some View {
+        let isSelectionRun = appState.activeTab?.tableName == nil && editorController.hasSelection
+        Button {
+            let override = isSelectionRun ? editorController.selectedText : nil
+            Task { await appState.runCurrentSQL(overrideSQL: override) }
+        } label: {
+            Label(isSelectionRun ? "执行选中" : "执行", systemImage: "play.fill")
+        }
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(appState.isBusy || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+        .help(isSelectionRun ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
     }
 }
