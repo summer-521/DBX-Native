@@ -14,6 +14,12 @@ struct RedisDBSnapshot {
     var slowlogText: String
 }
 
+struct PendingGridDiscardPrompt {
+    let actionName: String
+    let message: String
+    let onDiscard: @MainActor () async -> Void
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -131,6 +137,7 @@ final class AppState {
     var activeQueryBusyToken: UUID?
     var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
     var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
+    var pendingGridDiscardPrompt: PendingGridDiscardPrompt?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
     var errorMessage: String?
 

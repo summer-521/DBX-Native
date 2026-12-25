@@ -162,6 +162,7 @@ struct RedisWorkspaceView: View {
     // 右侧工作区页签与详情视图状态
     @State private var activeRightTab: RedisDetailTab = .detail
     @State private var selectedDecoder: RedisValueDecoder = .none
+    @State private var cachedDecodedResult: Result<String, Error> = .success("")
     @State private var stringViewFormat: RedisStringViewFormat = .utf8
     @State private var wordWrap: Bool = true
 
@@ -470,9 +471,20 @@ struct RedisWorkspaceView: View {
         .onChange(of: appState.selectedRedisKey?.key) { _, _ in
             selectedDecoder = .none
             autoSelectStringViewerFormat()
+            refreshDecodedDisplayResult()
         }
         .onChange(of: appState.redisValueDetail?.valueText) { _, _ in
             autoSelectStringViewerFormat()
+            refreshDecodedDisplayResult()
+        }
+        .onChange(of: appState.redisValueDetail?.rawBase64) { _, _ in
+            refreshDecodedDisplayResult()
+        }
+        .onChange(of: appState.redisValueText) { _, _ in
+            refreshDecodedDisplayResult()
+        }
+        .onChange(of: selectedDecoder) { _, _ in
+            refreshDecodedDisplayResult()
         }
     }
 
@@ -1306,8 +1318,16 @@ struct RedisWorkspaceView: View {
         }
     }
 
+    private func refreshDecodedDisplayResult() {
+        if selectedDecoder == .none {
+            cachedDecodedResult = .success(appState.redisValueText)
+        } else {
+            cachedDecodedResult = selectedDecoder.decode(decoderInput(for: selectedDecoder))
+        }
+    }
+
     private var decodedDisplayResult: Result<String, Error> {
-        selectedDecoder.decode(decoderInput(for: selectedDecoder))
+        selectedDecoder == .none ? .success(appState.redisValueText) : cachedDecodedResult
     }
 
     private var stringDetailContent: some View {
@@ -1324,9 +1344,10 @@ struct RedisWorkspaceView: View {
                             let isSelected = selectedDecoder == decoder
                             Button {
                                 selectedDecoder = decoder
+                                refreshDecodedDisplayResult()
                                 if decoder == .none {
                                     autoSelectStringViewerFormat()
-                                } else if case .success(let decoded) = decoder.decode(decoderInput(for: decoder)),
+                                } else if case .success(let decoded) = cachedDecodedResult,
                                           isValidJSONString(decoded) {
                                     stringViewFormat = .json
                                 } else if stringViewFormat != .hex && stringViewFormat != .base64 {

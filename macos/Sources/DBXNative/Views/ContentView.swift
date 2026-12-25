@@ -224,6 +224,25 @@ struct ContentView: View {
                 Text("首次连接 SSH 主机 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）。\nSHA-256 指纹：\(prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
             }
         }
+        .alert(
+            "存在未保存的表格修改",
+            isPresented: Binding(
+                get: { appState.pendingGridDiscardPrompt != nil },
+                set: { if !$0 { appState.pendingGridDiscardPrompt = nil } }
+            ),
+            presenting: appState.pendingGridDiscardPrompt
+        ) { prompt in
+            Button("取消", role: .cancel) {
+                appState.pendingGridDiscardPrompt = nil
+            }
+            Button("放弃修改并\(prompt.actionName)", role: .destructive) {
+                let action = prompt.onDiscard
+                appState.pendingGridDiscardPrompt = nil
+                Task { await action() }
+            }
+        } message: { prompt in
+            Text(prompt.message)
+        }
     }
 
     // MARK: - 主工作区

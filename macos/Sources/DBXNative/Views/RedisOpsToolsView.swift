@@ -677,7 +677,15 @@ struct RedisAdvancedTypesView: View {
                         TextField("纬度", text: $geoLat).textFieldStyle(.roundedBorder).frame(width: 85)
                         TextField("成员名", text: $geoMember).textFieldStyle(.roundedBorder).frame(width: 110)
                         Button("GEOADD") {
-                            Task { await runRaw("GEOADD \(escapeRedisArg(geoKey)) \(geoLng) \(geoLat) \(escapeRedisArg(geoMember))", isWrite: true) }
+                            let lngStr = geoLng.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let latStr = geoLat.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard let lng = Double(lngStr), let lat = Double(latStr),
+                                  lng >= -180 && lng <= 180 && lat >= -85.05112878 && lat <= 85.05112878
+                            else {
+                                errorText = "请输入有效的经度（-180 ~ 180）和纬度（-85.05 ~ 85.05）。"
+                                return
+                            }
+                            Task { await runRaw("GEOADD \(escapeRedisArg(geoKey)) \(lng) \(lat) \(escapeRedisArg(geoMember))", isWrite: true) }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(geoKey.isEmpty || geoMember.isEmpty)
@@ -702,12 +710,21 @@ struct RedisAdvancedTypesView: View {
                         .labelsHidden()
                         .frame(width: 58)
                         Button("SETBIT") {
-                            Task { await runRaw("SETBIT \(escapeRedisArg(bitmapKey)) \(bitmapOffset) \(bitmapValue)", isWrite: true) }
+                            guard let offset = Int(bitmapOffset.trimmingCharacters(in: .whitespacesAndNewlines)), offset >= 0 else {
+                                errorText = "偏移量 Offset 必须为非负整数。"
+                                return
+                            }
+                            let bit = bitmapValue == "1" ? "1" : "0"
+                            Task { await runRaw("SETBIT \(escapeRedisArg(bitmapKey)) \(offset) \(bit)", isWrite: true) }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(bitmapKey.isEmpty)
                         Button("GETBIT") {
-                            Task { await runRaw("GETBIT \(escapeRedisArg(bitmapKey)) \(bitmapOffset)") }
+                            guard let offset = Int(bitmapOffset.trimmingCharacters(in: .whitespacesAndNewlines)), offset >= 0 else {
+                                errorText = "偏移量 Offset 必须为非负整数。"
+                                return
+                            }
+                            Task { await runRaw("GETBIT \(escapeRedisArg(bitmapKey)) \(offset)") }
                         }
                         .buttonStyle(.bordered)
                         .disabled(bitmapKey.isEmpty)

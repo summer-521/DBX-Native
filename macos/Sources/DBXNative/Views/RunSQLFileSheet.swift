@@ -340,6 +340,23 @@ struct RunSQLFileSheet: View {
                 }
 
                 var stmtIndex = 0
+                var localExecuted = 0
+                var localSucceeded = 0
+                var localFailed = 0
+                var lastUISync = Date()
+                let maxErrorLogs = 500
+
+                func syncProgressToUI(force: Bool) {
+                    let now = Date()
+                    guard force || now.timeIntervalSince(lastUISync) >= 0.05 else { return }
+                    lastUISync = now
+                    executedCount = localExecuted
+                    succeededCount = localSucceeded
+                    failedCount = localFailed
+                    bytesRead = reader.bytesRead
+                    elapsedSeconds = now.timeIntervalSince(startTime)
+                }
+
                 while let stmt = try reader.nextStatement() {
                     if Task.isCancelled || wasCancelled {
                         throw CancellationError()
@@ -366,24 +383,26 @@ struct RunSQLFileSheet: View {
                                 maxRows: 100
                             )
                         }
-                        executedCount += 1
-                        succeededCount += 1
+                        localExecuted += 1
+                        localSucceeded += 1
                     } catch {
                         if Task.isCancelled || wasCancelled {
                             throw CancellationError()
                         }
-                        executedCount += 1
-                        failedCount += 1
-                        let preview = stmt
-                            .replacingOccurrences(of: "\n", with: " ")
-                            .prefix(120)
-                        errorLogs.append(
-                            SQLFileErrorLogItem(
-                                statementIndex: stmtIndex,
-                                sqlPreview: String(preview),
-                                message: error.localizedDescription
+                        localExecuted += 1
+                        localFailed += 1
+                        if errorLogs.count < maxErrorLogs {
+                            let preview = stmt
+                                .replacingOccurrences(of: "\n", with: " ")
+                                .prefix(120)
+                            errorLogs.append(
+                                SQLFileErrorLogItem(
+                                    statementIndex: stmtIndex,
+                                    sqlPreview: String(preview),
+                                    message: error.localizedDescription
+                                )
                             )
-                        )
+                        }
                         if !shouldContinue {
                             if let sid = txSessionID {
                                 await appState.backend.closeTransactionSession(sessionId: sid)
@@ -391,15 +410,15 @@ struct RunSQLFileSheet: View {
                                 activeTxSessionID = nil
                             }
                             statusBanner = "在第 \(stmtIndex) 条语句处失败并停止"
-                            bytesRead = reader.bytesRead
-                            elapsedSeconds = Date().timeIntervalSince(startTime)
+                            syncProgressToUI(force: true)
                             return
                         }
                     }
 
-                    bytesRead = reader.bytesRead
-                    elapsedSeconds = Date().timeIntervalSince(startTime)
+                    syncProgressToUI(force: false)
                 }
+
+                syncProgressToUI(force: true)
 
                 if let sid = txSessionID {
                     try await appState.backend.commitTransactionSession(

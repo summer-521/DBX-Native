@@ -1894,11 +1894,13 @@ impl DbxNativeEngine {
                      JOIN pg_namespace n ON n.oid = p.pronamespace \
                      WHERE n.nspname = $1 \
                      ORDER BY p.proname";
-                let triggers_sql = "SELECT trigger_name::text, \
-                     (action_timing::text || ' ' || event_manipulation::text || ' ON ' || event_object_table::text)::text \
-                     FROM information_schema.triggers \
-                     WHERE trigger_schema = $1 \
-                     ORDER BY trigger_name";
+                let triggers_sql = "SELECT t.tgname::text, \
+                     ('ON ' || c.relname::text)::text \
+                     FROM pg_trigger t \
+                     JOIN pg_class c ON c.oid = t.tgrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND NOT t.tgisinternal \
+                     ORDER BY t.tgname, c.relname";
 
                 let (tables_res, procs_res, triggers_res) = tokio::join!(
                     async { client.query(tables_sql, &[&target_schema]).await },

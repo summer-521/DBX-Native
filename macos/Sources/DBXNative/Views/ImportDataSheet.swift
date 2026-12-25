@@ -180,6 +180,7 @@ struct ImportDataSheet: View {
     @State private var headerRowText: String = "1"
     @State private var dataStartRowText: String = "2"
     @State private var dataEndRowText: String = ""
+    @State private var reparseDebounceTask: Task<Void, Never>? = nil
 
     // Step 5: 字段映射
     @State private var targetColumns: [ColumnMetadata] = []
@@ -528,7 +529,7 @@ struct ImportDataSheet: View {
                             TextField(",", text: $customDelimiter)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 60)
-                                .onChange(of: customDelimiter) { _, _ in reparseCurrentSource() }
+                                .onChange(of: customDelimiter) { _, _ in scheduleDebouncedReparse() }
                         }
                     }
                 }
@@ -558,6 +559,15 @@ struct ImportDataSheet: View {
         .padding(24)
     }
 
+    private func scheduleDebouncedReparse() {
+        reparseDebounceTask?.cancel()
+        reparseDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            reparseCurrentSource()
+        }
+    }
+
     // MARK: - 第 4 步：附加选项与数据预览
 
     private var stepOptionsView: some View {
@@ -577,7 +587,7 @@ struct ImportDataSheet: View {
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 72)
                             .disabled(!hasHeaderRow)
-                            .onChange(of: headerRowText) { _, _ in reparseCurrentSource() }
+                            .onChange(of: headerRowText) { _, _ in scheduleDebouncedReparse() }
                     }
                 }
 
@@ -587,13 +597,13 @@ struct ImportDataSheet: View {
                     TextField(sourceFormat == .json ? "1" : "2", text: $dataStartRowText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 72)
-                        .onChange(of: dataStartRowText) { _, _ in reparseCurrentSource() }
+                        .onChange(of: dataStartRowText) { _, _ in scheduleDebouncedReparse() }
                     Text("~ 行")
                         .foregroundStyle(.secondary)
                     TextField("文件结束", text: $dataEndRowText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 100)
-                        .onChange(of: dataEndRowText) { _, _ in reparseCurrentSource() }
+                        .onChange(of: dataEndRowText) { _, _ in scheduleDebouncedReparse() }
                 }
             }
 

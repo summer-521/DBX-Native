@@ -6,6 +6,7 @@ struct InsertRowSheet: View {
     @Bindable var appState: AppState
 
     @State private var fieldValues: [String: String] = [:]
+    @State private var nullColumns: Set<String> = []
 
     private var canPrefillFromSelectedRow: Bool {
         guard let result = appState.queryResult,
@@ -25,6 +26,7 @@ struct InsertRowSheet: View {
             uniquingKeysWith: { first, _ in first }
         )
         var nextValues: [String: String] = [:]
+        var nextNulls: Set<String> = []
         for (colIdx, colName) in result.columns.enumerated() where colName != "__dbx_ctid" {
             if metaByName[colName]?.isAutoIncrement == true {
                 continue
@@ -38,9 +40,12 @@ struct InsertRowSheet: View {
             }
             if let value {
                 nextValues[colName] = value
+            } else if metaByName[colName]?.isNullable == true {
+                nextNulls.insert(colName)
             }
         }
         fieldValues = nextValues
+        nullColumns = nextNulls
     }
 
     var body: some View {
@@ -68,6 +73,7 @@ struct InsertRowSheet: View {
             } else {
                 Form {
                     ForEach(appState.columns) { col in
+                        let isMarkedNull = nullColumns.contains(col.name)
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
@@ -86,14 +92,36 @@ struct InsertRowSheet: View {
                             .frame(width: 170, alignment: .leading)
 
                             TextField(
-                                col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空则为 NULL" : "请输入"),
+                                isMarkedNull ? "NULL" : (col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空将使用默认值" : "请输入")),
                                 text: Binding(
-                                    get: { fieldValues[col.name] ?? "" },
-                                    set: { fieldValues[col.name] = $0 }
+                                    get: { isMarkedNull ? "" : (fieldValues[col.name] ?? "") },
+                                    set: { newVal in
+                                        nullColumns.remove(col.name)
+                                        fieldValues[col.name] = newVal
+                                    }
                                 )
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.callout.monospaced())
+                            .disabled(isMarkedNull)
+
+                            if col.isNullable {
+                                Toggle("NULL", isOn: Binding(
+                                    get: { isMarkedNull },
+                                    set: { on in
+                                        if on {
+                                            nullColumns.insert(col.name)
+                                            fieldValues.removeValue(forKey: col.name)
+                                        } else {
+                                            nullColumns.remove(col.name)
+                                        }
+                                    }
+                                ))
+                                .toggleStyle(.button)
+                                .controlSize(.small)
+                                .font(.caption.monospaced())
+                                .help("显式插入 SQL NULL")
+                            }
                         }
                     }
                 }
@@ -103,7 +131,7 @@ struct InsertRowSheet: View {
             Divider()
 
             HStack {
-                Text("留空的字段将跳过（使用数据库默认值或 NULL）")
+                Text("留空跳过（用默认值）；勾选 NULL 显式插入 NULL")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -111,7 +139,7 @@ struct InsertRowSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("插入数据") {
                     Task {
-                        await appState.insertRow(values: fieldValues)
+                        await appState.insertRow(values: fieldValues, nullColumns: nullColumns)
                         dismiss()
                     }
                 }
@@ -120,6 +148,6 @@ struct InsertRowSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 540, height: 480)
+        .frame(width: 580, height: 480)
     }
 }

@@ -71,8 +71,46 @@ extension AppState {
         }
     }
 
-    func closeTab(_ tabID: UUID) {
+    func guardPendingGridChanges(
+        tabID: UUID? = nil,
+        actionName: String,
+        proceed: @escaping @MainActor () async -> Void
+    ) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty)
+        else {
+            Task { await proceed() }
+            return
+        }
+        let editCount = sqlTabs[idx].pendingEdits.count
+        let insertCount = sqlTabs[idx].pendingInserts.count
+        var parts: [String] = []
+        if editCount > 0 { parts.append("\(editCount) 处单元格修改") }
+        if insertCount > 0 { parts.append("\(insertCount) 条待插入行") }
+        let targetID = sqlTabs[idx].id
+        pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+            actionName: actionName,
+            message: "当前标签页有 \(parts.joined(separator: "、")) 尚未保存，\(actionName)将会丢弃这些修改，确认继续吗？",
+            onDiscard: { [weak self] in
+                guard let self else { return }
+                if let currentIdx = self.tabIndex(for: targetID) {
+                    self.sqlTabs[currentIdx].pendingEdits = [:]
+                    self.sqlTabs[currentIdx].pendingInserts = []
+                }
+                await proceed()
+            }
+        )
+    }
+
+    func closeTab(_ tabID: UUID, forceDiscard: Bool = false) {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        if !forceDiscard && (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
+            guardPendingGridChanges(tabID: tabID, actionName: "关闭标签页") { [weak self] in
+                self?.closeTab(tabID, forceDiscard: true)
+            }
+            return
+        }
         let hadTx = sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode
         sqlTabs.remove(at: idx)
         if hadTx {
@@ -261,6 +299,13 @@ extension AppState {
 
     func toggleSort(column: String) async {
         guard let idx = activeTabIndex, sqlTabs[idx].tableName != nil else { return }
+        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "切换排序") { [weak self] in
+                await self?.toggleSort(column: column)
+            }
+            return
+        }
         if sqlTabs[idx].sortColumn == column {
             if sqlTabs[idx].sortAscending {
                 sqlTabs[idx].sortAscending = false
@@ -277,23 +322,52 @@ extension AppState {
     }
 
     func refreshCurrentTableData() async {
+        if let idx = activeTabIndex,
+           (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "刷新数据") { [weak self] in
+                await self?.rebuildTableSQLAndRun()
+            }
+            return
+        }
         await rebuildTableSQLAndRun()
     }
 
     func nextPage() async {
         guard let idx = activeTabIndex else { return }
+        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "翻到下一页") { [weak self] in
+                await self?.nextPage()
+            }
+            return
+        }
         sqlTabs[idx].pageIndex += 1
         await rebuildTableSQLAndRun()
     }
 
     func prevPage() async {
         guard let idx = activeTabIndex, sqlTabs[idx].pageIndex > 0 else { return }
+        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "翻到上一页") { [weak self] in
+                await self?.prevPage()
+            }
+            return
+        }
         sqlTabs[idx].pageIndex -= 1
         await rebuildTableSQLAndRun()
     }
 
     func setPageSize(_ size: Int) async {
         guard let idx = activeTabIndex else { return }
+        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "调整分页大小") { [weak self] in
+                await self?.setPageSize(size)
+            }
+            return
+        }
         sqlTabs[idx].pageSize = size
         sqlTabs[idx].pageIndex = 0
         await rebuildTableSQLAndRun()
@@ -301,6 +375,13 @@ extension AppState {
 
     func applyTableFilter(_ whereExpr: String) async {
         guard let idx = activeTabIndex else { return }
+        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "应用筛选条件") { [weak self] in
+                await self?.applyTableFilter(whereExpr)
+            }
+            return
+        }
         sqlTabs[idx].filterWhere = whereExpr
         sqlTabs[idx].pageIndex = 0
         await rebuildTableSQLAndRun()
@@ -474,11 +555,18 @@ extension AppState {
         persistSessionTabs()
     }
 
-    func selectResultSet(index: Int) {
+    func selectResultSet(index: Int, forceDiscard: Bool = false) {
         guard let idx = activeTabIndex,
               index >= 0,
               index < sqlTabs[idx].resultSets.count
         else { return }
+        if !forceDiscard && (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "切换结果集") { [weak self] in
+                self?.selectResultSet(index: index, forceDiscard: true)
+            }
+            return
+        }
         sqlTabs[idx].showingMessages = false
         sqlTabs[idx].activeResultIndex = index
         let selected = sqlTabs[idx].resultSets[index]
@@ -1484,6 +1572,22 @@ extension AppState {
         var updateCount = 0
         var insertCount = 0
 
+        let colMetaByName = Dictionary(
+            tableColumns.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        func sqlLiteralForCell(_ value: String?, columnName: String) -> String {
+            guard let val = value else { return "NULL" }
+            if val.isEmpty,
+               let meta = colMetaByName[columnName.lowercased()],
+               meta.isNullable,
+               isNonTextSQLDataType(meta.dataType) {
+                return "NULL"
+            }
+            return sqlLiteral(val, isPG: isPG)
+        }
+
         for (rowIdx, coords) in editsByRow.sorted(by: { $0.key < $1.key }) {
             guard rowIdx < result.rows.count else { continue }
             let row = result.rows[rowIdx]
@@ -1494,7 +1598,7 @@ extension AppState {
                 guard rawCol != "__dbx_ctid" else { return nil }
                 let colName = quoteIdent(rawCol, isPG: isPG)
                 let newVal = edits[coord] ?? nil
-                return "\(colName) = \(sqlLiteral(newVal, isPG: isPG))"
+                return "\(colName) = \(sqlLiteralForCell(newVal, columnName: rawCol))"
             }
             guard !setClauses.isEmpty else { continue }
 
@@ -1514,7 +1618,7 @@ extension AppState {
             for (colIdx, rawCol) in result.columns.enumerated() where rawCol != "__dbx_ctid" {
                 guard colIdx < draftRow.count, let val = draftRow[colIdx] else { continue }
                 colIdents.append(quoteIdent(rawCol, isPG: isPG))
-                valLiterals.append(sqlLiteral(val, isPG: isPG))
+                valLiterals.append(sqlLiteralForCell(val, columnName: rawCol))
             }
             if colIdents.isEmpty {
                 statements.append(
@@ -1730,7 +1834,20 @@ extension AppState {
         }
     }
 
-    func insertRow(values: [String: String]) async {
+    private func isNonTextSQLDataType(_ rawType: String) -> Bool {
+        let lower = rawType.lowercased()
+        let nonTextTokens = [
+            "int", "serial", "numeric", "decimal", "float", "double", "real", "money",
+            "bool", "bit", "uuid", "date", "time", "year", "interval",
+            "json", "bytea", "blob", "binary", "inet", "cidr", "macaddr", "point", "geometry", "geography", "vector"
+        ]
+        if lower.contains("char") || lower.contains("text") || lower.contains("enum") || lower.contains("set") || lower.contains("clob") {
+            return false
+        }
+        return nonTextTokens.contains { lower.contains($0) }
+    }
+
+    func insertRow(values: [String: String], nullColumns: Set<String> = []) async {
         guard let idx = activeTabIndex,
               let db = sqlTabs[idx].database,
               let table = sqlTabs[idx].tableName
@@ -1744,15 +1861,18 @@ extension AppState {
         let nonEmpty = values.filter { !$0.value.isEmpty }
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
 
+        let orderedCols = sqlTabs[idx].columns.map(\.name).filter { nonEmpty[$0] != nil || nullColumns.contains($0) }
         let sql: String
-        if nonEmpty.isEmpty {
+        if orderedCols.isEmpty {
             sql = isPG ? "INSERT INTO \(target) DEFAULT VALUES;" : "INSERT INTO \(target) () VALUES ();"
         } else {
-            let orderedCols = sqlTabs[idx].columns.map(\.name).filter { nonEmpty[$0] != nil }
             let colList = orderedCols.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
             let valList = orderedCols.map { colName -> String in
+                if nullColumns.contains(colName) {
+                    return "NULL"
+                }
                 let raw = nonEmpty[colName] ?? ""
-                return raw.uppercased() == "NULL" ? "NULL" : sqlLiteral(raw, isPG: isPG)
+                return sqlLiteral(raw, isPG: isPG)
             }.joined(separator: ", ")
             sql = "INSERT INTO \(target) (\(colList)) VALUES (\(valList));"
         }
