@@ -368,11 +368,19 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                     let fwd_cfg = Arc::clone(&cfg);
                     let mut child_shutdown = shutdown_rx.clone();
                     join_set.spawn(async move {
+                        enum ChannelOpenOutcome {
+                            Opened(russh::Channel<client::Msg>),
+                            /// 目标数据库拒绝建连或不可达，但 SSH 会话本身仍健康，不应重连踢断其他流
+                            RefusedByTarget,
+                            /// SSH 传输层断开或建连超时，需要触发会话重连
+                            TransportError,
+                        }
+
                         let open_channel = |sess: Arc<client::Handle<VerifyingSshHandler>>,
                                             host: String,
                                             port: u16,
                                             peer: std::net::SocketAddr| async move {
-                            tokio::time::timeout(
+                            match tokio::time::timeout(
                                 Duration::from_secs(10),
                                 sess.channel_open_direct_tcpip(
                                     host,
@@ -382,24 +390,30 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                                 ),
                             )
                             .await
-                            .ok()
-                            .and_then(|r| r.ok())
+                            {
+                                Ok(Ok(ch)) => ChannelOpenOutcome::Opened(ch),
+                                Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
+                                    ChannelOpenOutcome::RefusedByTarget
+                                }
+                                Ok(Err(_)) | Err(_) => ChannelOpenOutcome::TransportError,
+                            }
                         };
 
                         let first_sess = Arc::clone(&*slot.read().await);
                         let first_try = tokio::select! {
                             _ = wait_for_shutdown(&mut child_shutdown) => return,
-                            ch = open_channel(
+                            outcome = open_channel(
                                 Arc::clone(&first_sess),
                                 fwd_cfg.target_host.clone(),
                                 fwd_cfg.target_port,
                                 peer_addr,
-                            ) => ch,
+                            ) => outcome,
                         };
 
                         let channel = match first_try {
-                            Some(ch) => ch,
-                            None => {
+                            ChannelOpenOutcome::Opened(ch) => ch,
+                            ChannelOpenOutcome::RefusedByTarget => return,
+                            ChannelOpenOutcome::TransportError => {
                                 // SSH 会话可能因网络切换/系统休眠断开：串行重连并重试一次
                                 let refreshed_sess = {
                                     let _guard = tokio::select! {
@@ -442,16 +456,17 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                                 };
                                 let retry = tokio::select! {
                                     _ = wait_for_shutdown(&mut child_shutdown) => return,
-                                    ch = open_channel(
+                                    outcome = open_channel(
                                         new_sess,
                                         fwd_cfg.target_host.clone(),
                                         fwd_cfg.target_port,
                                         peer_addr,
-                                    ) => ch,
+                                    ) => outcome,
                                 };
                                 match retry {
-                                    Some(ch) => ch,
-                                    None => return,
+                                    ChannelOpenOutcome::Opened(ch) => ch,
+                                    ChannelOpenOutcome::RefusedByTarget
+                                    | ChannelOpenOutcome::TransportError => return,
                                 }
                             }
                         };

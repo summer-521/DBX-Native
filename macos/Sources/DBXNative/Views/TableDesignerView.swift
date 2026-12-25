@@ -1710,7 +1710,7 @@ private struct AlignedMenuDropdown: View {
         }
         let point = contentView.convert(locationInWindow, from: nil)
 
-        withExtendedLifetime(coordinator) {
+        _ = withExtendedLifetime(coordinator) {
             menu.popUp(positioning: selectedMenuItem, at: point, in: contentView)
         }
     }

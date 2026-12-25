@@ -113,7 +113,15 @@ enum SQLParameterExtractor {
 
     private static func matchDollarQuoteTag(in sql: String, from start: String.Index) -> String? {
         guard start < sql.endIndex, sql[start] == "$" else { return nil }
-        var j = sql.index(after: start)
+        let firstCharIdx = sql.index(after: start)
+        guard firstCharIdx < sql.endIndex else { return nil }
+        let firstChar = sql[firstCharIdx]
+        if firstChar == "$" {
+            return "$$"
+        }
+        // PostgreSQL dollar-quote tag 首字符只能是字母或下划线，不能以数字开头（避免把 $1$ 等误判）
+        guard firstChar.isLetter || firstChar == "_" else { return nil }
+        var j = sql.index(after: firstCharIdx)
         while j < sql.endIndex {
             let c = sql[j]
             if c == "$" {

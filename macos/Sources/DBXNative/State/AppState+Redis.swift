@@ -15,15 +15,18 @@ extension AppState {
               engine(for: connID) == .redis
         else { return }
         let key = databaseKey(connectionID: connID, database: db)
-        redisDBSnapshots[key] = RedisDBSnapshot(
-            keys: redisKeys,
-            nextCursor: redisNextCursor,
-            pattern: redisPattern,
-            selectedKey: selectedRedisKey,
-            valueDetail: redisValueDetail,
-            valueText: redisValueText,
-            ttlInput: redisTTLInput,
-            slowlogText: redisSlowlogText
+        cacheRedisDBSnapshot(
+            RedisDBSnapshot(
+                keys: redisKeys,
+                nextCursor: redisNextCursor,
+                pattern: redisPattern,
+                selectedKey: selectedRedisKey,
+                valueDetail: redisValueDetail,
+                valueText: redisValueText,
+                ttlInput: redisTTLInput,
+                slowlogText: redisSlowlogText
+            ),
+            forKey: key
         )
     }
 

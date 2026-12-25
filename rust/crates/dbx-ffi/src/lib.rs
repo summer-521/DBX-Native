@@ -3786,19 +3786,21 @@ impl DbxNativeEngine {
         let skip_safety = is_allowed_redis_ops_command(&command);
 
         match &entry.pool {
-            ActivePool::Redis(RedisActivePool::Direct(direct_pool)) => {
-                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_execute_command").await?;
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
                 let first_token = command
                     .split_whitespace()
                     .next()
                     .map(|s| s.to_ascii_uppercase())
                     .unwrap_or_default();
+                if first_token == "SELECT" {
+                    return Err(DbxError::Unsupported {
+                        message: "Redis 控制台不支持直接执行 SELECT（避免污染并发共享连接），请通过左侧数据库列表切换当前库。".into(),
+                    });
+                }
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_execute_command").await?;
                 let res = redis_driver::execute_console_command(&mut conn, db_index, &command, skip_safety)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?;
-                if first_token == "SELECT" {
-                    direct_pool.conns.write().await.remove(&db_index);
-                }
                 let rendered = match res.value {
                     serde_json::Value::String(s) => s,
                     other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),

@@ -42,6 +42,8 @@ final class AppState {
     @ObservationIgnored private var cachedCompletionItems: [SQLCompletionItem] = []
     @ObservationIgnored private var cachedContextColsKey: String = ""
     @ObservationIgnored private var cachedContextCols: [String: [ColumnMetadata]] = [:]
+    @ObservationIgnored private var columnsCacheOrder: [String] = []
+    @ObservationIgnored private var redisSnapshotOrder: [String] = []
 
     var sidebarFilter: String = ""
     var databasesByConnection: [String: [DatabaseNode]] = [:] {
@@ -53,15 +55,7 @@ final class AppState {
         didSet { metadataCacheVersion &+= 1 }
     }
     var columnsByTable: [String: [ColumnMetadata]] = [:] {
-        didSet {
-            metadataCacheVersion &+= 1
-            if columnsByTable.count > 300 {
-                let excess = columnsByTable.count - 240
-                for key in columnsByTable.keys.prefix(excess) {
-                    columnsByTable.removeValue(forKey: key)
-                }
-            }
-        }
+        didSet { metadataCacheVersion &+= 1 }
     }
     var expandedConnectionIDs: Set<String> = []
     var openedDatabaseKeys: Set<String> = []
@@ -117,16 +111,7 @@ final class AppState {
     var redisCLIHistory: [String] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
-    var redisDBSnapshots: [String: RedisDBSnapshot] = [:] {
-        didSet {
-            if redisDBSnapshots.count > 12 {
-                let excess = redisDBSnapshots.count - 10
-                for key in redisDBSnapshots.keys.prefix(excess) {
-                    redisDBSnapshots.removeValue(forKey: key)
-                }
-            }
-        }
-    }
+    var redisDBSnapshots: [String: RedisDBSnapshot] = [:]
     var redisSlowlogText: String = ""
     var redisServerInfoRaw: String = ""
 
@@ -710,6 +695,54 @@ final class AppState {
         }
     }
 
+    /// 按 LRU 顺序写入表列元数据缓存（单次赋值，避免在 didSet 中循环触发 @Observable 通知）
+    func cacheTableColumns(_ cols: [ColumnMetadata], forKey key: String) {
+        var next = columnsByTable
+        next[key] = cols
+        columnsCacheOrder.removeAll { $0 == key }
+        columnsCacheOrder.append(key)
+        if next.count > 300 {
+            let targetCount = 240
+            while next.count > targetCount, !columnsCacheOrder.isEmpty {
+                let oldest = columnsCacheOrder.removeFirst()
+                if oldest != key {
+                    next.removeValue(forKey: oldest)
+                }
+            }
+            if next.count > targetCount {
+                let excess = next.count - targetCount
+                for k in next.keys.filter({ $0 != key }).prefix(excess) {
+                    next.removeValue(forKey: k)
+                }
+            }
+        }
+        columnsByTable = next
+    }
+
+    /// 按 LRU 顺序写入 Redis DB 快照缓存（单次赋值，避免在 didSet 中循环触发 @Observable 通知）
+    func cacheRedisDBSnapshot(_ snapshot: RedisDBSnapshot, forKey key: String) {
+        var next = redisDBSnapshots
+        next[key] = snapshot
+        redisSnapshotOrder.removeAll { $0 == key }
+        redisSnapshotOrder.append(key)
+        if next.count > 12 {
+            let targetCount = 10
+            while next.count > targetCount, !redisSnapshotOrder.isEmpty {
+                let oldest = redisSnapshotOrder.removeFirst()
+                if oldest != key {
+                    next.removeValue(forKey: oldest)
+                }
+            }
+            if next.count > targetCount {
+                let excess = next.count - targetCount
+                for k in next.keys.filter({ $0 != key }).prefix(excess) {
+                    next.removeValue(forKey: k)
+                }
+            }
+        }
+        redisDBSnapshots = next
+    }
+
     func tableCacheKey(connectionID: String, database: String, schema: String?, table: String) -> String {
         "\(objectCacheKey(connectionID: connectionID, database: database, schema: schema))::\(table.lowercased())"
     }
@@ -818,7 +851,7 @@ final class AppState {
         let targetTableName = matchingObj?.name ?? trimmed
         if let cols = try? await backend.getColumns(connectionId: connID, database: db, schema: schema, table: targetTableName),
            !cols.isEmpty {
-            columnsByTable[tableCacheKey(connectionID: connID, database: db, schema: schema, table: targetTableName)] = cols
+            cacheTableColumns(cols, forKey: tableCacheKey(connectionID: connID, database: db, schema: schema, table: targetTableName))
         }
     }
 

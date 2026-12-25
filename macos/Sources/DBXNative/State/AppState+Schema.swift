@@ -789,7 +789,7 @@ extension AppState {
             return cached
         }
         if let loaded = try? await backend.getColumns(connectionId: connectionID, database: database, schema: schema, table: tableName) {
-            columnsByTable[key] = loaded
+            cacheTableColumns(loaded, forKey: key)
             return loaded
         }
         return []

@@ -64,7 +64,7 @@ extension AppState {
                 if let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) {
                     sqlTabs[idx].columns = loaded
                 }
-                columnsByTable[tableCacheKey(connectionID: tab.connectionID, database: db, schema: tab.schema, table: table)] = loaded
+                cacheTableColumns(loaded, forKey: tableCacheKey(connectionID: tab.connectionID, database: db, schema: tab.schema, table: table))
             } catch {
                 errorMessage = formatError(error)
             }
@@ -170,7 +170,7 @@ extension AppState {
                     sqlTabs[idx].sqlText = "SELECT ctid::text AS \"__dbx_ctid\", *\nFROM \(target)\nLIMIT \(defaultPageSize);"
                 }
             }
-            columnsByTable[tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName)] = loadedCols
+            cacheTableColumns(loadedCols, forKey: tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName))
         } catch {
             errorMessage = formatError(error)
         }
@@ -338,7 +338,7 @@ extension AppState {
                 sqlTabs[currentIdx].indexes = loadedIdxs
                 sqlTabs[currentIdx].tableDDL = loadedDDL
             }
-            columnsByTable[tableCacheKey(connectionID: connID, database: db, schema: schema, table: table)] = loadedCols
+            cacheTableColumns(loadedCols, forKey: tableCacheKey(connectionID: connID, database: db, schema: schema, table: table))
         } catch {
             errorMessage = formatError(error)
         }
@@ -352,7 +352,7 @@ extension AppState {
     // MARK: - 编辑器连接 / 数据库 / Schema 切换 & 多结果集切换
 
     func switchTabConnection(tabID: UUID, toConnectionID: String) async {
-        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }),
+        guard sqlTabs.contains(where: { $0.id == tabID }),
               let targetProfile = profile(for: toConnectionID),
               targetProfile.engine.isSQL
         else { return }
@@ -611,7 +611,7 @@ extension AppState {
             schema: inferred.schema,
             table: inferred.tableName
         ), !loaded.isEmpty {
-            columnsByTable[cacheKey] = loaded
+            cacheTableColumns(loaded, forKey: cacheKey)
             cols = loaded
         } else {
             if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
