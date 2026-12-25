@@ -7,12 +7,14 @@ publish = false
 
 [features]
 default = []
+extra-dialects = []
+sql-dialect = ["dep:dbx-sql-dialect"]
 test-support = []
 
 [dependencies]
 dbx-driver-support = { path = "../dbx-driver-support" }
 dbx-sql-core = { path = "../dbx-sql-core" }
-dbx-sql-dialect = { path = "../dbx-sql-dialect" }
+dbx-sql-dialect = { path = "../dbx-sql-dialect", optional = true }
 dbx-types = { path = "../dbx-types", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"

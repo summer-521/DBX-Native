@@ -1832,6 +1832,7 @@ fn split_sql_statement_ranges(sql: &str) -> Vec<SqlStatementRange> {
 /// Statement ranges that keep their byte offsets into `sql`, so callers can rewrite
 /// individual statements in place (see the Oracle administrative DDL tolerance in
 /// `sql_analysis`).
+#[cfg_attr(not(feature = "extra-dialects"), allow(dead_code))]
 pub(crate) fn statement_ranges_for_database(sql: &str, db_type: DatabaseType) -> Vec<SqlStatementRange> {
     split_sql_statement_ranges_with_options(sql, SqlParsingOptions::for_database_type(db_type))
 }

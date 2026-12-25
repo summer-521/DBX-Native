@@ -544,11 +544,19 @@ pub enum MySqlCatalogDialect {
 }
 
 pub fn mysql_catalog_dialect(db_type: DatabaseType, driver_profile: Option<&str>) -> Option<MySqlCatalogDialect> {
-    if super::doris::is_profile(&db_type, driver_profile) {
-        Some(MySqlCatalogDialect::Doris)
-    } else if super::starrocks::is_profile(&db_type, driver_profile) {
-        Some(MySqlCatalogDialect::StarRocks)
-    } else {
+    #[cfg(feature = "extra-dialects")]
+    {
+        if super::doris::is_profile(&db_type, driver_profile) {
+            Some(MySqlCatalogDialect::Doris)
+        } else if super::starrocks::is_profile(&db_type, driver_profile) {
+            Some(MySqlCatalogDialect::StarRocks)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(feature = "extra-dialects"))]
+    {
+        let _ = (db_type, driver_profile);
         None
     }
 }
@@ -626,12 +634,20 @@ const MYSQL_RESULT_CELL_PREVIEW_MAX_BYTES: usize = 8 * 1024;
 
 impl MySqlQueryDialect {
     pub fn for_connection(db_type: DatabaseType, driver_profile: Option<&str>) -> Self {
-        Self {
-            supports_admin_show_results: super::doris::is_profile(&db_type, driver_profile)
-                || super::starrocks::is_profile(&db_type, driver_profile)
-                || super::manticoresearch::is_profile(&db_type, driver_profile)
-                || super::tidb::is_profile(&db_type, driver_profile),
-            is_doris: super::doris::is_native_profile(&db_type, driver_profile),
+        #[cfg(feature = "extra-dialects")]
+        {
+            Self {
+                supports_admin_show_results: super::doris::is_profile(&db_type, driver_profile)
+                    || super::starrocks::is_profile(&db_type, driver_profile)
+                    || super::manticoresearch::is_profile(&db_type, driver_profile)
+                    || super::tidb::is_profile(&db_type, driver_profile),
+                is_doris: super::doris::is_native_profile(&db_type, driver_profile),
+            }
+        }
+        #[cfg(not(feature = "extra-dialects"))]
+        {
+            let _ = (db_type, driver_profile);
+            Self::default()
         }
     }
 }
@@ -14524,6 +14540,7 @@ mod tests {
         assert_eq!(routine_data_type_probes, 1, "ROUTINES.DATA_TYPE must be probed at most once per pool: {queries:?}");
     }
 
+    #[cfg(feature = "extra-dialects")]
     #[tokio::test]
     async fn doris_list_indexes_never_queries_statistics_expression_even_without_preseed() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -14549,6 +14566,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "extra-dialects")]
     #[tokio::test]
     async fn starrocks_list_indexes_preserves_the_initial_statistics_expression_probe() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

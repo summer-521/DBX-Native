@@ -63,7 +63,18 @@ fn generate_connection_type_registry(connection_types_dir: &Path, out_dir: &Path
     }
 
     descriptors.sort_by_key(|(descriptor, _)| descriptor.order);
-    let public_descriptors = descriptors.iter().map(|(_, descriptor)| descriptor.clone()).collect::<Vec<_>>();
+    let full_manifest = env::var_os("CARGO_FEATURE_FULL_MANIFEST").is_some();
+    let public_descriptors = descriptors
+        .iter()
+        .filter(|(descriptor, _)| {
+            full_manifest
+                || matches!(
+                    descriptor.db_type.as_str(),
+                    "mysql" | "mariadb" | "postgres" | "redis"
+                )
+        })
+        .map(|(_, descriptor)| descriptor.clone())
+        .collect::<Vec<_>>();
     let manifest = serde_json::json!({ "schemaVersion": 1, "drivers": public_descriptors });
     std::fs::write(
         out_dir.join("database_manifest.json"),
