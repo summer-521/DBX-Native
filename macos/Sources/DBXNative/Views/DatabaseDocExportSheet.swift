@@ -72,12 +72,12 @@ enum DatabaseDocRenderer {
         lines.append("| # | 表名 | 引擎 | 预估行数 | 排序规则 | 注释 |")
         lines.append("| ---: | --- | --- | ---: | --- | --- |")
         for (idx, t) in tables.enumerated() {
-            let anchor = markdownAnchor(t.name)
+            let anchor = markdownAnchor("\(idx + 1)-\(t.name)")
             let eng = escMD(t.engine ?? "—")
             let rows = t.rowCount.map { "\($0)" } ?? "—"
             let coll = escMD(t.collation ?? "—")
             let comment = escMD(t.comment ?? "")
-            lines.append("| \(idx + 1) | [`\(t.name)`](#\(anchor)) | \(eng) | \(rows) | \(coll) | \(comment) |")
+            lines.append("| \(idx + 1) | [`\(escMD(t.name))`](#\(anchor)) | \(eng) | \(rows) | \(coll) | \(comment) |")
         }
         lines.append("")
 
@@ -374,6 +374,7 @@ enum DatabaseDocRenderer {
 
     private static func escMD(_ text: String) -> String {
         text.replacingOccurrences(of: "|", with: "\\|")
+            .replacingOccurrences(of: "`", with: "\\`")
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")

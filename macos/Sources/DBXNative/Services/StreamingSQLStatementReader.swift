@@ -22,12 +22,14 @@ final class StreamingSQLStatementReader {
     private var atLineStart = true
 
     private var inSingleQuote = false
+    private var singleQuoteAllowsBackslash = false
     private var inDoubleQuote = false
     private var inBacktick = false
     private var inLineComment = false
-    private var inBlockComment = false
+    private var blockCommentDepth = 0
     private var dollarQuoteTag: String? = nil
     private var escapeNext = false
+    private var hasNonCommentContent = false
 
     private var pendingStatements: [String] = []
     private var pendingIndex = 0
@@ -128,14 +130,15 @@ final class StreamingSQLStatementReader {
     private func processLine(_ line: String) {
         if !isPostgreSQL
             && !inSingleQuote && !inDoubleQuote && !inBacktick
-            && !inBlockComment && dollarQuoteTag == nil
-            && current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && blockCommentDepth == 0 && dollarQuoteTag == nil
+            && !hasNonCommentContent
         {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.count > 10 && trimmed.prefix(10).uppercased() == "DELIMITER " {
                 let nextDelim = trimmed.dropFirst(10).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !nextDelim.isEmpty {
                     delimiter = nextDelim
+                    current.removeAll(keepingCapacity: true)
                     return
                 }
             }
@@ -159,11 +162,15 @@ final class StreamingSQLStatementReader {
                 continue
             }
 
-            if inBlockComment {
+            if blockCommentDepth > 0 {
                 current.append(ch)
-                if ch == "*" && i + 1 < n && chars[i + 1] == "/" {
+                if isPostgreSQL && ch == "/" && i + 1 < n && chars[i + 1] == "*" {
+                    current.append("*")
+                    blockCommentDepth += 1
+                    i += 2
+                } else if ch == "*" && i + 1 < n && chars[i + 1] == "/" {
                     current.append("/")
-                    inBlockComment = false
+                    blockCommentDepth -= 1
                     i += 2
                 } else {
                     i += 1
@@ -188,7 +195,7 @@ final class StreamingSQLStatementReader {
                 if escapeNext {
                     escapeNext = false
                     i += 1
-                } else if !isPostgreSQL && ch == "\\" {
+                } else if singleQuoteAllowsBackslash && ch == "\\" {
                     escapeNext = true
                     i += 1
                 } else if ch == "'" {
@@ -197,6 +204,7 @@ final class StreamingSQLStatementReader {
                         i += 2
                     } else {
                         inSingleQuote = false
+                        singleQuoteAllowsBackslash = false
                         i += 1
                     }
                 } else {
@@ -260,7 +268,10 @@ final class StreamingSQLStatementReader {
             if ch == "/" && i + 1 < n && chars[i + 1] == "*" {
                 current.append("/")
                 current.append("*")
-                inBlockComment = true
+                if !isPostgreSQL && i + 2 < n && chars[i + 2] == "!" {
+                    hasNonCommentContent = true
+                }
+                blockCommentDepth = 1
                 i += 2
                 continue
             }
@@ -269,18 +280,28 @@ final class StreamingSQLStatementReader {
             if ch == "'" {
                 current.append(ch)
                 inSingleQuote = true
+                hasNonCommentContent = true
+                if isPostgreSQL {
+                    let prevIsE = i > 0 && (chars[i - 1] == "E" || chars[i - 1] == "e")
+                    let beforePrevIsIdent = i > 1 && (chars[i - 2].isLetter || chars[i - 2].isNumber || chars[i - 2] == "_")
+                    singleQuoteAllowsBackslash = prevIsE && !beforePrevIsIdent
+                } else {
+                    singleQuoteAllowsBackslash = true
+                }
                 i += 1
                 continue
             }
             if ch == "\"" {
                 current.append(ch)
                 inDoubleQuote = true
+                hasNonCommentContent = true
                 i += 1
                 continue
             }
             if !isPostgreSQL && ch == "`" {
                 current.append(ch)
                 inBacktick = true
+                hasNonCommentContent = true
                 i += 1
                 continue
             }
@@ -288,6 +309,7 @@ final class StreamingSQLStatementReader {
                 if let tag = Self.matchDollarTag(chars: chars, start: i) {
                     current.append(contentsOf: tag)
                     dollarQuoteTag = tag
+                    hasNonCommentContent = true
                     i += tag.count
                     continue
                 }
@@ -297,6 +319,7 @@ final class StreamingSQLStatementReader {
             if delimLen > 0 && matchesSequence(chars, at: i, pattern: delimChars) {
                 let stmt = current.trimmingCharacters(in: .whitespacesAndNewlines)
                 current.removeAll(keepingCapacity: true)
+                hasNonCommentContent = false
                 if !stmt.isEmpty && !isOnlyComments(stmt) {
                     pendingStatements.append(stmt)
                 }
@@ -304,6 +327,9 @@ final class StreamingSQLStatementReader {
                 continue
             }
 
+            if !ch.isWhitespace {
+                hasNonCommentContent = true
+            }
             current.append(ch)
             i += 1
         }
@@ -361,7 +387,11 @@ final class StreamingSQLStatementReader {
             if c == "$" {
                 return String(chars[start...j])
             }
-            if !(c.isLetter || c.isNumber || c == "_") {
+            if j == start + 1 {
+                if !(c.isLetter || c == "_") {
+                    return nil
+                }
+            } else if !(c.isLetter || c.isNumber || c == "_") {
                 return nil
             }
             j += 1

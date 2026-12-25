@@ -589,6 +589,31 @@ fn json_cell_into_display(val: serde_json::Value) -> Option<String> {
     }
 }
 
+fn convert_rows_with_byte_cap(
+    rows: Vec<Vec<serde_json::Value>>,
+    max_bytes: usize,
+) -> (Vec<Vec<Option<String>>>, bool) {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut total_bytes: usize = 0;
+    for row in rows {
+        let mut converted = Vec::with_capacity(row.len());
+        let mut row_bytes: usize = 0;
+        for cell in row {
+            let s = json_cell_into_display(cell);
+            if let Some(ref text) = s {
+                row_bytes = row_bytes.saturating_add(text.len());
+            }
+            converted.push(s);
+        }
+        if !out.is_empty() && total_bytes.saturating_add(row_bytes) > max_bytes {
+            return (out, true);
+        }
+        total_bytes = total_bytes.saturating_add(row_bytes);
+        out.push(converted);
+    }
+    (out, false)
+}
+
 fn json_cell_to_i64(val: &serde_json::Value) -> Option<i64> {
     match val {
         serde_json::Value::Number(n) => n
@@ -911,20 +936,68 @@ fn leading_keyword_upper(stmt: &str, allow_hash_comment: bool) -> String {
 
 fn alter_statement_drops_object(stmt: &str, allow_hash_comment: bool) -> bool {
     let rest = strip_leading_sql_comments(stmt, allow_hash_comment);
-    let tokens: Vec<String> = rest
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .collect();
+    let bytes = rest.as_bytes();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && allow_hash_comment {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if allow_hash_comment && b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(rest[start..i].to_ascii_uppercase());
+            continue;
+        }
+        i += 1;
+    }
     if tokens.first().map(String::as_str) != Some("ALTER") {
         return false;
     }
     tokens.windows(2).any(|w| {
         w[0] == "DROP"
-            && matches!(
-                w[1].as_str(),
-                "COLUMN" | "PARTITION" | "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "INDEX" | "KEY"
-            )
+            && !matches!(w[1].as_str(), "DEFAULT" | "NOT" | "EXPRESSION" | "IDENTITY")
     })
 }
 
@@ -1314,17 +1387,15 @@ impl DbxNativeEngine {
             }
         };
 
+        let (rows_json, byte_truncated) =
+            convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
         Ok(NativeQueryResult {
             columns: result.columns,
             column_types: result.column_types,
-            rows_json: result
-                .rows
-                .into_iter()
-                .map(|r| r.into_iter().map(json_cell_into_display).collect())
-                .collect(),
+            rows_json,
             affected_rows: result.affected_rows,
             execution_time_ms: result.execution_time_ms as u64,
-            truncated: result.truncated,
+            truncated: result.truncated || byte_truncated,
         })
     }
     async fn close_tx_sessions_for_connection(&self, connection_id: &str) {
@@ -2095,6 +2166,10 @@ impl DbxNativeEngine {
                      JOIN pg_index ix ON t.oid = ix.indrelid \
                      JOIN pg_class i ON i.oid = ix.indexrelid \
                      WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM pg_constraint con \
+                         WHERE con.conindid = ix.indexrelid AND con.contype = 'u' \
+                       ) \
                      ORDER BY i.relname";
 
                 let pk_sql = "SELECT a.attname::text \
@@ -2105,6 +2180,13 @@ impl DbxNativeEngine {
                      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
                      WHERE n.nspname = $1 AND t.relname = $2 AND ix.indisprimary \
                      ORDER BY k.ord";
+
+                let constraints_sql = "SELECT con.conname::text, pg_get_constraintdef(con.oid, true)::text \
+                     FROM pg_constraint con \
+                     JOIN pg_class t ON t.oid = con.conrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     WHERE n.nspname = $1 AND t.relname = $2 AND con.contype IN ('u', 'c', 'f') \
+                     ORDER BY CASE con.contype WHEN 'u' THEN 1 WHEN 'c' THEN 2 ELSE 3 END, con.conname";
 
                 let idx_and_pk_fut = async {
                     let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
@@ -2125,7 +2207,21 @@ impl DbxNativeEngine {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    Some((defs, pk_cols))
+                    let constraints: Vec<(String, String)> = client
+                        .query(constraints_sql, &[&target_schema, &table.as_str()])
+                        .await
+                        .ok()
+                        .map(|rows| {
+                            rows.into_iter()
+                                .filter_map(|row| {
+                                    let name = row.try_get::<_, Option<String>>(0).ok().flatten()?;
+                                    let def = row.try_get::<_, Option<String>>(1).ok().flatten()?;
+                                    Some((name, def))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some((defs, pk_cols, constraints))
                 };
 
                 let (cols_res, idx_and_pk, comment_res) = tokio::join!(
@@ -2133,9 +2229,9 @@ impl DbxNativeEngine {
                     idx_and_pk_fut,
                     pg_driver::get_table_comment(&p, target_schema, &table),
                 );
-                let (idx_defs, ordered_pk_cols) = match idx_and_pk {
-                    Some((defs, pk_cols)) => (Some(defs), pk_cols),
-                    None => (None, Vec::new()),
+                let (idx_defs, ordered_pk_cols, table_constraints) = match idx_and_pk {
+                    Some((defs, pk_cols, constraints)) => (Some(defs), pk_cols, constraints),
+                    None => (None, Vec::new(), Vec::new()),
                 };
 
                 let cols = cols_res.map_err(|e| DbxError::Query { message: e })?;
@@ -2160,6 +2256,9 @@ impl DbxNativeEngine {
                 };
                 if !pks.is_empty() {
                     lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
+                }
+                for (con_name, con_def) in &table_constraints {
+                    lines.push(format!("    CONSTRAINT {} {}", quote_pg_ident(con_name), con_def));
                 }
 
                 let qualified_table = format!("{}.{}", quote_pg_ident(target_schema), quote_pg_ident(&table));
@@ -2861,17 +2960,15 @@ impl DbxNativeEngine {
         }
 
         let result = exec_result?;
+        let (rows_json, byte_truncated) =
+            convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
         Ok(NativeQueryResult {
             columns: result.columns,
             column_types: result.column_types,
-            rows_json: result
-                .rows
-                .into_iter()
-                .map(|r| r.into_iter().map(json_cell_into_display).collect())
-                .collect(),
+            rows_json,
             affected_rows: result.affected_rows,
             execution_time_ms: result.execution_time_ms as u64,
-            truncated: result.truncated,
+            truncated: result.truncated || byte_truncated,
         })
     }
 

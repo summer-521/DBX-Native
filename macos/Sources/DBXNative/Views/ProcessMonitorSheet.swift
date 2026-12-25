@@ -25,16 +25,22 @@ struct ProcessMonitorSheet: View {
     @State private var errorText: String? = nil
     @State private var statusText: String = "就绪"
     @State private var refreshTimer: Task<Void, Never>? = nil
+    @State private var pendingKillEntry: ProcessEntry? = nil
+
+    private func isIdleSession(_ item: ProcessEntry) -> Bool {
+        let cmdLower = item.command.lowercased()
+        let stateLower = item.state.lowercased()
+        return cmdLower == "sleep"
+            || cmdLower == "idle"
+            || stateLower == "idle"
+            || stateLower.hasPrefix("idle ")
+    }
 
     private var filteredEntries: [ProcessEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return entries.filter { item in
-            if onlyActive {
-                let cmdLower = item.command.lowercased()
-                let stateLower = item.state.lowercased()
-                if cmdLower == "sleep" || stateLower == "idle" {
-                    return false
-                }
+            if onlyActive && isIdleSession(item) {
+                return false
             }
             guard !q.isEmpty else { return true }
             return item.id.lowercased().contains(q)
@@ -166,7 +172,7 @@ struct ProcessMonitorSheet: View {
 
                     TableColumn("耗时") { item in
                         let isSystem = item.user.lowercased() == "system user" || item.command.lowercased().contains("binlog")
-                        let isSlow = !isSystem && item.timeSeconds >= 5 && item.command.lowercased() != "sleep" && item.state.lowercased() != "idle"
+                        let isSlow = !isSystem && item.timeSeconds >= 5 && !isIdleSession(item)
                         Text("\(item.timeSeconds)s")
                             .font(.callout.monospacedDigit().weight(isSlow ? .semibold : .regular))
                             .foregroundStyle(isSlow ? (item.timeSeconds >= 30 ? Color.red : Color.orange) : Color.secondary)
@@ -194,7 +200,7 @@ struct ProcessMonitorSheet: View {
                     TableColumn("操作") { item in
                         if connection.engine.isSQL {
                             Button("KILL", role: .destructive) {
-                                Task { await killProcess(item) }
+                                pendingKillEntry = item
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -280,6 +286,34 @@ struct ProcessMonitorSheet: View {
         .onDisappear {
             refreshTimer?.cancel()
         }
+        .alert(
+            "确认中止会话？",
+            isPresented: Binding(
+                get: { pendingKillEntry != nil },
+                set: { if !$0 { pendingKillEntry = nil } }
+            ),
+            presenting: pendingKillEntry
+        ) { item in
+            Button("确认 KILL", role: .destructive) {
+                let target = item
+                pendingKillEntry = nil
+                Task { await killProcess(target) }
+            }
+            Button("取消", role: .cancel) {
+                pendingKillEntry = nil
+            }
+        } message: { item in
+            Text("即将终止会话 #\(item.id)（用户：\(item.user)，库：\(item.database.isEmpty ? "—" : item.database)）。此操作可能中断正在执行的事务。")
+        }
+    }
+
+    private var targetPostgreSQLDatabase: String? {
+        if appState.selectedProfileID == connection.id,
+           let db = appState.selectedDatabase,
+           !db.isEmpty {
+            return db
+        }
+        return connection.database.isEmpty ? nil : connection.database
     }
 
     private func reloadProcesses() async {
@@ -329,7 +363,7 @@ struct ProcessMonitorSheet: View {
                 let res = try await appState.backend.executeSQL(
                     connectionId: connection.id,
                     sql: sql,
-                    database: appState.selectedDatabase ?? connection.database,
+                    database: targetPostgreSQLDatabase,
                     schema: nil
                 )
                 entries = res.rows.map { row in
@@ -397,7 +431,7 @@ struct ProcessMonitorSheet: View {
             _ = try await appState.backend.executeSQL(
                 connectionId: connection.id,
                 sql: killSQL,
-                database: connection.engine == .postgresql ? (appState.selectedDatabase ?? connection.database) : nil,
+                database: connection.engine == .postgresql ? (targetPostgreSQLDatabase) : nil,
                 schema: nil
             )
             statusText = "已中止会话 #\(pid)"

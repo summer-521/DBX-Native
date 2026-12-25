@@ -882,19 +882,21 @@ impl SqlStatementSplitter {
                 continue;
             }
             if let Some(tag) = &self.dollar_quote_tag {
-                let tag_chars = tag.chars().collect::<Vec<_>>();
-                if starts_with_chars(&chars, i, &tag_chars) {
-                    for tag_ch in &tag_chars {
-                        self.buffer.push(*tag_ch);
-                        self.previous = Some(*tag_ch);
+                let ch = chars[i];
+                if ch == '$' {
+                    let tag_len = tag.chars().count();
+                    if i + tag_len <= chars.len()
+                        && tag.chars().enumerate().all(|(offset, tc)| chars[i + offset] == tc)
+                    {
+                        self.buffer.push_str(tag);
+                        self.previous = Some('$');
+                        self.line_has_content = true;
+                        i += tag_len;
+                        self.dollar_quote_tag = None;
+                        continue;
                     }
-                    self.line_has_content = true;
-                    i += tag_chars.len();
-                    self.dollar_quote_tag = None;
-                    continue;
                 }
 
-                let ch = chars[i];
                 self.buffer.push(ch);
                 self.previous = Some(ch);
                 self.update_line_start(ch);

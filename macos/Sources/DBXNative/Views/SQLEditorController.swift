@@ -300,13 +300,44 @@ final class SQLEditorController {
         var inBacktick = false
         var inLineComment = false
         var inBlockComment = false
+        var dollarTag: String? = nil
         var i = 0
         let len = nsText.length
+
+        func matchDollarTag(at start: Int) -> String? {
+            guard start < len, nsText.character(at: start) == 36 else { return nil } // '$'
+            var j = start + 1
+            while j < len {
+                let c = nsText.character(at: j)
+                if c == 36 { // closing '$'
+                    return nsText.substring(with: NSRange(location: start, length: j - start + 1))
+                }
+                let isLetter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+                let isDigit = (c >= 48 && c <= 57)
+                if j == start + 1 {
+                    if !isLetter { return nil }
+                } else {
+                    if !(isLetter || isDigit) { return nil }
+                }
+                j += 1
+            }
+            return nil
+        }
 
         while i < len {
             let ch = nsText.character(at: i)
             let next: unichar = (i + 1 < len) ? nsText.character(at: i + 1) : 0
 
+            if let tag = dollarTag {
+                let tagLen = (tag as NSString).length
+                if ch == 36 && i + tagLen <= len && nsText.substring(with: NSRange(location: i, length: tagLen)) == tag {
+                    dollarTag = nil
+                    i += tagLen
+                    continue
+                }
+                i += 1
+                continue
+            }
             if inLineComment {
                 if ch == 10 { inLineComment = false }
                 i += 1
@@ -332,12 +363,18 @@ final class SQLEditorController {
             }
             if inDouble {
                 if ch == 92 { i += 2; continue }
-                if ch == 34 { inDouble = false }
+                if ch == 34 {
+                    if next == 34 { i += 2; continue }
+                    inDouble = false
+                }
                 i += 1
                 continue
             }
             if inBacktick {
-                if ch == 96 { inBacktick = false }
+                if ch == 96 {
+                    if next == 96 { i += 2; continue }
+                    inBacktick = false
+                }
                 i += 1
                 continue
             }
@@ -350,6 +387,11 @@ final class SQLEditorController {
             if ch == 47 && next == 42 { // /*
                 inBlockComment = true
                 i += 2
+                continue
+            }
+            if ch == 36, let tag = matchDollarTag(at: i) {
+                dollarTag = tag
+                i += (tag as NSString).length
                 continue
             }
             if ch == 39 { inSingle = true; i += 1; continue }

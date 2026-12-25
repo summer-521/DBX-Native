@@ -78,7 +78,7 @@ private final class RedisTrieNode {
         for item in items {
             result.append(item.id)
         }
-        for child in children.values.sorted(by: { $0.segment < $1.segment }) {
+        for child in children.values {
             child.collectDescendantKeys(into: &result)
         }
     }
@@ -293,7 +293,7 @@ struct RedisWorkspaceView: View {
                         kind: .folder(
                             path: child.fullPath,
                             name: child.segment,
-                            leafCount: child.totalKeyCount,
+                            leafCount: descendants.count,
                             descendantKeys: descendants,
                             isExpanded: expanded
                         )
@@ -780,16 +780,15 @@ struct RedisWorkspaceView: View {
     private func treeRowView(_ row: RedisVisibleTreeRow) -> some View {
         switch row.kind {
         case .folder(let path, let name, let leafCount, let descendantKeys, let isExpanded):
-            let descendantSet = Set(descendantKeys)
-            let allChecked = !descendantSet.isEmpty && descendantSet.isSubset(of: checkedKeys)
+            let allChecked = !descendantKeys.isEmpty && descendantKeys.allSatisfy { checkedKeys.contains($0) }
             HStack(spacing: 6) {
                 Toggle("", isOn: Binding(
                     get: { allChecked },
                     set: { checked in
                         if checked {
-                            checkedKeys.formUnion(descendantSet)
+                            checkedKeys.formUnion(descendantKeys)
                         } else {
-                            checkedKeys.subtract(descendantSet)
+                            checkedKeys.subtract(descendantKeys)
                         }
                     }
                 ))
