@@ -1,0 +1,1224 @@
+import AppKit
+import SwiftUI
+
+private struct ExplainPlanRequest: Identifiable {
+    let id = UUID()
+    let result: QueryResultSet
+    let isPostgreSQL: Bool
+}
+
+enum SQLResultPanelMode {
+    case table
+    case query
+}
+
+struct FilteredGridCache {
+    let sourceResultID: UUID
+    let query: String
+    let caseSensitive: Bool
+    let displayResult: QueryResultSet
+    let sourceRowIndices: [Int]
+}
+
+/// 在结果网格与右侧检查器之间共享筛选后的行映射，不污染 ContentView / Sidebar 的 @Observable 追踪
+@Observable
+@MainActor
+final class ResultDisplayBridge {
+    var filteredCache: FilteredGridCache? = nil
+
+    func displayResult(for source: QueryResultSet?) -> QueryResultSet? {
+        guard let source else { return nil }
+        if let cache = filteredCache, cache.sourceResultID == source.id {
+            return cache.displayResult
+        }
+        return source
+    }
+
+    func sourceRowIndex(forDisplayRow displayRow: Int, source: QueryResultSet?) -> Int {
+        guard let source,
+              let cache = filteredCache,
+              cache.sourceResultID == source.id,
+              displayRow >= 0, displayRow < cache.sourceRowIndices.count
+        else { return displayRow }
+        return cache.sourceRowIndices[displayRow]
+    }
+}
+
+/// SQL 结果网格与表数据工作面板（独立持有搜索、筛选、多选统计、单元格弹窗状态，避免触发编辑器与侧边栏重绘）
+struct SQLResultPanelView: View {
+    @Bindable var appState: AppState
+    let tab: SQLWorkspaceTab
+    let editorController: SQLEditorController
+    let resultDisplayBridge: ResultDisplayBridge
+    let mode: SQLResultPanelMode
+
+    @State private var generatedSQLRequest: GeneratedSQLRequest? = nil
+    @State private var cellDetailRequest: CellDetailRequest? = nil
+    @State private var explainPlanRequest: ExplainPlanRequest? = nil
+    @State private var resultSearchText: String = ""
+    @State private var resultSearchCaseSensitive: Bool = false
+    @State private var resultSearchFilterRowsOnly: Bool = false
+    @State private var resultSearchMatches: [CellCoordinate] = []
+    @State private var resultSearchMatchIndex: Int = 0
+    @State private var resultSearchDebounceTask: Task<Void, Never>? = nil
+    @FocusState private var isResultSearchFocused: Bool
+    @State private var showColumnManagerPopover: Bool = false
+    @State private var selectedGridRows: [Int] = []
+    @State private var selectedGridCol: Int? = nil
+    @State private var cachedSelectionStatsText: String? = nil
+
+    private var filteredGridCache: FilteredGridCache? {
+        get { resultDisplayBridge.filteredCache }
+        nonmutating set { resultDisplayBridge.filteredCache = newValue }
+    }
+
+    private var activeDisplayResult: QueryResultSet? {
+        guard let result = appState.queryResult else { return nil }
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard resultSearchFilterRowsOnly, !q.isEmpty else { return result }
+        if let cache = filteredGridCache,
+           cache.sourceResultID == result.id,
+           cache.query == q,
+           cache.caseSensitive == resultSearchCaseSensitive
+        {
+            return cache.displayResult
+        }
+        return result
+    }
+
+    private var activeResultSearchMatch: CellCoordinate? {
+        guard !resultSearchMatches.isEmpty,
+              resultSearchMatchIndex >= 0,
+              resultSearchMatchIndex < resultSearchMatches.count
+        else { return nil }
+        return resultSearchMatches[resultSearchMatchIndex]
+    }
+
+    private func stepResultSearchMatch(delta: Int) {
+        guard !resultSearchMatches.isEmpty else { return }
+        let count = resultSearchMatches.count
+        resultSearchMatchIndex = (resultSearchMatchIndex + delta % count + count) % count
+        if let match = activeResultSearchMatch {
+            appState.selectedRowIndex = match.row
+        }
+    }
+
+    private func sourceRowIndex(forDisplayRow displayRow: Int) -> Int {
+        guard let result = appState.queryResult else { return displayRow }
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard resultSearchFilterRowsOnly,
+              !q.isEmpty,
+              let cache = filteredGridCache,
+              cache.sourceResultID == result.id,
+              cache.query == q,
+              cache.caseSensitive == resultSearchCaseSensitive,
+              displayRow >= 0, displayRow < cache.sourceRowIndices.count
+        else { return displayRow }
+        return cache.sourceRowIndices[displayRow]
+    }
+
+    private func refreshFilteredGridCache() {
+        let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let result = appState.queryResult else {
+            filteredGridCache = nil
+            resultSearchMatches = []
+            resultSearchMatchIndex = 0
+            return
+        }
+
+        let hiddenCols = appState.activeTab?.hiddenColumns ?? []
+        let caseSensitive = resultSearchCaseSensitive
+
+        func matches(_ text: String) -> Bool {
+            caseSensitive ? text.contains(q) : text.localizedCaseInsensitiveContains(q)
+        }
+
+        if resultSearchFilterRowsOnly {
+            if filteredGridCache == nil
+                || filteredGridCache?.sourceResultID != result.id
+                || filteredGridCache?.query != q
+                || filteredGridCache?.caseSensitive != caseSensitive
+            {
+                var matchedRows: [[String?]] = []
+                var sourceIndices: [Int] = []
+                for (idx, row) in result.rows.enumerated() {
+                    let hit = row.enumerated().contains { colIdx, val in
+                        guard colIdx < result.columns.count else { return false }
+                        let colName = result.columns[colIdx]
+                        if colName == "__dbx_ctid" || hiddenCols.contains(colName) { return false }
+                        return matches(val ?? "NULL")
+                    }
+                    if hit {
+                        matchedRows.append(row)
+                        sourceIndices.append(idx)
+                    }
+                }
+                let display = QueryResultSet(
+                    columns: result.columns,
+                    columnTypes: result.columnTypes,
+                    rows: matchedRows,
+                    affectedRows: result.affectedRows,
+                    executionTimeMs: result.executionTimeMs,
+                    truncated: result.truncated
+                )
+                filteredGridCache = FilteredGridCache(
+                    sourceResultID: result.id,
+                    query: q,
+                    caseSensitive: caseSensitive,
+                    displayResult: display,
+                    sourceRowIndices: sourceIndices
+                )
+            }
+        } else {
+            filteredGridCache = nil
+        }
+
+        let targetResult = activeDisplayResult ?? result
+        var coords: [CellCoordinate] = []
+        let maxMatches = 2_000
+        outer: for (rIdx, row) in targetResult.rows.enumerated() {
+            for (cIdx, val) in row.enumerated() where cIdx < targetResult.columns.count {
+                let colName = targetResult.columns[cIdx]
+                if colName == "__dbx_ctid" || hiddenCols.contains(colName) { continue }
+                if matches(val ?? "NULL") {
+                    coords.append(CellCoordinate(row: rIdx, col: cIdx))
+                    if coords.count >= maxMatches { break outer }
+                }
+            }
+        }
+        resultSearchMatches = coords
+        if coords.isEmpty {
+            resultSearchMatchIndex = 0
+        } else {
+            resultSearchMatchIndex = min(resultSearchMatchIndex, coords.count - 1)
+        }
+    }
+
+    var body: some View {
+        Group {
+            switch mode {
+            case .table:
+                VStack(spacing: 0) {
+                    tableModeStrip(tab: tab)
+                    if tab.viewMode == .data && tab.showVisualFilterBar,
+                       let tabIdx = appState.activeTabIndex
+                    {
+                        Divider()
+                        VisualFilterBarView(
+                            rules: Binding(
+                                get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterRules : [] },
+                                set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterRules = $0 } }
+                            ),
+                            logic: Binding(
+                                get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterLogic : .and },
+                                set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterLogic = $0 } }
+                            ),
+                            columns: tab.columns,
+                            fallbackColumnNames: tab.result?.columns ?? [],
+                            isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
+                            onApply: { generatedWhere in
+                                Task { await appState.applyTableFilter(generatedWhere) }
+                            },
+                            onClear: {
+                                Task { await appState.applyTableFilter("") }
+                            }
+                        )
+                    }
+                    Divider()
+
+                    // 使用 ZStack 保持数据网格存活，切换 数据/结构/DDL 时零重建延迟
+                    ZStack {
+                        resultGridArea(tab: tab, showExecuteButton: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(tab.viewMode == .data ? 1 : 0)
+                            .allowsHitTesting(tab.viewMode == .data)
+
+                        if tab.viewMode == .structure {
+                            TableStructureView(appState: appState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if tab.viewMode == .ddl {
+                            TableDDLView(appState: appState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            case .query:
+                resultGridArea(tab: tab, showExecuteButton: true)
+            }
+        }
+        .onChange(of: appState.activeTabID) { _, _ in
+            resultSearchText = ""
+            selectedGridRows = []
+            selectedGridCol = nil
+            cachedSelectionStatsText = nil
+            filteredGridCache = nil
+            refreshFilteredGridCache()
+        }
+        .onChange(of: resultSearchText) { _, newValue in
+            selectedGridRows = []
+            selectedGridCol = nil
+            cachedSelectionStatsText = nil
+            resultSearchMatchIndex = 0
+            resultSearchDebounceTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                refreshFilteredGridCache()
+            } else {
+                resultSearchDebounceTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    refreshFilteredGridCache()
+                }
+            }
+        }
+        .onChange(of: resultSearchCaseSensitive) { _, _ in
+            resultSearchMatchIndex = 0
+            refreshFilteredGridCache()
+        }
+        .onChange(of: resultSearchFilterRowsOnly) { _, _ in
+            selectedGridRows = []
+            selectedGridCol = nil
+            cachedSelectionStatsText = nil
+            resultSearchMatchIndex = 0
+            refreshFilteredGridCache()
+        }
+        .onChange(of: appState.resultFindTriggerToken) { _, _ in
+            if let idx = appState.activeTabIndex {
+                appState.sqlTabs[idx].showingMessages = false
+            }
+            isResultSearchFocused = true
+        }
+        .onChange(of: appState.queryResult?.id) { _, _ in
+            selectedGridRows = []
+            selectedGridCol = nil
+            cachedSelectionStatsText = nil
+            resultSearchMatchIndex = 0
+            refreshFilteredGridCache()
+        }
+        .sheet(item: $generatedSQLRequest) { req in
+            GeneratedSQLSheet(request: req)
+        }
+        .sheet(item: $cellDetailRequest) { req in
+            CellDetailEditorSheet(request: req) { newValue in
+                appState.recordCellEdit(row: req.rowIndex, col: req.colIndex, newValue: newValue)
+            }
+        }
+        .sheet(item: $explainPlanRequest) { req in
+            ExplainPlanSheet(result: req.result, isPostgreSQL: req.isPostgreSQL)
+        }
+    }
+
+    private func resultGridArea(tab: SQLWorkspaceTab, showExecuteButton: Bool) -> some View {
+        VStack(spacing: 0) {
+            Group {
+                if let error = tab.errorMessage {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.red)
+                        Text("查询执行失败")
+                            .font(.headline)
+                        ScrollView {
+                            Text(error)
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }
+                        .frame(maxWidth: 640, maxHeight: 160)
+                        .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.28), lineWidth: 1))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(error, forType: .string)
+                                appState.statusMessage = "已复制错误信息"
+                            } label: {
+                                Label("复制错误信息", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if tab.result != nil, let idx = appState.activeTabIndex {
+                                Button("返回数据视图") {
+                                    appState.sqlTabs[idx].errorMessage = nil
+                                    appState.errorMessage = nil
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if tab.showingMessages {
+                    VStack(spacing: 0) {
+                        resultHeaderBar(tab: tab, currentResult: appState.queryResult)
+                        Divider()
+                        executionLogsView(tab: tab)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let displayResult = activeDisplayResult {
+                    let isFilteringRows = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    VStack(spacing: 0) {
+                        resultHeaderBar(tab: tab, currentResult: displayResult)
+                        Divider()
+
+                        VirtualizedDataGrid(
+                            result: displayResult,
+                            pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
+                            pendingInserts: isFilteringRows ? [] : appState.pendingInserts,
+                            isEditable: appState.canEditCurrentGrid && !isFilteringRows,
+                            isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
+                            tableName: tab.tableName,
+                            sortColumn: tab.sortColumn,
+                            sortAscending: tab.sortAscending,
+                            searchQuery: resultSearchText,
+                            searchCaseSensitive: resultSearchCaseSensitive,
+                            activeSearchMatch: activeResultSearchMatch,
+                            hiddenColumns: tab.hiddenColumns,
+                            pinnedColumns: tab.pinnedColumns,
+                            selectedRowIndex: $appState.selectedRowIndex,
+                            onCellEdited: { row, col, newValue in
+                                appState.recordCellEdit(row: row, col: col, newValue: newValue)
+                            },
+                            onDeleteRows: { rows in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                Task { await appState.deleteRows(at: mapped) }
+                            },
+                            onGenerateSQL: { kind, rowIndices in
+                                let exportColIndices = displayResult.columns.indices.filter { displayResult.columns[$0] != "__dbx_ctid" }
+                                let selectedRows: [[String?]] = rowIndices.compactMap { rowIdx in
+                                    guard rowIdx >= 0, rowIdx < displayResult.rows.count else { return nil }
+                                    return exportColIndices.map { colIdx in
+                                        let srcRow = sourceRowIndex(forDisplayRow: rowIdx)
+                                        let coord = CellCoordinate(row: srcRow, col: colIdx)
+                                        if appState.pendingEdits.keys.contains(coord) {
+                                            return appState.pendingEdits[coord] ?? nil
+                                        }
+                                        return colIdx < displayResult.rows[rowIdx].count ? displayResult.rows[rowIdx][colIdx] : nil
+                                    }
+                                }
+                                let connProfile = appState.profiles.first(where: { $0.id == tab.connectionID })
+                                generatedSQLRequest = GeneratedSQLRequest(
+                                    kind: kind,
+                                    connectionTitle: connProfile?.name ?? tab.database ?? "SQL",
+                                    isPostgreSQL: connProfile?.engine == .postgresql,
+                                    database: tab.database,
+                                    schema: tab.schema,
+                                    tableName: tab.tableName ?? "table_name",
+                                    columns: exportColIndices.map { displayResult.columns[$0] },
+                                    columnTypes: exportColIndices.map { $0 < displayResult.columnTypes.count ? displayResult.columnTypes[$0] : "" },
+                                    primaryKeyColumns: tab.columns.filter(\.isPrimaryKey).map(\.name),
+                                    rows: selectedRows
+                                )
+                            },
+                            onSortColumn: tab.tableName != nil ? { col in
+                                Task { await appState.toggleSort(column: col) }
+                            } : nil,
+                            onInspectCell: { row, col, colName, colType, value in
+                                let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
+                                cellDetailRequest = CellDetailRequest(
+                                    rowIndex: mappedRow,
+                                    colIndex: col,
+                                    columnName: colName,
+                                    columnType: colType,
+                                    initialValue: value,
+                                    isEditable: appState.canEditCurrentGrid && !isFilteringRows
+                                )
+                            },
+                            onSelectionChanged: { rows, col in
+                                selectedGridRows = rows
+                                selectedGridCol = col
+                                cachedSelectionStatsText = selectionStatsText(result: displayResult, rows: rows, col: col)
+                            },
+                            onTogglePinColumn: { colName in
+                                appState.togglePinColumn(colName)
+                            },
+                            onHideColumn: { colName in
+                                appState.toggleColumnVisibility(colName)
+                                refreshFilteredGridCache()
+                            },
+                            onDuplicateRowsAsDraft: { rows in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                appState.duplicateRowsAsDraft(at: mapped)
+                            },
+                            onRemoveDraftRows: { rows in
+                                appState.removeDraftInsertRows(at: rows)
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView(
+                        "暂无查询结果",
+                        systemImage: "tablecells",
+                        description: Text("点击左侧数据表，或在上方输入 SQL 后按 ⌘↩ 执行。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+
+            if tab.errorMessage == nil, let err = appState.errorMessage, !err.isEmpty {
+                Divider()
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.system(size: 11.5).monospaced())
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .help(err)
+                    Spacer(minLength: 8)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(err, forType: .string)
+                        appState.statusMessage = "已复制错误信息"
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制错误信息")
+                    Button {
+                        appState.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭错误提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.08))
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if appState.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                let hasError = tab.errorMessage != nil || (appState.errorMessage?.isEmpty == false)
+                Text(appState.statusMessage)
+                    .font(.caption.monospacedDigit().weight(hasError ? .semibold : .regular))
+                    .foregroundStyle(hasError ? Color.red : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                if appState.hasPendingGridChanges {
+                    let editCount = appState.pendingEdits.count
+                    let insertCount = appState.pendingInserts.count
+                    let summary = [
+                        editCount > 0 ? "改 \(editCount)" : nil,
+                        insertCount > 0 ? "增 \(insertCount)" : nil
+                    ].compactMap { $0 }.joined(separator: " · ")
+
+                    Button {
+                        appState.discardPendingEdits()
+                    } label: {
+                        Text("放弃修改")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await appState.commitPendingEdits() }
+                    } label: {
+                        Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(insertCount > 0 && editCount == 0 ? .green : .orange)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if showExecuteButton {
+                    if appState.hasPendingGridChanges {
+                        Divider()
+                            .frame(height: 14)
+                    }
+
+                    Button {
+                        let override = editorController.hasSelection ? editorController.selectedText : nil
+                        Task { await appState.runCurrentSQL(overrideSQL: override) }
+                    } label: {
+                        Label(
+                            editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
+                            systemImage: "play.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(.bar)
+        }
+    }
+
+    private func selectionStatsText(result: QueryResultSet, rows: [Int], col selectedCol: Int?) -> String? {
+        guard rows.count > 1 else { return nil }
+        let validRows = rows.filter { $0 >= 0 && $0 < result.rows.count }
+        guard validRows.count > 1 else { return nil }
+
+        // 优先统计用户点击的数值列，否则自动寻找第一个数值列
+        let candidateCol: Int? = {
+            if let col = selectedCol, col >= 0, col < result.columns.count {
+                let nums = validRows.compactMap { row -> Double? in
+                    guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
+                    return Double(s)
+                }
+                if !nums.isEmpty { return col }
+            }
+            for col in 0..<result.columns.count {
+                let colType = col < result.columnTypes.count ? result.columnTypes[col].lowercased() : ""
+                let looksNumeric = colType.contains("int") || colType.contains("decimal")
+                    || colType.contains("numeric") || colType.contains("float") || colType.contains("double")
+                guard looksNumeric else { continue }
+                let nums = validRows.compactMap { row -> Double? in
+                    guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
+                    return Double(s)
+                }
+                if !nums.isEmpty { return col }
+            }
+            return nil
+        }()
+
+        guard let col = candidateCol else {
+            return "已选 \(validRows.count) 行"
+        }
+        let values = validRows.compactMap { row -> Double? in
+            guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
+            return Double(s)
+        }
+        guard !values.isEmpty else { return "已选 \(validRows.count) 行" }
+        let sum = values.reduce(0, +)
+        let avg = sum / Double(values.count)
+        let minVal = values.min() ?? 0
+        let maxVal = values.max() ?? 0
+        let fmt: (Double) -> String = { v in
+            v.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", v) : String(format: "%.2f", v)
+        }
+        return "已选 \(validRows.count) 行 · \(result.columns[col]): 合计 \(fmt(sum)) · 均值 \(fmt(avg)) · [\(fmt(minVal)), \(fmt(maxVal))]"
+    }
+
+    @ViewBuilder
+    private func resultHeaderBar(tab: SQLWorkspaceTab, currentResult: QueryResultSet?) -> some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    if tab.resultSets.count > 1 {
+                        ForEach(Array(tab.resultSets.enumerated()), id: \.element.id) { idx, item in
+                            let isActive = !tab.showingMessages && idx == tab.activeResultIndex
+                            Button {
+                                appState.selectResultSet(index: idx)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: item.result.columns.isEmpty ? "checkmark.circle" : "tablecells")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                    Text(item.title)
+                                        .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                                    Text(
+                                        item.result.columns.isEmpty
+                                            ? "影响 \(item.result.affectedRows) 行"
+                                            : "\(item.result.rows.count) 行"
+                                    )
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
+                                .background(
+                                    isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.sql)
+                        }
+                    } else if currentResult != nil {
+                        let isActive = !tab.showingMessages
+                        Button {
+                            if let idx = appState.activeTabIndex {
+                                appState.sqlTabs[idx].showingMessages = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tablecells")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                Text("结果")
+                                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(
+                                isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 6)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if tab.tableName == nil {
+                        let isMsgActive = tab.showingMessages
+                        Button {
+                            if let idx = appState.activeTabIndex {
+                                appState.sqlTabs[idx].showingMessages = true
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.bubble")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(isMsgActive ? Color.accentColor : .secondary)
+                                Text("消息")
+                                    .font(.system(size: 11.5, weight: isMsgActive ? .semibold : .medium))
+                                if !tab.executionLogs.isEmpty {
+                                    Text("\(tab.executionLogs.count)")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(
+                                isMsgActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 6)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !tab.showingMessages, tab.tableName == nil, let inferredTable = tab.inferredTableName, appState.canEditCurrentGrid {
+                Label("可编辑: \(inferredTable)", systemImage: "pencil.circle.fill")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.10), in: Capsule())
+                    .help("单表查询且包含主键，单击单元格可直接编辑并提交回表 \(inferredTable)")
+            }
+
+            if !tab.showingMessages, let currentResult, ExplainPlanSheet.looksLikeExplainResult(currentResult) {
+                Button {
+                    explainPlanRequest = ExplainPlanRequest(
+                        result: currentResult,
+                        isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID)
+                    )
+                } label: {
+                    Label("可视化解读", systemImage: "bolt.horizontal.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .help("打开可视化 EXPLAIN 执行计划分析")
+            }
+
+            if !tab.showingMessages, let currentResult, currentResult.truncated {
+                Label("已截断（仅显示前 \(currentResult.rows.count) 行）", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                    .help("查询结果超过单次显示上限，已被截断。如需完整数据请缩小查询范围或使用导出功能。")
+            }
+
+            if !tab.showingMessages, currentResult != nil, let stats = cachedSelectionStatsText {
+                Text(stats)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.08), in: Capsule())
+            }
+
+            if !tab.showingMessages, appState.isCurrentGridKeyless {
+                Label("无主键兜底编辑", systemImage: "info.circle")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                    .help(
+                        appState.isPostgreSQL(connectionID: tab.connectionID)
+                            ? "无主键表：已自动启用 PostgreSQL ctid 精准定位行更新/删除"
+                            : "无主键表：已自动启用全列原值匹配 + LIMIT 1 兜底更新/删除"
+                    )
+            }
+
+            Spacer(minLength: 4)
+
+            if !tab.showingMessages, let currentResult {
+                let allUserColumns = currentResult.columns.filter { $0 != "__dbx_ctid" }
+                let hiddenCount = tab.hiddenColumns.intersection(Set(allUserColumns)).count
+                let pinnedCount = tab.pinnedColumns.filter { allUserColumns.contains($0) && !tab.hiddenColumns.contains($0) }.count
+
+                // 列管理弹窗（隐藏/显示、左侧固定）
+                Button {
+                    showColumnManagerPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "tablecolumns")
+                            .font(.system(size: 10.5))
+                        Text(hiddenCount > 0 ? "列 (-\(hiddenCount))" : (pinnedCount > 0 ? "列 (📌\(pinnedCount))" : "列"))
+                            .font(.system(size: 11))
+                    }
+                    .foregroundStyle(hiddenCount > 0 || pinnedCount > 0 ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 23)
+                    .background(
+                        (hiddenCount > 0 || pinnedCount > 0 ? Color.accentColor.opacity(0.12) : Color(nsColor: .textBackgroundColor)),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("管理列显示/隐藏与左侧固定")
+                .popover(isPresented: $showColumnManagerPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("列显示与固定 (\(allUserColumns.count - hiddenCount)/\(allUserColumns.count))")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            if hiddenCount > 0 || pinnedCount > 0 {
+                                Button("重置") {
+                                    appState.resetColumnLayout()
+                                    refreshFilteredGridCache()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                            }
+                        }
+                        Divider()
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(allUserColumns, id: \.self) { colName in
+                                    let isVisible = !tab.hiddenColumns.contains(colName)
+                                    let isPinned = tab.pinnedColumns.contains(colName)
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            appState.toggleColumnVisibility(colName)
+                                            refreshFilteredGridCache()
+                                        } label: {
+                                            Image(systemName: isVisible ? "checkmark.square.fill" : "square")
+                                                .foregroundStyle(isVisible ? Color.accentColor : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Text(colName)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(isVisible ? .primary : .tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+
+                                        Spacer()
+
+                                        Button {
+                                            appState.togglePinColumn(colName)
+                                        } label: {
+                                            Image(systemName: isPinned ? "pin.fill" : "pin")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(isPinned ? Color.accentColor : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(isPinned ? "取消固定" : "固定到左侧")
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 260)
+                    }
+                    .padding(12)
+                    .frame(width: 260)
+                }
+
+                // 结果集 Cmd+F 搜索条（高亮跳转 + 区分大小写 + 仅显示匹配行切换）
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(isResultSearchFocused ? Color.accentColor : .secondary)
+
+                    TextField("搜索结果集 (⌘F)…", text: $resultSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .focused($isResultSearchFocused)
+                        .onSubmit {
+                            stepResultSearchMatch(delta: 1)
+                        }
+
+                    if !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(
+                            resultSearchMatches.isEmpty
+                                ? "0/0"
+                                : "\(resultSearchMatchIndex + 1)/\(resultSearchMatches.count)"
+                        )
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(resultSearchMatches.isEmpty ? Color.orange : Color.secondary)
+
+                        Button {
+                            stepResultSearchMatch(delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(resultSearchMatches.isEmpty)
+                        .help("上一个匹配")
+
+                        Button {
+                            stepResultSearchMatch(delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(resultSearchMatches.isEmpty)
+                        .help("下一个匹配 (Enter)")
+                    }
+
+                    Button {
+                        resultSearchCaseSensitive.toggle()
+                    } label: {
+                        Text("Aa")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(resultSearchCaseSensitive ? Color.accentColor : .secondary)
+                            .padding(.horizontal, 3)
+                            .padding(.vertical, 1)
+                            .background(
+                                resultSearchCaseSensitive ? Color.accentColor.opacity(0.15) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 3)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("区分大小写")
+
+                    Button {
+                        resultSearchFilterRowsOnly.toggle()
+                    } label: {
+                        Image(systemName: resultSearchFilterRowsOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 11))
+                            .foregroundStyle(resultSearchFilterRowsOnly ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(resultSearchFilterRowsOnly ? "当前：仅显示匹配行（点击切回高亮跳转）" : "当前：高亮并跳转（点击切换仅显示匹配行）")
+
+                    if !resultSearchText.isEmpty {
+                        Button {
+                            resultSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(minWidth: 230, maxWidth: 320, minHeight: 23, maxHeight: 23)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isResultSearchFocused ? Color.accentColor.opacity(0.7) : Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+            } else if tab.showingMessages, !tab.executionLogs.isEmpty {
+                Button("清空日志") {
+                    appState.clearExecutionLogs()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .font(.system(size: 11))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private func executionLogsView(tab: SQLWorkspaceTab) -> some View {
+        if tab.executionLogs.isEmpty {
+            ContentUnavailableView(
+                "暂无执行消息",
+                systemImage: "text.bubble",
+                description: Text("执行 SQL 语句后，这里会记录每条语句的耗时、影响行数与详细消息。")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(tab.executionLogs.reversed()) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(entry.succeeded ? .green : .red)
+                                Text(entry.timestamp, style: .time)
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text(entry.message)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(entry.succeeded ? Color.primary : Color.red)
+                                Spacer()
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString("\(entry.sql)\n-- \(entry.message)", forType: .string)
+                                    appState.statusMessage = "已复制日志"
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("复制 SQL 与日志")
+                            }
+                            Text(entry.sql)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .background(
+                            entry.succeeded ? Color(nsColor: .controlBackgroundColor).opacity(0.6) : Color.red.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                    }
+                }
+                .padding(12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func tableModeStrip(tab: SQLWorkspaceTab) -> some View {
+        let barFont = Font.system(size: 11.5, weight: .medium)
+        return HStack(spacing: 8) {
+            Picker("", selection: Binding(
+                get: { tab.viewMode },
+                set: { newMode in
+                    Task { await appState.switchTableViewMode(newMode) }
+                }
+            )) {
+                ForEach(TableTabMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .font(barFont)
+            .fixedSize()
+
+            if tab.viewMode == .data {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "快速 WHERE 筛选（例如 status = 1）",
+                        text: Binding(
+                            get: { appState.activeTab?.filterWhere ?? "" },
+                            set: { val in
+                                if let idx = appState.activeTabIndex {
+                                    appState.sqlTabs[idx].filterWhere = val
+                                }
+                            }
+                        )
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .onSubmit {
+                        Task { await appState.applyTableFilter(appState.activeTab?.filterWhere ?? "") }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: 300, minHeight: 25, maxHeight: 25)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+
+                let activeRuleCount = tab.filterRules.filter(\.isEnabled).count
+                Button {
+                    if let idx = appState.activeTabIndex {
+                        appState.sqlTabs[idx].showVisualFilterBar.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: tab.showVisualFilterBar ? "slider.horizontal.3" : "line.3.horizontal.decrease")
+                        Text(activeRuleCount > 0 ? "筛选 (\(activeRuleCount))" : "可视化筛选")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(tab.showVisualFilterBar || activeRuleCount > 0 ? Color.accentColor : nil)
+                .controlSize(.small)
+                .font(barFont)
+                .help("展开/收起可视化多条件 WHERE 筛选栏")
+
+                Spacer()
+
+                if let conn = appState.profile(for: tab.connectionID),
+                   let db = tab.database,
+                   let tbl = tab.tableName {
+                    Button {
+                        Task {
+                            await appState.openEditTableDesigner(
+                                connection: conn,
+                                database: db,
+                                schema: tab.schema,
+                                tableName: tbl
+                            )
+                        }
+                    } label: {
+                        Label("设计表", systemImage: "pencil.and.list.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                }
+
+                let isFilteringRowsBar = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 2) {
+                    Button {
+                        appState.appendEmptyDraftRow()
+                    } label: {
+                        Label("新增行", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
+                    .help(isFilteringRowsBar ? "请先取消「仅显示筛选行」后再在表格底部新增草稿行" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交）")
+
+                    Menu {
+                        Button {
+                            appState.appendEmptyDraftRow()
+                        } label: {
+                            Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
+                        }
+                        .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
+
+                        Button {
+                            if let sel = appState.selectedRowIndex {
+                                appState.duplicateRowsAsDraft(at: [sourceRowIndex(forDisplayRow: sel)])
+                            }
+                        } label: {
+                            Label("复制选中行为新行（克隆到底部）", systemImage: "doc.on.doc")
+                        }
+                        .disabled(
+                            !appState.canEditCurrentGrid
+                            || isFilteringRowsBar
+                            || appState.selectedRowIndex == nil
+                            || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
+                        )
+
+                        Divider()
+
+                        Button {
+                            appState.showInsertRowSheet = true
+                        } label: {
+                            Label("表单弹窗新增…", systemImage: "plus.square.on.square")
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                    }
+                    .menuStyle(.borderedButton)
+                    .menuIndicator(.hidden)
+                    .controlSize(.small)
+                    .help("更多新增行方式")
+                }
+
+                Button {
+                    Task { await appState.refreshCurrentTableData() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .font(barFont)
+                .help("刷新当前表数据")
+
+                Divider()
+                    .frame(height: 16)
+
+                HStack(spacing: 4) {
+                    if let total = tab.totalRowCount {
+                        let totalPages = max(1, Int(ceil(Double(total) / Double(max(1, tab.pageSize)))))
+                        Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.trailing, 4)
+                    } else {
+                        Text("第 \(tab.pageIndex + 1) 页")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 48)
+                    }
+
+                    Button {
+                        Task { await appState.prevPage() }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .disabled(tab.pageIndex == 0 || appState.isBusy)
+
+                    Button {
+                        Task { await appState.nextPage() }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .disabled(appState.isBusy || (tab.result?.rows.count ?? 0) < tab.pageSize)
+
+                    Picker("", selection: Binding(
+                        get: { tab.pageSize },
+                        set: { newSize in
+                            Task { await appState.setPageSize(newSize) }
+                        }
+                    )) {
+                        Text("100条").tag(100)
+                        Text("500条").tag(500)
+                        Text("1000条").tag(1000)
+                        Text("2000条").tag(2000)
+                    }
+                    .frame(width: 82)
+                    .controlSize(.small)
+                    .font(barFont)
+                }
+            } else {
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(.bar)
+    }
+
+}
