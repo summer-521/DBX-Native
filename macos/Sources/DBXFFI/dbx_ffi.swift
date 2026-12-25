@@ -2661,10 +2661,13 @@ public struct NativeRedisValueDetail {
     public var entries: [NativeRedisEntry]
     public var isBinary: Bool
     public var rawBase64: String?
+    public var truncated: Bool
+    public var totalBytes: UInt64?
+    public var totalCount: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, keyRawBase64: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry], isBinary: Bool, rawBase64: String?) {
+    public init(key: String, keyRawBase64: String, redisType: String, ttl: Int64, valueText: String, entries: [NativeRedisEntry], isBinary: Bool, rawBase64: String?, truncated: Bool, totalBytes: UInt64?, totalCount: UInt64?) {
         self.key = key
         self.keyRawBase64 = keyRawBase64
         self.redisType = redisType
@@ -2673,6 +2676,9 @@ public struct NativeRedisValueDetail {
         self.entries = entries
         self.isBinary = isBinary
         self.rawBase64 = rawBase64
+        self.truncated = truncated
+        self.totalBytes = totalBytes
+        self.totalCount = totalCount
     }
 }
 
@@ -2707,6 +2713,15 @@ extension NativeRedisValueDetail: Equatable, Hashable {
         if lhs.rawBase64 != rhs.rawBase64 {
             return false
         }
+        if lhs.truncated != rhs.truncated {
+            return false
+        }
+        if lhs.totalBytes != rhs.totalBytes {
+            return false
+        }
+        if lhs.totalCount != rhs.totalCount {
+            return false
+        }
         return true
     }
 
@@ -2719,6 +2734,9 @@ extension NativeRedisValueDetail: Equatable, Hashable {
         hasher.combine(entries)
         hasher.combine(isBinary)
         hasher.combine(rawBase64)
+        hasher.combine(truncated)
+        hasher.combine(totalBytes)
+        hasher.combine(totalCount)
     }
 }
 
@@ -2738,7 +2756,10 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
                 valueText: FfiConverterString.read(from: &buf), 
                 entries: FfiConverterSequenceTypeNativeRedisEntry.read(from: &buf), 
                 isBinary: FfiConverterBool.read(from: &buf), 
-                rawBase64: FfiConverterOptionString.read(from: &buf)
+                rawBase64: FfiConverterOptionString.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf), 
+                totalBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                totalCount: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -2751,6 +2772,9 @@ public struct FfiConverterTypeNativeRedisValueDetail: FfiConverterRustBuffer {
         FfiConverterSequenceTypeNativeRedisEntry.write(value.entries, into: &buf)
         FfiConverterBool.write(value.isBinary, into: &buf)
         FfiConverterOptionString.write(value.rawBase64, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+        FfiConverterOptionUInt64.write(value.totalBytes, into: &buf)
+        FfiConverterOptionUInt64.write(value.totalCount, into: &buf)
     }
 }
 
@@ -3255,6 +3279,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

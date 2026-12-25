@@ -675,6 +675,9 @@ struct RedisValueDetail: Sendable {
     let entries: [RedisEntryItem]
     let isBinary: Bool
     let rawBase64: String?
+    let truncated: Bool
+    let totalBytes: UInt64?
+    let totalCount: UInt64?
 
     init(
         key: String,
@@ -684,7 +687,10 @@ struct RedisValueDetail: Sendable {
         valueText: String,
         entries: [RedisEntryItem],
         isBinary: Bool = false,
-        rawBase64: String? = nil
+        rawBase64: String? = nil,
+        truncated: Bool = false,
+        totalBytes: UInt64? = nil,
+        totalCount: UInt64? = nil
     ) {
         self.key = key
         self.keyRawBase64 = keyRawBase64
@@ -694,6 +700,9 @@ struct RedisValueDetail: Sendable {
         self.entries = entries
         self.isBinary = isBinary
         self.rawBase64 = rawBase64
+        self.truncated = truncated
+        self.totalBytes = totalBytes
+        self.totalCount = totalCount
     }
 }
 

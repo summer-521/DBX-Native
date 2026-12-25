@@ -56,6 +56,7 @@ struct ContentView: View {
     @State private var filteredGridCache: FilteredGridCache? = nil
     @State private var selectedGridRows: [Int] = []
     @State private var selectedGridCol: Int? = nil
+    @State private var cachedSelectionStatsText: String? = nil
     @State private var explainPlanRequest: ExplainPlanRequest? = nil
     @State private var renameTableTarget: RenameTableTarget? = nil
     @State private var renameTableInput: String = ""
@@ -1864,12 +1865,14 @@ struct ContentView: View {
             resultSearchText = ""
             selectedGridRows = []
             selectedGridCol = nil
+            cachedSelectionStatsText = nil
             filteredGridCache = nil
             refreshFilteredGridCache()
         }
         .onChange(of: resultSearchText) { _, newValue in
             selectedGridRows = []
             selectedGridCol = nil
+            cachedSelectionStatsText = nil
             resultSearchMatchIndex = 0
             resultSearchDebounceTask?.cancel()
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1889,6 +1892,7 @@ struct ContentView: View {
         .onChange(of: resultSearchFilterRowsOnly) { _, _ in
             selectedGridRows = []
             selectedGridCol = nil
+            cachedSelectionStatsText = nil
             resultSearchMatchIndex = 0
             refreshFilteredGridCache()
         }
@@ -1901,6 +1905,7 @@ struct ContentView: View {
         .onChange(of: appState.queryResult?.id) { _, _ in
             selectedGridRows = []
             selectedGridCol = nil
+            cachedSelectionStatsText = nil
             resultSearchMatchIndex = 0
             refreshFilteredGridCache()
         }
@@ -2355,6 +2360,7 @@ struct ContentView: View {
                             onSelectionChanged: { rows, col in
                                 selectedGridRows = rows
                                 selectedGridCol = col
+                                cachedSelectionStatsText = selectionStatsText(result: displayResult, rows: rows, col: col)
                             },
                             onTogglePinColumn: { colName in
                                 appState.togglePinColumn(colName)
@@ -2491,14 +2497,14 @@ struct ContentView: View {
         }
     }
 
-    private func selectionStatsText(result: QueryResultSet) -> String? {
-        guard selectedGridRows.count > 1 else { return nil }
-        let validRows = selectedGridRows.filter { $0 >= 0 && $0 < result.rows.count }
+    private func selectionStatsText(result: QueryResultSet, rows: [Int], col selectedCol: Int?) -> String? {
+        guard rows.count > 1 else { return nil }
+        let validRows = rows.filter { $0 >= 0 && $0 < result.rows.count }
         guard validRows.count > 1 else { return nil }
 
         // 优先统计用户点击的数值列，否则自动寻找第一个数值列
         let candidateCol: Int? = {
-            if let col = selectedGridCol, col >= 0, col < result.columns.count {
+            if let col = selectedCol, col >= 0, col < result.columns.count {
                 let nums = validRows.compactMap { row -> Double? in
                     guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
                     return Double(s)
@@ -2665,7 +2671,7 @@ struct ContentView: View {
                     .help("查询结果超过单次显示上限，已被截断。如需完整数据请缩小查询范围或使用导出功能。")
             }
 
-            if !tab.showingMessages, let currentResult, let stats = selectionStatsText(result: currentResult) {
+            if !tab.showingMessages, currentResult != nil, let stats = cachedSelectionStatsText {
                 Text(stats)
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)

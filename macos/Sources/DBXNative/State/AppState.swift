@@ -53,7 +53,15 @@ final class AppState {
         didSet { metadataCacheVersion &+= 1 }
     }
     var columnsByTable: [String: [ColumnMetadata]] = [:] {
-        didSet { metadataCacheVersion &+= 1 }
+        didSet {
+            metadataCacheVersion &+= 1
+            if columnsByTable.count > 300 {
+                let excess = columnsByTable.count - 240
+                for key in columnsByTable.keys.prefix(excess) {
+                    columnsByTable.removeValue(forKey: key)
+                }
+            }
+        }
     }
     var expandedConnectionIDs: Set<String> = []
     var openedDatabaseKeys: Set<String> = []
@@ -109,7 +117,16 @@ final class AppState {
     var redisCLIHistory: [String] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
-    var redisDBSnapshots: [String: RedisDBSnapshot] = [:]
+    var redisDBSnapshots: [String: RedisDBSnapshot] = [:] {
+        didSet {
+            if redisDBSnapshots.count > 12 {
+                let excess = redisDBSnapshots.count - 10
+                for key in redisDBSnapshots.keys.prefix(excess) {
+                    redisDBSnapshots.removeValue(forKey: key)
+                }
+            }
+        }
+    }
     var redisSlowlogText: String = ""
     var redisServerInfoRaw: String = ""
 

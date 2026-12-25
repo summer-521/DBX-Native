@@ -283,7 +283,10 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
                 RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index)
             },
             isBinary: detail.isBinary,
-            rawBase64: detail.rawBase64
+            rawBase64: detail.rawBase64,
+            truncated: detail.truncated,
+            totalBytes: detail.totalBytes,
+            totalCount: detail.totalCount
         )
     }
 

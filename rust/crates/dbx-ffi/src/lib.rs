@@ -190,6 +190,9 @@ pub struct NativeRedisValueDetail {
     pub entries: Vec<NativeRedisEntry>,
     pub is_binary: bool,
     pub raw_base64: Option<String>,
+    pub truncated: bool,
+    pub total_bytes: Option<u64>,
+    pub total_count: Option<u64>,
 }
 
 const MAX_PG_POOLS_PER_CONNECTION: usize = 8;
@@ -2099,23 +2102,46 @@ impl DbxNativeEngine {
                      WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary \
                      ORDER BY i.relname";
 
-                let idx_fut = async {
+                let pk_sql = "SELECT a.attname::text \
+                     FROM pg_class t \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     JOIN pg_index ix ON t.oid = ix.indrelid \
+                     JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true \
+                     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+                     WHERE n.nspname = $1 AND t.relname = $2 AND ix.indisprimary \
+                     ORDER BY k.ord";
+
+                let idx_and_pk_fut = async {
                     let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
                         .await
                         .ok()?;
-                    let rows = client.query(idx_sql, &[&target_schema, &table.as_str()]).await.ok()?;
-                    let defs: Vec<String> = rows
+                    let idx_rows = client.query(idx_sql, &[&target_schema, &table.as_str()]).await.ok()?;
+                    let defs: Vec<String> = idx_rows
                         .into_iter()
                         .filter_map(|row| row.try_get::<_, Option<String>>(0).ok().flatten())
                         .collect();
-                    Some(defs)
+                    let pk_cols: Vec<String> = client
+                        .query(pk_sql, &[&target_schema, &table.as_str()])
+                        .await
+                        .ok()
+                        .map(|rows| {
+                            rows.into_iter()
+                                .filter_map(|row| row.try_get::<_, Option<String>>(0).ok().flatten())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some((defs, pk_cols))
                 };
 
-                let (cols_res, idx_defs, comment_res) = tokio::join!(
+                let (cols_res, idx_and_pk, comment_res) = tokio::join!(
                     pg_driver::get_columns(&p, target_schema, &table),
-                    idx_fut,
+                    idx_and_pk_fut,
                     pg_driver::get_table_comment(&p, target_schema, &table),
                 );
+                let (idx_defs, ordered_pk_cols) = match idx_and_pk {
+                    Some((defs, pk_cols)) => (Some(defs), pk_cols),
+                    None => (None, Vec::new()),
+                };
 
                 let cols = cols_res.map_err(|e| DbxError::Query { message: e })?;
                 let mut lines = Vec::new();
@@ -2129,11 +2155,14 @@ impl DbxNativeEngine {
                     }
                     lines.push(line);
                 }
-                let pks: Vec<String> = cols
-                    .iter()
-                    .filter(|c| c.is_primary_key)
-                    .map(|c| quote_pg_ident(&c.name))
-                    .collect();
+                let pks: Vec<String> = if !ordered_pk_cols.is_empty() {
+                    ordered_pk_cols.iter().map(|c| quote_pg_ident(c)).collect()
+                } else {
+                    cols.iter()
+                        .filter(|c| c.is_primary_key)
+                        .map(|c| quote_pg_ident(&c.name))
+                        .collect()
+                };
                 if !pks.is_empty() {
                     lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
                 }
@@ -2540,11 +2569,15 @@ impl DbxNativeEngine {
                                 message: "Internal error: missing PostgreSQL client".into(),
                             });
                         };
-                        client.execute(stmt.as_str(), &[]).await
+                        client.simple_query(stmt.as_str()).await
                     };
                     match exec_res {
-                        Ok(affected) => {
-                            total_affected = total_affected.saturating_add(affected);
+                        Ok(messages) => {
+                            for msg in messages {
+                                if let deadpool_postgres::tokio_postgres::SimpleQueryMessage::CommandComplete(affected) = msg {
+                                    total_affected = total_affected.saturating_add(affected);
+                                }
+                            }
                         }
                         Err(err) => {
                             let rb_ok = match guard.as_ref() {
@@ -3227,15 +3260,26 @@ impl DbxNativeEngine {
         let mut entries = Vec::new();
         let mut is_binary = false;
         let mut raw_base64: Option<String> = None;
+        let mut truncated = false;
+        let mut total_bytes: Option<u64> = None;
+        let mut total_count: Option<u64> = None;
         let value_text = match &val.data {
-            redis_driver::RedisValueData::String { content, .. } => {
+            redis_driver::RedisValueData::String {
+                content,
+                total_bytes: tb,
+                truncated: is_trunc,
+            } => {
                 let (decoded, binary) = decode_redis_blob_with_flag(content);
                 is_binary = binary;
                 raw_base64 = Some(content.raw_base64.clone());
+                truncated = *is_trunc;
+                total_bytes = *tb;
                 decoded
             }
             redis_driver::RedisValueData::Json { value } => value.clone(),
-            redis_driver::RedisValueData::Hash { items, .. } => {
+            redis_driver::RedisValueData::Hash { items, total, .. } => {
+                total_count = Some(*total);
+                truncated = (items.len() as u64) < *total;
                 let mut obj = serde_json::Map::new();
                 for item in items {
                     let f = decode_redis_blob(&item.field);
@@ -3250,7 +3294,9 @@ impl DbxNativeEngine {
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::List { items, .. } => {
+            redis_driver::RedisValueData::List { items, total, .. } => {
+                total_count = Some(*total);
+                truncated = (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.value);
@@ -3264,7 +3310,9 @@ impl DbxNativeEngine {
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::Set { items, .. } => {
+            redis_driver::RedisValueData::Set { items, total, .. } => {
+                total_count = Some(*total);
+                truncated = (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.member);
@@ -3278,7 +3326,9 @@ impl DbxNativeEngine {
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::Zset { items, .. } => {
+            redis_driver::RedisValueData::Zset { items, total, .. } => {
+                total_count = Some(*total);
+                truncated = (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.member);
@@ -3296,7 +3346,15 @@ impl DbxNativeEngine {
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::Stream { entries: stream_entries, .. } => {
+            redis_driver::RedisValueData::Stream {
+                entries: stream_entries,
+                total,
+                ..
+            } => {
+                total_count = *total;
+                if let Some(t) = *total {
+                    truncated = (stream_entries.len() as u64) < t;
+                }
                 let mut arr = Vec::new();
                 for item in stream_entries {
                     let mut field_map = serde_json::Map::new();
@@ -3330,6 +3388,9 @@ impl DbxNativeEngine {
             entries,
             is_binary,
             raw_base64,
+            truncated,
+            total_bytes,
+            total_count,
         })
     }
 

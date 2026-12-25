@@ -341,6 +341,11 @@ extension AppState {
             statusMessage = "二进制键只读保护"
             return
         }
+        if redisValueDetail?.key == item.key && redisValueDetail?.truncated == true {
+            errorMessage = "当前键的值超出 64 KB 预览上限，仅加载了截断预览；已阻止覆盖保存以防丢失尾部数据。"
+            statusMessage = "大值截断只读保护"
+            return
+        }
         let dbIndex = currentRedisDBIndex
         let valueToSave = redisValueText
         let ttlVal = Int64(redisTTLInput.trimmingCharacters(in: .whitespaces))

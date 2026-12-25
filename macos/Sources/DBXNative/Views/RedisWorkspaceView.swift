@@ -189,6 +189,9 @@ struct RedisWorkspaceView: View {
     @State private var showRawSlowlogJSON: Bool = false
     @State private var cachedFilteredKeys: [RedisKeyItem] = []
     @State private var cachedVisibleTreeRows: [RedisVisibleTreeRow] = []
+    @State private var cachedTrieRoot: RedisTrieNode? = nil
+    @State private var cachedParsedRedisInfo: [String: String] = [:]
+    @State private var cachedParsedSlowlog: [ParsedSlowlogEntry]? = nil
 
     private static let jsonBoolRegex = try? NSRegularExpression(pattern: #":\s*(\btrue\b|\bfalse\b|\bnull\b)"#)
     private static let jsonNumberRegex = try? NSRegularExpression(pattern: #":\s*(-?\d+(\.\d+)?)"#)
@@ -235,6 +238,7 @@ struct RedisWorkspaceView: View {
         cachedFilteredKeys = filtered
 
         guard isTreeView && !isSearchActive else {
+            cachedTrieRoot = nil
             cachedVisibleTreeRows = filtered.map {
                 RedisVisibleTreeRow(id: "leaf::\($0.id)", depth: 0, kind: .key(item: $0, displayName: $0.key))
             }
@@ -260,6 +264,17 @@ struct RedisWorkspaceView: View {
                 }
                 current.items.append(item)
             }
+        }
+        cachedTrieRoot = root
+        rebuildVisibleTreeRowsFromTrie()
+    }
+
+    private func rebuildVisibleTreeRowsFromTrie() {
+        guard isTreeView && !isSearchActive, let root = cachedTrieRoot else {
+            cachedVisibleTreeRows = cachedFilteredKeys.map {
+                RedisVisibleTreeRow(id: "leaf::\($0.id)", depth: 0, kind: .key(item: $0, displayName: $0.key))
+            }
+            return
         }
 
         var output: [RedisVisibleTreeRow] = []
@@ -305,6 +320,24 @@ struct RedisWorkspaceView: View {
 
         flatten(node: root, depth: 0)
         cachedVisibleTreeRows = output
+    }
+
+    private func refreshParsedRedisInfo() {
+        var map: [String: String] = [:]
+        for line in appState.redisServerInfoRaw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  let colon = trimmed.firstIndex(of: ":")
+            else { continue }
+            let k = String(trimmed[..<colon])
+            let v = String(trimmed[trimmed.index(after: colon)...])
+            map[k] = v
+        }
+        cachedParsedRedisInfo = map
+    }
+
+    private func refreshParsedSlowlog() {
+        cachedParsedSlowlog = parseSlowlogEntries(from: appState.redisSlowlogText)
     }
 
     private var hasUnsavedStringChanges: Bool {
@@ -404,6 +437,8 @@ struct RedisWorkspaceView: View {
         }
         .onAppear {
             rebuildKeyTreeCache()
+            refreshParsedRedisInfo()
+            refreshParsedSlowlog()
         }
         .onChange(of: appState.redisKeyListRevision) { _, _ in
             rebuildKeyTreeCache()
@@ -418,10 +453,16 @@ struct RedisWorkspaceView: View {
             rebuildKeyTreeCache()
         }
         .onChange(of: expandedFolders) { _, _ in
-            rebuildKeyTreeCache()
+            rebuildVisibleTreeRowsFromTrie()
         }
         .onChange(of: appState.redisPattern) { _, _ in
             rebuildKeyTreeCache()
+        }
+        .onChange(of: appState.redisServerInfoRaw) { _, _ in
+            refreshParsedRedisInfo()
+        }
+        .onChange(of: appState.redisSlowlogText) { _, _ in
+            refreshParsedSlowlog()
         }
         .onChange(of: appState.selectedDatabase) { _, _ in
             checkedKeys.removeAll()
@@ -990,22 +1031,8 @@ struct RedisWorkspaceView: View {
 
     // MARK: - Redis 服务器信息仪表盘
 
-    private var parsedRedisInfo: [String: String] {
-        var map: [String: String] = [:]
-        for line in appState.redisServerInfoRaw.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let colon = trimmed.firstIndex(of: ":")
-            else { continue }
-            let k = String(trimmed[..<colon])
-            let v = String(trimmed[trimmed.index(after: colon)...])
-            map[k] = v
-        }
-        return map
-    }
-
     private var serverInfoPane: some View {
-        let info = parsedRedisInfo
+        let info = cachedParsedRedisInfo
         let hits = Double(info["keyspace_hits"] ?? "0") ?? 0
         let misses = Double(info["keyspace_misses"] ?? "0") ?? 0
         let hitRate = (hits + misses) > 0 ? String(format: "%.1f%%", (hits / (hits + misses)) * 100.0) : "—"
@@ -1464,6 +1491,7 @@ struct RedisWorkspaceView: View {
             // 底部格式化 / 放弃 / 保存栏
             HStack(spacing: 10) {
                 let isBinaryKey = appState.redisValueDetail?.isBinary == true
+                let isTruncatedKey = appState.redisValueDetail?.truncated == true
                 if selectedDecoder == .none {
                     Button("格式化 JSON") {
                         appState.formatRedisValueJSON()
@@ -1473,7 +1501,7 @@ struct RedisWorkspaceView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(isBinaryKey)
+                    .disabled(isBinaryKey || isTruncatedKey)
 
                     if stringViewFormat != .utf8 {
                         Button(isBinaryKey ? "查看 Base64 原文" : "切换为文本编辑") {
@@ -1491,6 +1519,19 @@ struct RedisWorkspaceView: View {
                     .controlSize(.small)
                 }
 
+                if isTruncatedKey {
+                    let totalLabel: String = {
+                        if let bytes = appState.redisValueDetail?.totalBytes {
+                            return ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
+                        }
+                        return ">64 KB"
+                    }()
+                    Label("仅预览前 64 KB（共 \(totalLabel)），已禁用覆盖保存以防截断", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+
                 Spacer()
 
                 Button("放弃") {
@@ -1499,7 +1540,7 @@ struct RedisWorkspaceView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(!hasUnsavedStringChanges || isBinaryKey)
+                .disabled(!hasUnsavedStringChanges || isBinaryKey || isTruncatedKey)
 
                 Button {
                     Task { await appState.saveCurrentRedisString() }
@@ -1507,7 +1548,7 @@ struct RedisWorkspaceView: View {
                     Label("保存", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!hasUnsavedStringChanges || isBinaryKey)
+                .disabled(!hasUnsavedStringChanges || isBinaryKey || isTruncatedKey)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1528,6 +1569,11 @@ struct RedisWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 collectionAddBar(kind: kind)
+                if let detail = appState.redisValueDetail, detail.truncated, let total = detail.totalCount {
+                    Text("已加载 \(detail.entries.count) / 共 \(total) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
                 Toggle("JSON 视图", isOn: $collectionJSONPreview)
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -1867,7 +1913,7 @@ struct RedisWorkspaceView: View {
     }
 
     private var slowlogPane: some View {
-        let parsed = parseSlowlogEntries(from: appState.redisSlowlogText)
+        let parsed = cachedParsedSlowlog
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "clock.arrow.circlepath")
