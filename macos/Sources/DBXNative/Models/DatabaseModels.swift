@@ -138,10 +138,13 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var redisMode: RedisConnectionMode = .standalone
     var redisNodes: String = ""
     var redisSentinelMaster: String = ""
+    var tlsMode: String = "require"
+    var tlsInsecure: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, name, engine, host, port, username, database, useTLS, sshTunnel, groupID, environment, isReadOnly
         case redisMode, redisNodes, redisSentinelMaster
+        case tlsMode, tlsInsecure
     }
 
     init(
@@ -159,7 +162,9 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         isReadOnly: Bool = false,
         redisMode: RedisConnectionMode = .standalone,
         redisNodes: String = "",
-        redisSentinelMaster: String = ""
+        redisSentinelMaster: String = "",
+        tlsMode: String = "require",
+        tlsInsecure: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -176,6 +181,8 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         self.redisMode = redisMode
         self.redisNodes = redisNodes
         self.redisSentinelMaster = redisSentinelMaster
+        self.tlsMode = tlsMode
+        self.tlsInsecure = tlsInsecure
     }
 
     init(from decoder: Decoder) throws {
@@ -195,6 +202,8 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         redisMode = try c.decodeIfPresent(RedisConnectionMode.self, forKey: .redisMode) ?? .standalone
         redisNodes = try c.decodeIfPresent(String.self, forKey: .redisNodes) ?? ""
         redisSentinelMaster = try c.decodeIfPresent(String.self, forKey: .redisSentinelMaster) ?? ""
+        tlsMode = try c.decodeIfPresent(String.self, forKey: .tlsMode) ?? "require"
+        tlsInsecure = try c.decodeIfPresent(Bool.self, forKey: .tlsInsecure) ?? false
     }
 }
 

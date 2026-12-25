@@ -86,6 +86,8 @@ pub struct NativeConnectionConfig {
     pub redis_nodes: Option<String>,
     pub redis_sentinel_master: Option<String>,
     pub redis_sentinel_password: Option<String>,
+    pub tls_mode: Option<String>,
+    pub tls_insecure: Option<bool>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -453,9 +455,33 @@ fn build_connection_url(
         });
     let db = raw_db.map(encode_uri_component).unwrap_or_default();
 
+    let normalized_tls_mode = config
+        .tls_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let tls_insecure = config.tls_insecure.unwrap_or(false);
+
     match config.engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
-            let tls_query = if config.use_tls { "?ssl-mode=required" } else { "" };
+            let tls_query = if config.use_tls {
+                if tls_insecure {
+                    "?ssl-mode=required&verify_ca=false&verify_identity=false"
+                } else {
+                    match normalized_tls_mode.as_deref() {
+                        Some("verify-full") | Some("verify_identity") => {
+                            "?ssl-mode=verify_identity&verify_ca=true&verify_identity=true"
+                        }
+                        Some("verify-ca") | Some("verify_ca") => {
+                            "?ssl-mode=verify_ca&verify_ca=true&verify_identity=false"
+                        }
+                        _ => "?ssl-mode=required",
+                    }
+                }
+            } else {
+                ""
+            };
             if db.is_empty() {
                 format!("mysql://{user}:{pass}@{host}:{effective_port}{tls_query}")
             } else {
@@ -464,7 +490,19 @@ fn build_connection_url(
         }
         NativeEngineKind::PostgreSql => {
             let target_db = if db.is_empty() { "postgres".to_string() } else { db };
-            let ssl = if config.use_tls { "?sslmode=require" } else { "?sslmode=prefer" };
+            let ssl = if config.use_tls {
+                if tls_insecure {
+                    "?sslmode=require"
+                } else {
+                    match normalized_tls_mode.as_deref() {
+                        Some("verify-full") => "?sslmode=verify-full",
+                        Some("verify-ca") => "?sslmode=verify-ca",
+                        _ => "?sslmode=require",
+                    }
+                }
+            } else {
+                "?sslmode=prefer"
+            };
             format!("postgres://{user}:{pass}@{host}:{effective_port}/{target_db}{ssl}")
         }
         NativeEngineKind::Redis => {
@@ -476,7 +514,12 @@ fn build_connection_url(
                 (false, false) => format!("{user}:{pass}@"),
             };
             let db_num = parse_redis_db_index(raw_db);
-            format!("{scheme}://{auth}{host}:{effective_port}/{db_num}")
+            let fragment = if config.use_tls && tls_insecure {
+                "#insecure"
+            } else {
+                ""
+            };
+            format!("{scheme}://{auth}{host}:{effective_port}/{db_num}{fragment}")
         }
     }
 }
@@ -696,6 +739,9 @@ fn to_redis_driver_config(
                 .unwrap_or_default();
             c.redis_sentinel_tls = config.use_tls;
         }
+    }
+    if config.use_tls && config.tls_insecure.unwrap_or(false) {
+        c.url_params = Some("insecure=true".to_string());
     }
     c
 }
@@ -3943,6 +3989,8 @@ mod tests {
             redis_nodes: None,
             redis_sentinel_master: None,
             redis_sentinel_password: None,
+            tls_mode: None,
+            tls_insecure: None,
         }
     }
 
@@ -4090,6 +4138,8 @@ mod tests {
             redis_nodes: None,
             redis_sentinel_master: None,
             redis_sentinel_password: None,
+            tls_mode: None,
+            tls_insecure: None,
         }
     }
 
@@ -4389,5 +4439,26 @@ mod tests {
         assert_eq!(drained[0].channel, "ch2");
         assert_eq!(drained[1].channel, "ch3");
         assert_eq!(buf.total_bytes, 0);
+    }
+
+    #[test]
+    fn tls_mode_and_insecure_flags_flow_into_urls_and_redis_config() {
+        let mut pg_cfg = sample_config(NativeEngineKind::PostgreSql, true, Some("app"));
+        pg_cfg.tls_mode = Some("verify-full".to_string());
+        assert!(build_connection_url(&pg_cfg, "db.example.com", 5432, None).ends_with("?sslmode=verify-full"));
+
+        pg_cfg.tls_mode = Some("verify-ca".to_string());
+        assert!(build_connection_url(&pg_cfg, "db.example.com", 5432, None).ends_with("?sslmode=verify-ca"));
+
+        let mut mysql_cfg = sample_config(NativeEngineKind::MySql, true, Some("app"));
+        mysql_cfg.tls_mode = Some("verify-full".to_string());
+        assert!(build_connection_url(&mysql_cfg, "db.example.com", 3306, None)
+            .ends_with("?ssl-mode=verify_identity&verify_ca=true&verify_identity=true"));
+
+        let mut redis_cfg = sample_config(NativeEngineKind::Redis, true, Some("2"));
+        redis_cfg.tls_insecure = Some(true);
+        assert!(build_connection_url(&redis_cfg, "redis.example.com", 6379, None).ends_with("/2#insecure"));
+        let driver_cfg = to_redis_driver_config(&redis_cfg, "redis.example.com", 6379);
+        assert!(driver_cfg.redis_tls_insecure());
     }
 }

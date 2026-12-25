@@ -55,6 +55,8 @@ struct ConnectionEditorSheet: View {
     @State private var password: String = ""
     @State private var database: String = ""
     @State private var useTLS: Bool = false
+    @State private var tlsMode: String = "require"
+    @State private var tlsInsecure: Bool = false
     @State private var selectedGroupID: String = ""
     @State private var environment: ConnectionEnvironment = .none
     @State private var isReadOnly: Bool = false
@@ -197,6 +199,18 @@ struct ConnectionEditorSheet: View {
                         }
                     }
                     Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
+                    if useTLS {
+                        if engine.isSQL {
+                            Picker("TLS 校验模式", selection: $tlsMode) {
+                                Text("Require（仅加密，不校验证书）").tag("require")
+                                Text("Verify-CA（校验 CA 证书链）").tag("verify-ca")
+                                Text("Verify-Full（校验 CA 与主机名）").tag("verify-full")
+                            }
+                        }
+                        if engine == .redis {
+                            Toggle("跳过证书校验（允许自签名证书 #insecure）", isOn: $tlsInsecure)
+                        }
+                    }
                 }
 
                 Section("安全与环境标识") {
@@ -309,6 +323,8 @@ struct ConnectionEditorSheet: View {
                 password = KeychainService.loadPassword(account: existing.id)
                 database = existing.database
                 useTLS = existing.useTLS
+                tlsMode = existing.tlsMode
+                tlsInsecure = existing.tlsInsecure
                 selectedGroupID = existing.groupID ?? ""
                 environment = existing.environment
                 isReadOnly = existing.isReadOnly
@@ -405,7 +421,9 @@ struct ConnectionEditorSheet: View {
             isReadOnly: isReadOnly,
             redisMode: engine == .redis ? redisMode : .standalone,
             redisNodes: engine == .redis ? redisNodes : "",
-            redisSentinelMaster: engine == .redis ? redisSentinelMaster : ""
+            redisSentinelMaster: engine == .redis ? redisSentinelMaster : "",
+            tlsMode: tlsMode,
+            tlsInsecure: tlsInsecure
         )
     }
 

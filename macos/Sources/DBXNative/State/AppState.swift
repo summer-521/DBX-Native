@@ -364,7 +364,9 @@ final class AppState {
             isReadOnly: source.isReadOnly,
             redisMode: source.redisMode,
             redisNodes: source.redisNodes,
-            redisSentinelMaster: source.redisSentinelMaster
+            redisSentinelMaster: source.redisSentinelMaster,
+            tlsMode: source.tlsMode,
+            tlsInsecure: source.tlsInsecure
         )
         let pwd = KeychainService.loadPassword(account: source.id)
         if !pwd.isEmpty {

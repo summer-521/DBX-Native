@@ -1651,10 +1651,12 @@ public struct NativeConnectionConfig {
     public var redisNodes: String?
     public var redisSentinelMaster: String?
     public var redisSentinelPassword: String?
+    public var tlsMode: String?
+    public var tlsInsecure: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, engine: NativeEngineKind, host: String, port: UInt16, username: String, password: String, database: String?, useTls: Bool, sshTunnel: NativeSshTunnelConfig?, redisMode: NativeRedisMode?, redisNodes: String?, redisSentinelMaster: String?, redisSentinelPassword: String?) {
+    public init(id: String, name: String, engine: NativeEngineKind, host: String, port: UInt16, username: String, password: String, database: String?, useTls: Bool, sshTunnel: NativeSshTunnelConfig?, redisMode: NativeRedisMode?, redisNodes: String?, redisSentinelMaster: String?, redisSentinelPassword: String?, tlsMode: String?, tlsInsecure: Bool?) {
         self.id = id
         self.name = name
         self.engine = engine
@@ -1669,6 +1671,8 @@ public struct NativeConnectionConfig {
         self.redisNodes = redisNodes
         self.redisSentinelMaster = redisSentinelMaster
         self.redisSentinelPassword = redisSentinelPassword
+        self.tlsMode = tlsMode
+        self.tlsInsecure = tlsInsecure
     }
 }
 
@@ -1721,6 +1725,12 @@ extension NativeConnectionConfig: Equatable, Hashable {
         if lhs.redisSentinelPassword != rhs.redisSentinelPassword {
             return false
         }
+        if lhs.tlsMode != rhs.tlsMode {
+            return false
+        }
+        if lhs.tlsInsecure != rhs.tlsInsecure {
+            return false
+        }
         return true
     }
 
@@ -1739,6 +1749,8 @@ extension NativeConnectionConfig: Equatable, Hashable {
         hasher.combine(redisNodes)
         hasher.combine(redisSentinelMaster)
         hasher.combine(redisSentinelPassword)
+        hasher.combine(tlsMode)
+        hasher.combine(tlsInsecure)
     }
 }
 
@@ -1764,7 +1776,9 @@ public struct FfiConverterTypeNativeConnectionConfig: FfiConverterRustBuffer {
                 redisMode: FfiConverterOptionTypeNativeRedisMode.read(from: &buf), 
                 redisNodes: FfiConverterOptionString.read(from: &buf), 
                 redisSentinelMaster: FfiConverterOptionString.read(from: &buf), 
-                redisSentinelPassword: FfiConverterOptionString.read(from: &buf)
+                redisSentinelPassword: FfiConverterOptionString.read(from: &buf), 
+                tlsMode: FfiConverterOptionString.read(from: &buf), 
+                tlsInsecure: FfiConverterOptionBool.read(from: &buf)
         )
     }
 
@@ -1783,6 +1797,8 @@ public struct FfiConverterTypeNativeConnectionConfig: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.redisNodes, into: &buf)
         FfiConverterOptionString.write(value.redisSentinelMaster, into: &buf)
         FfiConverterOptionString.write(value.redisSentinelPassword, into: &buf)
+        FfiConverterOptionString.write(value.tlsMode, into: &buf)
+        FfiConverterOptionBool.write(value.tlsInsecure, into: &buf)
     }
 }
 
@@ -3351,6 +3367,30 @@ fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterDouble.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

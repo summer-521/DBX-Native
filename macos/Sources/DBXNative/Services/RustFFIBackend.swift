@@ -450,7 +450,9 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             redisMode: profile.engine == .redis ? toNativeRedisMode(profile.redisMode) : nil,
             redisNodes: profile.redisNodes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisNodes,
             redisSentinelMaster: profile.redisSentinelMaster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisSentinelMaster,
-            redisSentinelPassword: sentinelPassword.isEmpty ? nil : sentinelPassword
+            redisSentinelPassword: sentinelPassword.isEmpty ? nil : sentinelPassword,
+            tlsMode: profile.useTLS ? profile.tlsMode : nil,
+            tlsInsecure: profile.useTLS ? profile.tlsInsecure : nil
         )
     }
 }

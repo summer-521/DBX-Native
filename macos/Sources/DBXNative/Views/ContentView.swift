@@ -1821,7 +1821,9 @@ struct ContentView: View {
                                     Task { await appState.ensureColumnsLoadedForCompletion(tableName: tableName) }
                                 },
                                 onSelectionChange: { sel in
-                                    appState.activeEditorSelectedSQL = sel
+                                    if appState.activeEditorSelectedSQL != sel {
+                                        appState.activeEditorSelectedSQL = sel
+                                    }
                                 },
                                 onExecuteAll: {
                                     Task { await appState.runCurrentSQL(overrideSQL: nil) }
