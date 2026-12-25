@@ -8,6 +8,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     let pendingEdits: [CellCoordinate: String?]
     var pendingInserts: [[String?]] = []
     let isEditable: Bool
+    var singleClickToEdit: Bool = true
     var isPostgreSQL: Bool = false
     let tableName: String?
     let sortColumn: String?
@@ -983,6 +984,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         func handleDirectSingleClick(row: Int, visualCol: Int) {
             guard parent.isEditable,
+                  parent.singleClickToEdit,
                   let tableView,
                   row >= 0, row < totalRowCount,
                   visualCol >= 0, visualCol < tableView.tableColumns.count,

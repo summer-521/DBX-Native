@@ -339,12 +339,19 @@ extension AppState {
     func saveCurrentRedisString() async {
         guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
         guard !blockIfRedisReadOnly(id) else { return }
-        if redisValueDetail?.key == item.key && redisValueDetail?.isBinary == true {
+        guard let detail = redisValueDetail,
+              detail.key == item.key,
+              detail.keyRawBase64 == item.keyRawBase64
+        else {
+            errorMessage = "键值详情尚未加载完成，请稍候重试保存。"
+            return
+        }
+        if detail.isBinary {
             errorMessage = "当前键包含二进制数据，暂不支持纯文本覆盖保存，避免破坏原始字节。"
             statusMessage = "二进制键只读保护"
             return
         }
-        if redisValueDetail?.key == item.key && redisValueDetail?.truncated == true {
+        if detail.truncated {
             errorMessage = "当前键的值超出 64 KB 预览上限，仅加载了截断预览；已阻止覆盖保存以防丢失尾部数据。"
             statusMessage = "大值截断只读保护"
             return
@@ -861,6 +868,8 @@ extension AppState {
 
         do {
             var exported: [[String: Any]] = []
+            var truncatedCount = 0
+            var binaryCount = 0
             for (idx, item) in targets.enumerated() {
                 let detail = try await backend.getRedisValue(
                     connectionId: id,
@@ -868,11 +877,15 @@ extension AppState {
                     key: item.key,
                     keyRawBase64: item.keyRawBase64
                 )
+                if detail.truncated { truncatedCount += 1 }
+                if detail.isBinary { binaryCount += 1 }
                 var record: [String: Any] = [
                     "key": detail.key,
                     "type": detail.redisType,
                     "ttl": detail.ttl,
                 ]
+                if detail.truncated { record["truncated"] = true }
+                if detail.isBinary { record["isBinary"] = true }
                 switch detail.redisType.lowercased() {
                 case "string":
                     record["value"] = detail.valueText
@@ -897,7 +910,14 @@ extension AppState {
 
             let data = try JSONSerialization.data(withJSONObject: exported, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: url, options: .atomic)
-            statusMessage = "已导出 \(exported.count) 个 Redis 键至 \(url.lastPathComponent)"
+            var warnings: [String] = []
+            if truncatedCount > 0 { warnings.append("\(truncatedCount) 个已截断") }
+            if binaryCount > 0 { warnings.append("\(binaryCount) 个含二进制") }
+            if warnings.isEmpty {
+                statusMessage = "已导出 \(exported.count) 个 Redis 键至 \(url.lastPathComponent)"
+            } else {
+                statusMessage = "已导出 \(exported.count) 个 Redis 键至 \(url.lastPathComponent)（注意：\(warnings.joined(separator: "、"))）"
+            }
         } catch {
             errorMessage = formatError(error)
             statusMessage = "导出 Redis 键失败"
@@ -936,6 +956,7 @@ extension AppState {
                 switch type {
                 case "hash":
                     if let dict = item["entries"] as? [String: Any] {
+                        try? await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil)
                         for (field, val) in dict {
                             try await backend.redisHashSet(
                                 connectionId: id,
@@ -950,6 +971,7 @@ extension AppState {
                     }
                 case "list":
                     if let arr = item["entries"] as? [Any] {
+                        try? await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil)
                         for val in arr {
                             try await backend.redisListPush(
                                 connectionId: id,
@@ -963,6 +985,7 @@ extension AppState {
                     }
                 case "set":
                     if let arr = item["entries"] as? [Any] {
+                        try? await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil)
                         for val in arr {
                             try await backend.redisSetAdd(
                                 connectionId: id,
@@ -976,6 +999,7 @@ extension AppState {
                     }
                 case "zset":
                     if let arr = item["entries"] as? [[String: Any]] {
+                        try? await backend.deleteRedisKey(connectionId: id, dbIndex: dbIndex, key: key, keyRawBase64: nil)
                         for entry in arr {
                             guard let member = entry["member"] as? String else { continue }
                             let score = (entry["score"] as? NSNumber)?.doubleValue ?? 0

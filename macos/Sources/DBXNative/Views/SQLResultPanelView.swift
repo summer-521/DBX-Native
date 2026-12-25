@@ -395,6 +395,7 @@ struct SQLResultPanelView: View {
                             pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
                             pendingInserts: isFilteringRows ? [] : appState.pendingInserts,
                             isEditable: appState.canEditCurrentGrid && !isFilteringRows,
+                            singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             tableName: tab.tableName,
                             sortColumn: tab.sortColumn,
@@ -528,16 +529,7 @@ struct SQLResultPanelView: View {
             Divider()
 
             HStack(spacing: 10) {
-                if appState.isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                let hasError = tab.errorMessage != nil || (appState.errorMessage?.isEmpty == false)
-                Text(appState.statusMessage)
-                    .font(.caption.monospacedDigit().weight(hasError ? .semibold : .regular))
-                    .foregroundStyle(hasError ? Color.red : Color.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                SQLResultStatusLabel(appState: appState, tabHasError: tab.errorMessage != nil)
 
                 Spacer(minLength: 8)
 
@@ -1244,4 +1236,24 @@ struct SQLResultPanelView: View {
         .background(.bar)
     }
 
+}
+
+private struct SQLResultStatusLabel: View {
+    let appState: AppState
+    let tabHasError: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if appState.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            let hasError = tabHasError || (appState.errorMessage?.isEmpty == false)
+            Text(appState.statusMessage)
+                .font(.caption.monospacedDigit().weight(hasError ? .semibold : .regular))
+                .foregroundStyle(hasError ? Color.red : Color.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
 }

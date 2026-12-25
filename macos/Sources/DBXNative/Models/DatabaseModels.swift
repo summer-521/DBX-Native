@@ -838,6 +838,38 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var defaultPageSize: Int = 1000
     var autoCompletionEnabled: Bool = true
     var appearance: AppAppearanceMode = .system
+    var gridSingleClickToEdit: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case editorFontSize
+        case defaultPageSize
+        case autoCompletionEnabled
+        case appearance
+        case gridSingleClickToEdit
+    }
+
+    init(
+        editorFontSize: Double = 12.0,
+        defaultPageSize: Int = 1000,
+        autoCompletionEnabled: Bool = true,
+        appearance: AppAppearanceMode = .system,
+        gridSingleClickToEdit: Bool = true
+    ) {
+        self.editorFontSize = editorFontSize
+        self.defaultPageSize = defaultPageSize
+        self.autoCompletionEnabled = autoCompletionEnabled
+        self.appearance = appearance
+        self.gridSingleClickToEdit = gridSingleClickToEdit
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        editorFontSize = try c.decodeIfPresent(Double.self, forKey: .editorFontSize) ?? 12.0
+        defaultPageSize = try c.decodeIfPresent(Int.self, forKey: .defaultPageSize) ?? 1000
+        autoCompletionEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCompletionEnabled) ?? true
+        appearance = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearance) ?? .system
+        gridSingleClickToEdit = try c.decodeIfPresent(Bool.self, forKey: .gridSingleClickToEdit) ?? true
+    }
 }
 
 struct SQLSnippet: Identifiable, Codable, Hashable, Sendable {

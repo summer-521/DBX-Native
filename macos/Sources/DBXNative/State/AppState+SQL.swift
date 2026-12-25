@@ -111,6 +111,9 @@ extension AppState {
             }
             return
         }
+        if runningQueriesByTab[tabID] != nil {
+            cancelActiveQuery(tabID: tabID)
+        }
         let hadTx = sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode
         sqlTabs.remove(at: idx)
         if hadTx {
@@ -747,25 +750,16 @@ extension AppState {
         return backend.isWriteSQL(engine: resolvedEngine, sql: sql)
     }
 
-    func cancelActiveQuery() {
-        let prevTask = activeQueryTask
-        let prevQueryID = activeQueryID
-        let prevQueryTabID = activeQueryTabID
-        let prevBusyToken = activeQueryBusyToken
-        activeQueryTask = nil
-        activeQueryID = nil
-        activeQueryRunID = nil
-        activeQueryTabID = nil
-        activeQueryBusyToken = nil
-        isQueryRunning = false
-        if let prevBusyToken {
-            endBusy(prevBusyToken)
+    func cancelActiveQuery(tabID: UUID? = nil) {
+        let queryKey = tabID ?? activeTabID ?? runningQueriesByTab.keys.first
+        guard let queryKey, let running = runningQueriesByTab.removeValue(forKey: queryKey) else {
+            return
         }
-        prevTask?.cancel()
-        if let prevQueryID {
-            Task { await backend.cancelQuery(queryId: prevQueryID) }
-        }
-        if let idx = tabIndex(for: prevQueryTabID ?? activeTabID) {
+        endBusy(running.busyToken)
+        running.task?.cancel()
+        let prevQueryID = running.queryID
+        Task { await backend.cancelQuery(queryId: prevQueryID) }
+        if let idx = tabIndex(for: queryKey) {
             let wasTx = sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
             let sessionID = sqlTabs[idx].id.uuidString
             if wasTx {
@@ -1075,30 +1069,23 @@ extension AppState {
             guard connectedIDs.contains(connID) else { return }
         }
 
-        let prevTask = activeQueryTask
-        let prevQueryID = activeQueryID
-        let prevBusyToken = activeQueryBusyToken
-        activeQueryTask = nil
-        activeQueryID = nil
-        activeQueryRunID = nil
-        activeQueryTabID = nil
-        activeQueryBusyToken = nil
-        prevTask?.cancel()
-        if let prevBusyToken {
-            endBusy(prevBusyToken)
-        }
-        if let prevQueryID {
+        let queryKey = resolvedTabID ?? Self.fallbackQueryTabKey
+        if let prev = runningQueriesByTab.removeValue(forKey: queryKey) {
+            prev.task?.cancel()
+            endBusy(prev.busyToken)
+            let prevQueryID = prev.queryID
             Task { await backend.cancelQuery(queryId: prevQueryID) }
         }
 
         let runID = UUID()
         let queryID = UUID().uuidString
         let busyToken = beginBusy()
-        activeQueryRunID = runID
-        activeQueryID = queryID
-        activeQueryTabID = resolvedTabID
-        activeQueryBusyToken = busyToken
-        isQueryRunning = true
+        runningQueriesByTab[queryKey] = RunningTabQuery(
+            runID: runID,
+            queryID: queryID,
+            busyToken: busyToken,
+            task: nil
+        )
         errorMessage = nil
         if let idx = tabIndex(for: resolvedTabID) {
             sqlTabs[idx].errorMessage = nil
@@ -1108,13 +1095,8 @@ extension AppState {
         let task = Task { @MainActor in
             defer {
                 endBusy(busyToken)
-                if activeQueryRunID == runID {
-                    isQueryRunning = false
-                    activeQueryTask = nil
-                    activeQueryID = nil
-                    activeQueryRunID = nil
-                    activeQueryTabID = nil
-                    activeQueryBusyToken = nil
+                if runningQueriesByTab[queryKey]?.runID == runID {
+                    runningQueriesByTab.removeValue(forKey: queryKey)
                 }
             }
 
@@ -1300,7 +1282,7 @@ extension AppState {
                     if let idx = tabIndex(for: resolvedTabID) {
                         sqlTabs[idx].statusMessage = "查询已取消"
                     }
-                    if activeQueryRunID == runID {
+                    if runningQueriesByTab[queryKey]?.runID == runID {
                         statusMessage = "查询已取消"
                     }
                     return
@@ -1340,7 +1322,9 @@ extension AppState {
                 )
             }
         }
-        activeQueryTask = task
+        if runningQueriesByTab[queryKey]?.runID == runID {
+            runningQueriesByTab[queryKey]?.task = task
+        }
         await task.value
     }
 

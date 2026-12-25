@@ -20,6 +20,13 @@ struct PendingGridDiscardPrompt {
     let onDiscard: @MainActor () async -> Void
 }
 
+struct RunningTabQuery {
+    let runID: UUID
+    let queryID: String
+    let busyToken: UUID
+    var task: Task<Void, Never>?
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -129,12 +136,14 @@ final class AppState {
     private var busyTokens: Set<UUID> = []
     @ObservationIgnored private var sessionTabsSaveTask: Task<Void, Never>?
     var isBusy: Bool { !busyTokens.isEmpty }
-    var isQueryRunning: Bool = false
-    var activeQueryTask: Task<Void, Never>?
-    var activeQueryRunID: UUID?
-    var activeQueryID: String?
-    var activeQueryTabID: UUID?
-    var activeQueryBusyToken: UUID?
+    var runningQueriesByTab: [UUID: RunningTabQuery] = [:]
+    static let fallbackQueryTabKey = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+    var isQueryRunning: Bool {
+        if let activeID = activeTabID {
+            return runningQueriesByTab[activeID] != nil
+        }
+        return !runningQueriesByTab.isEmpty
+    }
     var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
     var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
     var pendingGridDiscardPrompt: PendingGridDiscardPrompt?

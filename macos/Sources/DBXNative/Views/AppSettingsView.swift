@@ -61,6 +61,11 @@ struct AppSettingsView: View {
                     Text("1000 条 / 页").tag(1000)
                     Text("2000 条 / 页").tag(2000)
                 }
+                Picker("单元格编辑触发方式", selection: $appState.preferences.gridSingleClickToEdit) {
+                    Text("单击编辑").tag(true)
+                    Text("双击编辑").tag(false)
+                }
+                .pickerStyle(.segmented)
             }
         }
         .formStyle(.grouped)
