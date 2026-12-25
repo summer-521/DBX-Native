@@ -24,6 +24,13 @@ private struct RenameTableTarget: Identifiable {
     let oldName: String
 }
 
+private struct SidebarFlushRedisTarget: Identifiable {
+    let id = UUID()
+    let connectionID: String
+    let connectionName: String
+    let database: String
+}
+
 struct ContentView: View {
     @Bindable var appState: AppState
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -43,6 +50,7 @@ struct ContentView: View {
     @State private var resultSearchFilterRowsOnly: Bool = false
     @State private var resultSearchMatches: [CellCoordinate] = []
     @State private var resultSearchMatchIndex: Int = 0
+    @State private var resultSearchDebounceTask: Task<Void, Never>? = nil
     @FocusState private var isResultSearchFocused: Bool
     @State private var showColumnManagerPopover: Bool = false
     @State private var filteredGridCache: FilteredGridCache? = nil
@@ -51,6 +59,7 @@ struct ContentView: View {
     @State private var explainPlanRequest: ExplainPlanRequest? = nil
     @State private var renameTableTarget: RenameTableTarget? = nil
     @State private var renameTableInput: String = ""
+    @State private var pendingSidebarFlushRedisTarget: SidebarFlushRedisTarget? = nil
 
     private struct FilteredGridCache {
         let sourceResultID: UUID
@@ -490,6 +499,28 @@ struct ContentView: View {
             } else {
                 Text("首次连接 SSH 主机 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）。\nSHA-256 指纹：\(prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
             }
+        }
+        .alert(
+            "确认清空 Redis 数据库？",
+            isPresented: Binding(
+                get: { pendingSidebarFlushRedisTarget != nil },
+                set: { if !$0 { pendingSidebarFlushRedisTarget = nil } }
+            ),
+            presenting: pendingSidebarFlushRedisTarget
+        ) { target in
+            Button("取消", role: .cancel) {
+                pendingSidebarFlushRedisTarget = nil
+            }
+            Button("确认清空 (FLUSHDB)", role: .destructive) {
+                pendingSidebarFlushRedisTarget = nil
+                Task {
+                    appState.selectedProfileID = target.connectionID
+                    appState.selectedDatabase = target.database
+                    await appState.flushCurrentRedisDB()
+                }
+            }
+        } message: { target in
+            Text("将清空连接「\(target.connectionName)」中 \(target.database) 的全部 Key，操作不可撤销。")
         }
     }
 
@@ -1068,11 +1099,11 @@ struct ContentView: View {
                 }
                 Divider()
                 Button("清空库 (FLUSHDB)", role: .destructive) {
-                    Task {
-                        appState.selectedProfileID = profile.id
-                        appState.selectedDatabase = db.name
-                        await appState.flushCurrentRedisDB()
-                    }
+                    pendingSidebarFlushRedisTarget = SidebarFlushRedisTarget(
+                        connectionID: profile.id,
+                        connectionName: profile.name,
+                        database: db.name
+                    )
                 }
             }
         }
@@ -1836,11 +1867,20 @@ struct ContentView: View {
             filteredGridCache = nil
             refreshFilteredGridCache()
         }
-        .onChange(of: resultSearchText) { _, _ in
+        .onChange(of: resultSearchText) { _, newValue in
             selectedGridRows = []
             selectedGridCol = nil
             resultSearchMatchIndex = 0
-            refreshFilteredGridCache()
+            resultSearchDebounceTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                refreshFilteredGridCache()
+            } else {
+                resultSearchDebounceTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    refreshFilteredGridCache()
+                }
+            }
         }
         .onChange(of: resultSearchCaseSensitive) { _, _ in
             resultSearchMatchIndex = 0
@@ -2978,6 +3018,7 @@ struct ContentView: View {
                     .font(barFont)
                 }
 
+                let isFilteringRowsBar = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 2) {
                     Button {
                         appState.appendEmptyDraftRow()
@@ -2987,8 +3028,8 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .font(barFont)
-                    .disabled(!appState.canEditCurrentGrid)
-                    .help("在表格底部新增空白草稿行（支持双击填值，统一事务提交）")
+                    .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
+                    .help(isFilteringRowsBar ? "请先取消「仅显示筛选行」后再在表格底部新增草稿行" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交）")
 
                     Menu {
                         Button {
@@ -2996,7 +3037,7 @@ struct ContentView: View {
                         } label: {
                             Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
                         }
-                        .disabled(!appState.canEditCurrentGrid)
+                        .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
 
                         Button {
                             if let sel = appState.selectedRowIndex {
@@ -3007,6 +3048,7 @@ struct ContentView: View {
                         }
                         .disabled(
                             !appState.canEditCurrentGrid
+                            || isFilteringRowsBar
                             || appState.selectedRowIndex == nil
                             || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
                         )

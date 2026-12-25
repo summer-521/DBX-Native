@@ -172,11 +172,10 @@ final class StreamingSQLStatementReader {
             }
 
             if let tag = dollarQuoteTag {
-                let tagChars = Array(tag)
-                if i + tagChars.count <= n && Array(chars[i..<(i + tagChars.count)]) == tagChars {
-                    current.append(contentsOf: tagChars)
+                if matchesSequence(chars, at: i, pattern: tag) {
+                    current.append(contentsOf: tag)
                     dollarQuoteTag = nil
-                    i += tagChars.count
+                    i += tag.count
                 } else {
                     current.append(ch)
                     i += 1
@@ -295,7 +294,7 @@ final class StreamingSQLStatementReader {
             }
 
             // Check active delimiter
-            if delimLen > 0 && i + delimLen <= n && Array(chars[i..<(i + delimLen)]) == delimChars {
+            if delimLen > 0 && matchesSequence(chars, at: i, pattern: delimChars) {
                 let stmt = current.trimmingCharacters(in: .whitespacesAndNewlines)
                 current.removeAll(keepingCapacity: true)
                 if !stmt.isEmpty && !isOnlyComments(stmt) {
@@ -311,6 +310,23 @@ final class StreamingSQLStatementReader {
         atLineStart = true
     }
 
+    private func matchesSequence<S: Collection>(
+        _ chars: [Character],
+        at start: Int,
+        pattern: S
+    ) -> Bool where S.Element == Character {
+        let len = pattern.count
+        guard start + len <= chars.count else { return false }
+        var idx = start
+        for expected in pattern {
+            if chars[idx] != expected {
+                return false
+            }
+            idx += 1
+        }
+        return true
+    }
+
     private func isOnlyComments(_ sql: String) -> Bool {
         var s = sql.trimmingCharacters(in: .whitespacesAndNewlines)
         while !s.isEmpty {
@@ -321,6 +337,10 @@ final class StreamingSQLStatementReader {
                     return true
                 }
             } else if s.hasPrefix("/*") {
+                // MySQL 条件注释 /*!50003 ... */ 是可执行语句，不应按纯注释丢弃
+                if !isPostgreSQL && s.hasPrefix("/*!") {
+                    return false
+                }
                 if let end = s.range(of: "*/") {
                     s = String(s[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {

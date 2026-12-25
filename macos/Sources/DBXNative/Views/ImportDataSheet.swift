@@ -838,7 +838,9 @@ struct ImportDataSheet: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("导入失败")
                             .font(.headline)
-                        Text("事务已回滚，目标表数据未被修改")
+                        Text(importedRowCount > 0
+                            ? "当前批次已回滚，但此前已分批提交 \(importedRowCount) 行数据，请检查目标表"
+                            : "事务已回滚，目标表数据未被修改")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

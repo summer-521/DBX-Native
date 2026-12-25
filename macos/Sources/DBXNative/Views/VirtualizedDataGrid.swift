@@ -143,11 +143,29 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 tableView.reloadData()
             }
         } else if searchChanged && tableView.editedRow == -1 {
+            let queryOrCaseChanged = coordinator.lastSearchQuery != searchQuery
+                || coordinator.lastSearchCaseSensitive != searchCaseSensitive
             coordinator.lastSearchQuery = searchQuery
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
             let prevMatch = coordinator.lastActiveSearchMatch
             coordinator.lastActiveSearchMatch = activeSearchMatch
-            tableView.reloadData()
+            if queryOrCaseChanged {
+                tableView.reloadData()
+            } else {
+                var rowsToReload = IndexSet()
+                var colsToReload = IndexSet()
+                for m in [prevMatch, activeSearchMatch].compactMap({ $0 }) {
+                    if m.row >= 0, m.row < totalRows {
+                        rowsToReload.insert(m.row)
+                    }
+                    if let visualCol = coordinator.tableColumnIndex(forDataCol: m.col, in: tableView) {
+                        colsToReload.insert(visualCol)
+                    }
+                }
+                if !rowsToReload.isEmpty && !colsToReload.isEmpty {
+                    tableView.reloadData(forRowIndexes: rowsToReload, columnIndexes: colsToReload)
+                }
+            }
             if let match = activeSearchMatch, match != prevMatch,
                match.row >= 0, match.row < result.rows.count
             {
@@ -549,6 +567,12 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func rebuildColumns(for tableView: NSTableView, result: QueryResultSet) {
+            var preservedWidths: [String: CGFloat] = [:]
+            for existingCol in tableView.tableColumns {
+                if let oldIdx = dataColIndex(for: existingCol), oldIdx < lastColumns.count {
+                    preservedWidths[lastColumns[oldIdx]] = existingCol.width
+                }
+            }
             for col in tableView.tableColumns {
                 tableView.removeTableColumn(col)
             }
@@ -587,7 +611,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 let typeLabel = idx < result.columnTypes.count ? " (\(result.columnTypes[idx]))" : ""
                 let pinPrefix = pinnedSet.contains(name) ? "📌 " : ""
                 col.title = pinPrefix + name + typeLabel
-                col.width = max(120, min(260, CGFloat(name.count * 10 + 70)))
+                col.width = preservedWidths[name] ?? max(120, min(260, CGFloat(name.count * 10 + 70)))
                 col.minWidth = 70
                 col.resizingMask = [.userResizingMask]
                 tableView.addTableColumn(col)

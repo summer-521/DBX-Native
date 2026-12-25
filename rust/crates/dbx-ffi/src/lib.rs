@@ -193,26 +193,78 @@ pub struct NativeRedisValueDetail {
 }
 
 const MAX_PG_POOLS_PER_CONNECTION: usize = 8;
+const MAX_REDIS_DB_CONNS_PER_CONNECTION: usize = 16;
+const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PUBSUB_BUFFER_MESSAGES: usize = 500;
+const MAX_PUBSUB_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 struct PgPoolEntry {
     pool: deadpool_postgres::Pool,
     last_used: AtomicU64,
 }
 
-struct RedisPoolState {
-    conn: redis::aio::MultiplexedConnection,
-    selected_db: Option<u32>,
+struct RedisDirectPool {
+    conns: RwLock<HashMap<u32, redis::aio::MultiplexedConnection>>,
+    init_lock: tokio::sync::Mutex<()>,
+}
+
+impl RedisDirectPool {
+    fn new(initial_db: u32, conn: redis::aio::MultiplexedConnection) -> Self {
+        let mut map = HashMap::new();
+        map.insert(initial_db, conn);
+        Self {
+            conns: RwLock::new(map),
+            init_lock: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 enum RedisActivePool {
-    Direct(tokio::sync::Mutex<RedisPoolState>),
+    Direct(RedisDirectPool),
     Cluster(redis_driver::RedisClusterPool),
 }
 
 struct PubSubSessionEntry {
     connection_id: String,
     cancel_token: CancellationToken,
-    messages: Arc<std::sync::Mutex<std::collections::VecDeque<NativeRedisPubSubMessage>>>,
+    messages: Arc<std::sync::Mutex<PubSubMessageBuffer>>,
+}
+
+struct PubSubMessageBuffer {
+    queue: std::collections::VecDeque<NativeRedisPubSubMessage>,
+    total_bytes: usize,
+}
+
+impl PubSubMessageBuffer {
+    fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::with_capacity(128),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, msg: NativeRedisPubSubMessage) {
+        let msg_bytes = msg.channel.len()
+            + msg.pattern.as_ref().map_or(0, String::len)
+            + msg.payload.len();
+        while self.queue.len() >= MAX_PUBSUB_BUFFER_MESSAGES
+            || (self.total_bytes + msg_bytes > MAX_PUBSUB_BUFFER_BYTES && !self.queue.is_empty())
+        {
+            if let Some(evicted) = self.queue.pop_front() {
+                let evicted_bytes = evicted.channel.len()
+                    + evicted.pattern.as_ref().map_or(0, String::len)
+                    + evicted.payload.len();
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(msg_bytes);
+        self.queue.push_back(msg);
+    }
+
+    fn drain_all(&mut self) -> Vec<NativeRedisPubSubMessage> {
+        self.total_bytes = 0;
+        self.queue.drain(..).collect()
+    }
 }
 
 enum ActivePool {
@@ -245,12 +297,24 @@ enum PinnedTxConn {
 struct TxSessionEntry {
     connection_id: String,
     conn: tokio::sync::Mutex<Option<PinnedTxConn>>,
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+impl TxSessionEntry {
+    fn cancel_in_flight(&self) {
+        if let Ok(guard) = self.active_cancel.lock() {
+            if let Some(token) = guard.as_ref() {
+                token.cancel();
+            }
+        }
+    }
 }
 
 async fn close_pinned_tx_entry(entry: Arc<TxSessionEntry>) {
-    let taken = {
-        let mut guard = entry.conn.lock().await;
-        guard.take()
+    entry.cancel_in_flight();
+    let taken = match tokio::time::timeout(Duration::from_secs(5), entry.conn.lock()).await {
+        Ok(mut guard) => guard.take(),
+        Err(_) => return,
     };
     let Some(conn) = taken else { return };
     match conn {
@@ -272,7 +336,7 @@ pub struct DbxNativeEngine {
     pools: RwLock<HashMap<String, Arc<ActiveConnectionEntry>>>,
     active_queries: std::sync::Mutex<HashMap<String, (String, CancellationToken)>>,
     tx_sessions: RwLock<HashMap<String, Arc<TxSessionEntry>>>,
-    pubsub_sessions: RwLock<HashMap<String, Arc<PubSubSessionEntry>>>,
+    pubsub_sessions: Arc<RwLock<HashMap<String, Arc<PubSubSessionEntry>>>>,
 }
 
 struct CleanupGuard<T, F: FnOnce(T)> {
@@ -329,16 +393,17 @@ impl<'a> Drop for ActiveQueryGuard<'a> {
 }
 
 async fn close_connection_entry(entry: Arc<ActiveConnectionEntry>) {
-    if let ActivePool::PostgreSql { pools, .. } = &entry.pool {
-        let guard = pools.read().await;
-        for pg_entry in guard.values() {
-            pg_entry.pool.close();
+    match &entry.pool {
+        ActivePool::PostgreSql { pools, .. } => {
+            let guard = pools.read().await;
+            for pg_entry in guard.values() {
+                pg_entry.pool.close();
+            }
         }
-    }
-    if let Ok(owned) = Arc::try_unwrap(entry) {
-        if let ActivePool::MySql(pool) = owned.pool {
-            let _ = tokio::time::timeout(Duration::from_secs(3), pool.disconnect()).await;
+        ActivePool::MySql(pool) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), pool.clone().disconnect()).await;
         }
+        ActivePool::Redis(_) => {}
     }
 }
 
@@ -535,7 +600,13 @@ fn is_allowed_redis_ops_command(raw: &str) -> bool {
         ),
         "CONFIG" => sub_upper == "GET",
         "PUBSUB" | "PUBLISH" => true,
-        "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => true,
+        "EVAL" | "EVALSHA" => {
+            let upper = raw.to_ascii_uppercase();
+            !["FLUSHALL", "FLUSHDB", "SHUTDOWN", "DEBUG", "REPLICAOF", "SLAVEOF"]
+                .iter()
+                .any(|blocked| upper.contains(blocked))
+        }
+        "EVAL_RO" | "EVALSHA_RO" => true,
         "SCRIPT" => matches!(sub_upper.as_str(), "EXISTS" | "LOAD"),
         "CLUSTER" => matches!(
             sub_upper.as_str(),
@@ -570,22 +641,6 @@ fn resolve_redis_key_bytes(key: &str, key_raw_base64: Option<&str>) -> Result<Ve
         redis_driver::redis_key_raw_to_bytes(raw_b64).map_err(|e| DbxError::Query { message: e })
     } else {
         Ok(key.as_bytes().to_vec())
-    }
-}
-
-async fn ensure_redis_db(state: &mut RedisPoolState, db_index: u32) -> Result<(), DbxError> {
-    if state.selected_db == Some(db_index) {
-        return Ok(());
-    }
-    match redis_driver::select_db(&mut state.conn, db_index).await {
-        Ok(()) => {
-            state.selected_db = Some(db_index);
-            Ok(())
-        }
-        Err(e) => {
-            state.selected_db = None;
-            Err(DbxError::Query { message: e })
-        }
     }
 }
 
@@ -642,24 +697,79 @@ fn to_redis_driver_config(
     c
 }
 
-async fn lock_redis_db<'a>(
-    entry: &'a ActiveConnectionEntry,
+async fn get_redis_direct_conn(
+    entry: &ActiveConnectionEntry,
     db_index: u32,
     op: &str,
-) -> Result<tokio::sync::MutexGuard<'a, RedisPoolState>, DbxError> {
-    match &entry.pool {
-        ActivePool::Redis(RedisActivePool::Direct(state_lock)) => {
-            let mut state = state_lock.lock().await;
-            ensure_redis_db(&mut state, db_index).await?;
-            Ok(state)
+) -> Result<redis::aio::MultiplexedConnection, DbxError> {
+    let direct_pool = match &entry.pool {
+        ActivePool::Redis(RedisActivePool::Direct(pool)) => pool,
+        ActivePool::Redis(RedisActivePool::Cluster(_)) => {
+            return Err(DbxError::Unsupported {
+                message: format!("{op} expected direct Redis pool"),
+            });
         }
-        ActivePool::Redis(RedisActivePool::Cluster(_)) => Err(DbxError::Unsupported {
-            message: format!("{op} expected direct Redis pool"),
-        }),
-        _ => Err(DbxError::Unsupported {
-            message: format!("{op} is only valid for Redis connections"),
-        }),
+        _ => {
+            return Err(DbxError::Unsupported {
+                message: format!("{op} is only valid for Redis connections"),
+            });
+        }
+    };
+
+    if let Some(conn) = direct_pool.conns.read().await.get(&db_index).cloned() {
+        return Ok(conn);
     }
+
+    let _init_guard = direct_pool.init_lock.lock().await;
+    if let Some(conn) = direct_pool.conns.read().await.get(&db_index).cloned() {
+        return Ok(conn);
+    }
+
+    let timeout = Duration::from_secs(10);
+    let mode = entry.config.redis_mode.unwrap_or(NativeRedisMode::Standalone);
+    let mut conn = match mode {
+        NativeRedisMode::Standalone => {
+            let db_str = db_index.to_string();
+            let url = build_connection_url(
+                &entry.config,
+                &entry.effective_host,
+                entry.effective_port,
+                Some(&db_str),
+            );
+            redis_driver::connect(&url, timeout)
+                .await
+                .map_err(|e| DbxError::Connection { message: e })?
+        }
+        NativeRedisMode::Sentinel => {
+            let mut db_cfg = entry.config.clone();
+            db_cfg.database = Some(db_index.to_string());
+            let driver_cfg =
+                to_redis_driver_config(&db_cfg, &entry.effective_host, entry.effective_port);
+            let direct = redis_driver::connect_sentinel(&driver_cfg)
+                .await
+                .map_err(|e| DbxError::Connection { message: e })?;
+            let mut c = direct.lock().await.clone();
+            redis_driver::select_db(&mut c, db_index)
+                .await
+                .map_err(|e| DbxError::Query { message: e })?;
+            c
+        }
+        NativeRedisMode::Cluster => {
+            return Err(DbxError::Unsupported {
+                message: format!("{op} expected direct Redis pool"),
+            });
+        }
+    };
+
+    let _ = &mut conn;
+    let mut map = direct_pool.conns.write().await;
+    if map.len() >= MAX_REDIS_DB_CONNS_PER_CONNECTION {
+        if let Some(&evict_key) = map.keys().find(|&&k| k != db_index) {
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(db_index, conn.clone());
+    Ok(conn)
 }
 
 fn group_foreign_keys(rows: Vec<dbx_types::types::ForeignKeyInfo>) -> Vec<NativeForeignKeyInfo> {
@@ -737,12 +847,31 @@ fn strip_leading_sql_comments<'a>(stmt: &'a str, allow_hash_comment: bool) -> &'
     rest
 }
 
-fn leading_keyword_upper(stmt: &str) -> String {
-    let rest = strip_leading_sql_comments(stmt, true);
+fn leading_keyword_upper(stmt: &str, allow_hash_comment: bool) -> String {
+    let rest = strip_leading_sql_comments(stmt, allow_hash_comment);
     rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or("")
         .to_ascii_uppercase()
+}
+
+fn alter_statement_drops_object(stmt: &str, allow_hash_comment: bool) -> bool {
+    let rest = strip_leading_sql_comments(stmt, allow_hash_comment);
+    let tokens: Vec<String> = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    if tokens.first().map(String::as_str) != Some("ALTER") {
+        return false;
+    }
+    tokens.windows(2).any(|w| {
+        w[0] == "DROP"
+            && matches!(
+                w[1].as_str(),
+                "COLUMN" | "PARTITION" | "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "INDEX" | "KEY"
+            )
+    })
 }
 
 #[uniffi::export]
@@ -780,6 +909,7 @@ pub fn check_sql_risk(engine: NativeEngineKind, sql: String) -> Option<String> {
         return None;
     }
     let db_type = to_dbx_database_type(engine);
+    let allow_hash = matches!(engine, NativeEngineKind::MySql | NativeEngineKind::MariaDb);
     let statements = sql_core::split_sql_statements_for_database(&sql, db_type);
     for stmt in statements {
         let trimmed = stmt.trim();
@@ -788,7 +918,7 @@ pub fn check_sql_risk(engine: NativeEngineKind, sql: String) -> Option<String> {
         }
         let risk = sql_risk::classify_sql_risk_for_database(trimmed, db_type).ok();
         let is_dangerous = sql_risk::is_dangerous_sql_for_database(trimmed, db_type);
-        let leading = leading_keyword_upper(trimmed);
+        let leading = leading_keyword_upper(trimmed, allow_hash);
 
         match risk {
             Some(sql_risk::SqlRisk::ReadOnly) => continue,
@@ -809,6 +939,12 @@ pub fn check_sql_risk(engine: NativeEngineKind, sql: String) -> Option<String> {
                 }
                 if leading == "TRUNCATE" {
                     return Some("检测到 TRUNCATE 清空表语句，将删除整张表的全部数据。".to_string());
+                }
+                if leading == "REVOKE" {
+                    return Some("检测到 REVOKE 权限回收语句，可能影响现有账号访问。".to_string());
+                }
+                if leading == "ALTER" && alter_statement_drops_object(trimmed, allow_hash) {
+                    return Some("检测到包含 DROP 操作的 ALTER 语句，将删除列/分区/约束且可能造成数据丢失。".to_string());
                 }
             }
             Some(sql_risk::SqlRisk::Transaction) => {}
@@ -1003,22 +1139,28 @@ impl DbxNativeEngine {
                         tokio::select! {
                             biased;
                             _ = token.cancelled() => None,
-                            res = mysql_driver::execute_query_on_conn_with_max_rows(
+                            res = mysql_driver::execute_query_on_conn_with_limits(
                                 conn,
                                 &sql,
                                 false,
                                 row_limit,
+                                Some(DEFAULT_MAX_RESULT_BYTES),
+                                &[],
                                 mysql_driver::MySqlQueryDialect::default(),
+                                None,
                             ) => Some(res),
                         }
                     } else {
                         Some(
-                            mysql_driver::execute_query_on_conn_with_max_rows(
+                            mysql_driver::execute_query_on_conn_with_limits(
                                 conn,
                                 &sql,
                                 false,
                                 row_limit,
+                                Some(DEFAULT_MAX_RESULT_BYTES),
+                                &[],
                                 mysql_driver::MySqlQueryDialect::default(),
+                                None,
                             )
                             .await,
                         )
@@ -1028,7 +1170,7 @@ impl DbxNativeEngine {
                 match query_res {
                     Some(Ok(res)) => {
                         let _ = guard.disarm();
-                        res
+                        res.result
                     }
                     Some(Err(e)) => {
                         let _ = guard.disarm();
@@ -1165,7 +1307,7 @@ impl DbxNativeEngine {
             pools: RwLock::new(HashMap::new()),
             active_queries: std::sync::Mutex::new(HashMap::new()),
             tx_sessions: RwLock::new(HashMap::new()),
-            pubsub_sessions: RwLock::new(HashMap::new()),
+            pubsub_sessions: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -1215,11 +1357,9 @@ impl DbxNativeEngine {
                             .await
                             .map_err(|e| DbxError::Connection { message: e })?;
                         let initial_db = parse_redis_db_index(config.database.as_deref());
-                        ActivePool::Redis(RedisActivePool::Direct(tokio::sync::Mutex::new(
-                            RedisPoolState {
-                                conn,
-                                selected_db: Some(initial_db),
-                            },
+                        ActivePool::Redis(RedisActivePool::Direct(RedisDirectPool::new(
+                            initial_db,
+                            conn,
                         )))
                     }
                     NativeRedisMode::Sentinel => {
@@ -1227,12 +1367,16 @@ impl DbxNativeEngine {
                         let direct = redis_driver::connect_sentinel(&driver_cfg)
                             .await
                             .map_err(|e| DbxError::Connection { message: e })?;
-                        let conn = direct.lock().await.clone();
-                        ActivePool::Redis(RedisActivePool::Direct(tokio::sync::Mutex::new(
-                            RedisPoolState {
-                                conn,
-                                selected_db: None,
-                            },
+                        let mut conn = direct.lock().await.clone();
+                        let initial_db = parse_redis_db_index(config.database.as_deref());
+                        if initial_db != 0 {
+                            redis_driver::select_db(&mut conn, initial_db)
+                                .await
+                                .map_err(|e| DbxError::Connection { message: e })?;
+                        }
+                        ActivePool::Redis(RedisActivePool::Direct(RedisDirectPool::new(
+                            initial_db,
+                            conn,
                         )))
                     }
                     NativeRedisMode::Cluster => {
@@ -1368,9 +1512,10 @@ impl DbxNativeEngine {
             }
             ActivePool::Redis(redis_pool) => {
                 let dbs = match redis_pool {
-                    RedisActivePool::Direct(state_lock) => {
-                        let mut state = state_lock.lock().await;
-                        redis_driver::list_databases(&mut state.conn)
+                    RedisActivePool::Direct(_) => {
+                        let initial_db = parse_redis_db_index(entry.config.database.as_deref());
+                        let mut conn = get_redis_direct_conn(&entry, initial_db, "list_databases").await?;
+                        redis_driver::list_databases(&mut conn)
                             .await
                             .map_err(|e| DbxError::Query { message: e })?
                     }
@@ -2548,6 +2693,7 @@ impl DbxNativeEngine {
         let tx_entry = Arc::new(TxSessionEntry {
             connection_id,
             conn: tokio::sync::Mutex::new(Some(pinned)),
+            active_cancel: std::sync::Mutex::new(None),
         });
         let replaced = self.tx_sessions.write().await.insert(session_id, tx_entry);
         if let Some(prev) = replaced {
@@ -2572,27 +2718,35 @@ impl DbxNativeEngine {
             message: "当前标签页的手动事务会话已失效，请重新开启手动事务。".into(),
         })?;
 
-        let cancel_token = query_id
+        let token = CancellationToken::new();
+        let mut active_guard = query_id
             .as_deref()
             .filter(|id| !id.is_empty())
             .map(|id| {
-                let token = CancellationToken::new();
                 if let Ok(mut guard) = self.active_queries.lock() {
                     guard.insert(id.to_string(), (tx_entry.connection_id.clone(), token.clone()));
                 }
-                (id.to_string(), token)
+                ActiveQueryGuard {
+                    map: &self.active_queries,
+                    query_id: id.to_string(),
+                    token: token.clone(),
+                    completed: false,
+                }
             });
-
-        let mut active_guard = cancel_token.as_ref().map(|(qid, token)| ActiveQueryGuard {
-            map: &self.active_queries,
-            query_id: qid.clone(),
-            token: token.clone(),
-            completed: false,
-        });
 
         let row_limit = max_rows.map(|v| v as usize);
         let mut conn_guard = tx_entry.conn.lock().await;
+        if let Ok(mut cancel_slot) = tx_entry.active_cancel.lock() {
+            *cancel_slot = Some(token.clone());
+        }
+        let tx_cancel_cleanup = CleanupGuard::new(Arc::clone(&tx_entry), |entry| {
+            if let Ok(mut cancel_slot) = entry.active_cancel.lock() {
+                *cancel_slot = None;
+            }
+        });
+
         let Some(pinned) = conn_guard.as_mut() else {
+            drop(tx_cancel_cleanup);
             return Err(DbxError::Query {
                 message: "当前标签页的手动事务会话已关闭，请重新开启手动事务。".into(),
             });
@@ -2600,33 +2754,23 @@ impl DbxNativeEngine {
 
         let exec_result = match pinned {
             PinnedTxConn::MySql(conn) => {
-                let query_res = if let Some((_, ref token)) = cancel_token {
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => None,
-                        res = mysql_driver::execute_query_on_conn_with_max_rows(
-                            conn,
-                            &sql,
-                            false,
-                            row_limit,
-                            mysql_driver::MySqlQueryDialect::default(),
-                        ) => Some(res),
-                    }
-                } else {
-                    Some(
-                        mysql_driver::execute_query_on_conn_with_max_rows(
-                            conn,
-                            &sql,
-                            false,
-                            row_limit,
-                            mysql_driver::MySqlQueryDialect::default(),
-                        )
-                        .await,
-                    )
+                let query_res = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    res = mysql_driver::execute_query_on_conn_with_limits(
+                        conn,
+                        &sql,
+                        false,
+                        row_limit,
+                        Some(DEFAULT_MAX_RESULT_BYTES),
+                        &[],
+                        mysql_driver::MySqlQueryDialect::default(),
+                        None,
+                    ) => Some(res),
                 };
 
                 match query_res {
-                    Some(Ok(res)) => Ok(res),
+                    Some(Ok(res)) => Ok(res.result),
                     Some(Err(e)) => Err(DbxError::Query { message: e }),
                     None => {
                         let kill_opts = conn.opts().clone();
@@ -2654,19 +2798,15 @@ impl DbxNativeEngine {
                 cancel_context,
             } => {
                 let limit = row_limit.unwrap_or(10_000);
-                let query_res = if let Some((_, ref token)) = cancel_token {
-                    let pg_cancel = client.cancel_token();
-                    let cancel_ctx = cancel_context.clone();
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => {
-                            pg_driver::cancel_postgres_query(pg_cancel, cancel_ctx.as_ref(), Duration::from_secs(5)).await;
-                            None
-                        }
-                        res = pg_driver::execute_query_on_client_unnamed(client, &sql, limit) => Some(res),
+                let pg_cancel = client.cancel_token();
+                let cancel_ctx = cancel_context.clone();
+                let query_res = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        pg_driver::cancel_postgres_query(pg_cancel, cancel_ctx.as_ref(), Duration::from_secs(5)).await;
+                        None
                     }
-                } else {
-                    Some(pg_driver::execute_query_on_client_unnamed(client, &sql, limit).await)
+                    res = pg_driver::execute_query_on_client_unnamed(client, &sql, limit) => Some(res),
                 };
 
                 match query_res {
@@ -2687,6 +2827,7 @@ impl DbxNativeEngine {
             }
         };
 
+        drop(tx_cancel_cleanup);
         if let Some(ref mut g) = active_guard {
             g.completed = true;
         }
@@ -2730,6 +2871,7 @@ impl DbxNativeEngine {
             });
         };
 
+        let mut must_discard = false;
         let res: Result<(), DbxError> = match pinned {
             PinnedTxConn::MySql(conn) => {
                 if let Err(e) =
@@ -2746,8 +2888,11 @@ impl DbxNativeEngine {
                     )
                     .await
                     .map(|_| ())
-                    .map_err(|e| DbxError::Query {
-                        message: format_mysql_tx_error(e),
+                    .map_err(|e| {
+                        must_discard = true;
+                        DbxError::Query {
+                            message: format_mysql_tx_error(e),
+                        }
                     })
                 } else {
                     Ok(())
@@ -2760,6 +2905,7 @@ impl DbxNativeEngine {
                     })
                 } else if reopen {
                     if let Err(e) = client.batch_execute("BEGIN").await {
+                        must_discard = true;
                         Err(DbxError::Query {
                             message: pg_driver::pg_error_to_string_plain(e),
                         })
@@ -2769,8 +2915,11 @@ impl DbxNativeEngine {
                             s,
                             pg_driver::PostgresSearchPathContext::LocalTransaction,
                         );
-                        client.batch_execute(&set_path).await.map_err(|e| DbxError::Query {
-                            message: pg_driver::pg_error_to_string_plain(e),
+                        client.batch_execute(&set_path).await.map_err(|e| {
+                            must_discard = true;
+                            DbxError::Query {
+                                message: pg_driver::pg_error_to_string_plain(e),
+                            }
                         })
                     } else {
                         Ok(())
@@ -2781,7 +2930,20 @@ impl DbxNativeEngine {
             }
         };
 
-        if res.is_ok() && !reopen {
+        if must_discard {
+            let taken = conn_guard.take();
+            drop(conn_guard);
+            self.tx_sessions.write().await.remove(&session_id);
+            match taken {
+                Some(PinnedTxConn::MySql(c)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), c.disconnect()).await;
+                }
+                Some(PinnedTxConn::PostgreSql { client, .. }) => {
+                    let _ = deadpool_postgres::Object::take(client);
+                }
+                None => {}
+            }
+        } else if res.is_ok() && !reopen {
             let _ = conn_guard.take();
             drop(conn_guard);
             self.tx_sessions.write().await.remove(&session_id);
@@ -2909,10 +3071,9 @@ impl DbxNativeEngine {
     ) -> Result<NativeRedisScanPage, DbxError> {
         let entry = self.get_entry(&connection_id).await?;
         let page = match &entry.pool {
-            ActivePool::Redis(RedisActivePool::Direct(state_lock)) => {
-                let mut state = state_lock.lock().await;
-                ensure_redis_db(&mut state, db_index).await?;
-                redis_driver::scan_keys_page(&mut state.conn, cursor, &pattern, count as usize)
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_scan_keys").await?;
+                redis_driver::scan_keys_batch(&mut conn, cursor, &pattern, count as usize, 8, true)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
             }
@@ -2961,8 +3122,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_delete_key").await?;
-                redis_driver::delete_key(&mut state.conn, &key_bytes)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_delete_key").await?;
+                redis_driver::delete_key(&mut conn, &key_bytes)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -2992,8 +3153,8 @@ impl DbxNativeEngine {
         let old_key_bytes = resolve_redis_key_bytes(&old_key, old_key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_rename_key").await?;
-                redis_driver::rename_key(&mut state.conn, &old_key_bytes, new_key.as_bytes())
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_rename_key").await?;
+                redis_driver::rename_key(&mut conn, &old_key_bytes, new_key.as_bytes())
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3015,8 +3176,8 @@ impl DbxNativeEngine {
         let entry = self.get_entry(&connection_id).await?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_flush_db").await?;
-                redis_driver::flush_db(&mut state.conn)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_flush_db").await?;
+                redis_driver::flush_db(&mut conn)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3043,8 +3204,8 @@ impl DbxNativeEngine {
 
         let val = match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_get_value").await?;
-                redis_driver::get_value(&mut state.conn, &key_bytes)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_value").await?;
+                redis_driver::get_value(&mut conn, &key_bytes)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
             }
@@ -3185,8 +3346,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_set_string").await?;
-                redis_driver::set_string(&mut state.conn, &key_bytes, &value, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_string").await?;
+                redis_driver::set_string(&mut conn, &key_bytes, &value, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3216,8 +3377,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_set_ttl").await?;
-                redis_driver::set_ttl(&mut state.conn, &key_bytes, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_ttl").await?;
+                redis_driver::set_ttl(&mut conn, &key_bytes, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3249,8 +3410,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_hash_set").await?;
-                redis_driver::hash_set(&mut state.conn, &key_bytes, &field, &value, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_hash_set").await?;
+                redis_driver::hash_set(&mut conn, &key_bytes, &field, &value, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3280,8 +3441,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_hash_del").await?;
-                redis_driver::hash_del(&mut state.conn, &key_bytes, &field)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_hash_del").await?;
+                redis_driver::hash_del(&mut conn, &key_bytes, &field)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3312,9 +3473,9 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_list_push").await?;
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_list_push").await?;
                 redis_driver::list_push(
-                    &mut state.conn,
+                    &mut conn,
                     &key_bytes,
                     &value,
                     ttl,
@@ -3356,8 +3517,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_list_set").await?;
-                redis_driver::list_set(&mut state.conn, &key_bytes, index, &value)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_list_set").await?;
+                redis_driver::list_set(&mut conn, &key_bytes, index, &value)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3387,8 +3548,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_list_remove").await?;
-                redis_driver::list_remove(&mut state.conn, &key_bytes, index)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_list_remove").await?;
+                redis_driver::list_remove(&mut conn, &key_bytes, index)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3419,8 +3580,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_set_add").await?;
-                redis_driver::set_add(&mut state.conn, &key_bytes, &member, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_add").await?;
+                redis_driver::set_add(&mut conn, &key_bytes, &member, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3450,8 +3611,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_set_remove").await?;
-                redis_driver::set_remove(&mut state.conn, &key_bytes, &member)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_remove").await?;
+                redis_driver::set_remove(&mut conn, &key_bytes, &member)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3483,8 +3644,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_zadd").await?;
-                redis_driver::zadd(&mut state.conn, &key_bytes, &member, score, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_zadd").await?;
+                redis_driver::zadd(&mut conn, &key_bytes, &member, score, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3514,8 +3675,8 @@ impl DbxNativeEngine {
         let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_zrem").await?;
-                redis_driver::zrem(&mut state.conn, &key_bytes, &member)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_zrem").await?;
+                redis_driver::zrem(&mut conn, &key_bytes, &member)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3550,8 +3711,8 @@ impl DbxNativeEngine {
         let pairs = vec![(field, value)];
         match &entry.pool {
             ActivePool::Redis(RedisActivePool::Direct(_)) => {
-                let mut state = lock_redis_db(&entry, db_index, "redis_stream_add").await?;
-                redis_driver::stream_add(&mut state.conn, &key_bytes, effective_id, &pairs, ttl)
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_stream_add").await?;
+                redis_driver::stream_add(&mut conn, &key_bytes, effective_id, &pairs, ttl)
                     .await
                     .map_err(|e| DbxError::Query { message: e })
             }
@@ -3579,15 +3740,19 @@ impl DbxNativeEngine {
         let skip_safety = is_allowed_redis_ops_command(&command);
 
         match &entry.pool {
-            ActivePool::Redis(RedisActivePool::Direct(state_lock)) => {
-                let res = {
-                    let mut state = state_lock.lock().await;
-                    // Console command may execute SELECT directly, so invalidate cached DB index.
-                    state.selected_db = None;
-                    redis_driver::execute_console_command(&mut state.conn, db_index, &command, skip_safety)
-                        .await
-                        .map_err(|e| DbxError::Query { message: e })?
-                };
+            ActivePool::Redis(RedisActivePool::Direct(direct_pool)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_execute_command").await?;
+                let first_token = command
+                    .split_whitespace()
+                    .next()
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let res = redis_driver::execute_console_command(&mut conn, db_index, &command, skip_safety)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                if first_token == "SELECT" {
+                    direct_pool.conns.write().await.remove(&db_index);
+                }
                 let rendered = match res.value {
                     serde_json::Value::String(s) => s,
                     other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
@@ -3666,9 +3831,21 @@ impl DbxNativeEngine {
         }
 
         let cancel_token = CancellationToken::new();
-        let messages = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::with_capacity(128)));
-        let task_token = cancel_token.clone();
-        let task_messages = Arc::clone(&messages);
+        let messages = Arc::new(std::sync::Mutex::new(PubSubMessageBuffer::new()));
+        let session = Arc::new(PubSubSessionEntry {
+            connection_id,
+            cancel_token: cancel_token.clone(),
+            messages: Arc::clone(&messages),
+        });
+        self.pubsub_sessions
+            .write()
+            .await
+            .insert(session_id.clone(), Arc::clone(&session));
+
+        let task_token = cancel_token;
+        let task_messages = messages;
+        let task_sessions = Arc::clone(&self.pubsub_sessions);
+        let task_session_ptr = Arc::downgrade(&session);
 
         tokio::spawn(async move {
             use futures_util::StreamExt;
@@ -3691,10 +3868,7 @@ impl DbxNativeEngine {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         if let Ok(mut guard) = task_messages.lock() {
-                            if guard.len() >= 500 {
-                                guard.pop_front();
-                            }
-                            guard.push_back(NativeRedisPubSubMessage {
+                            guard.push(NativeRedisPubSubMessage {
                                 channel,
                                 pattern,
                                 payload,
@@ -3704,14 +3878,17 @@ impl DbxNativeEngine {
                     }
                 }
             }
+            if let Some(live_session) = task_session_ptr.upgrade() {
+                let mut guard = task_sessions.write().await;
+                if guard
+                    .get(&session_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &live_session))
+                {
+                    guard.remove(&session_id);
+                }
+            }
         });
 
-        let session = Arc::new(PubSubSessionEntry {
-            connection_id,
-            cancel_token,
-            messages,
-        });
-        self.pubsub_sessions.write().await.insert(session_id, session);
         Ok(())
     }
 
@@ -3725,7 +3902,7 @@ impl DbxNativeEngine {
             return Vec::new();
         };
         let drained = if let Ok(mut guard) = session.messages.lock() {
-            guard.drain(..).collect()
+            guard.drain_all()
         } else {
             Vec::new()
         };
@@ -4166,5 +4343,45 @@ mod tests {
         assert!(!is_allowed_redis_ops_command("CONFIG SET dir /tmp"));
         assert!(!is_allowed_redis_ops_command("FLUSHALL"));
         assert!(!is_allowed_redis_ops_command("SLOWLOG RESET"));
+        assert!(!is_allowed_redis_ops_command("EVAL \"return redis.call('FLUSHALL')\" 0"));
+    }
+
+    #[test]
+    fn check_sql_risk_flags_alter_drop_and_revoke() {
+        assert!(check_sql_risk(
+            NativeEngineKind::MySql,
+            "ALTER TABLE users DROP COLUMN email".to_string()
+        )
+        .is_some());
+        assert!(check_sql_risk(
+            NativeEngineKind::PostgreSql,
+            "REVOKE ALL ON TABLE users FROM app_user".to_string()
+        )
+        .is_some());
+        assert!(check_sql_risk(
+            NativeEngineKind::MySql,
+            "ALTER TABLE users ADD COLUMN bio VARCHAR(255)".to_string()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn pubsub_message_buffer_enforces_byte_and_count_caps() {
+        let mut buf = PubSubMessageBuffer::new();
+        let big_payload = "x".repeat(6 * 1024 * 1024);
+        for i in 0..4 {
+            buf.push(NativeRedisPubSubMessage {
+                channel: format!("ch{i}"),
+                pattern: None,
+                payload: big_payload.clone(),
+                timestamp_ms: i as u64,
+            });
+        }
+        assert!(buf.total_bytes <= MAX_PUBSUB_BUFFER_BYTES);
+        let drained = buf.drain_all();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].channel, "ch2");
+        assert_eq!(drained[1].channel, "ch3");
+        assert_eq!(buf.total_bytes, 0);
     }
 }

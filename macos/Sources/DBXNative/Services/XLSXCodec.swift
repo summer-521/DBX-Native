@@ -149,48 +149,66 @@ enum XLSXCodec {
         </Relationships>
         """
 
-        var sheetXML = String()
-        sheetXML.reserveCapacity(max(4096, (rows.count + 1) * max(1, columns.count) * 48))
-        sheetXML += """
+        try contentTypesXML.write(to: tempDir.appendingPathComponent("[Content_Types].xml"), atomically: true, encoding: .utf8)
+        try rootRelsXML.write(to: relsDir.appendingPathComponent(".rels"), atomically: true, encoding: .utf8)
+        try workbookXML.write(to: xlDir.appendingPathComponent("workbook.xml"), atomically: true, encoding: .utf8)
+        try workbookRelsXML.write(to: xlRelsDir.appendingPathComponent("workbook.xml.rels"), atomically: true, encoding: .utf8)
+
+        let sheetFileURL = worksheetsDir.appendingPathComponent("sheet1.xml")
+        fm.createFile(atPath: sheetFileURL.path, contents: nil)
+        let sheetHandle = try FileHandle(forWritingTo: sheetFileURL)
+        defer { try? sheetHandle.close() }
+
+        let colLetters = (0..<columns.count).map { columnLetters(for: $0) }
+        var chunk = String()
+        chunk.reserveCapacity(65_536)
+
+        func flushChunk() throws {
+            guard !chunk.isEmpty else { return }
+            if let data = chunk.data(using: .utf8) {
+                try sheetHandle.write(contentsOf: data)
+            }
+            chunk.removeAll(keepingCapacity: true)
+        }
+
+        chunk += """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <sheetData>
         """
 
         // Header row (row 1)
-        sheetXML += "<row r=\"1\">"
+        chunk += "<row r=\"1\">"
         for (cIdx, colName) in columns.enumerated() {
-            let ref = "\(columnLetters(for: cIdx))1"
-            sheetXML += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(colName))</t></is></c>"
+            let ref = "\(colLetters[cIdx])1"
+            chunk += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(colName))</t></is></c>"
         }
-        sheetXML += "</row>\n"
+        chunk += "</row>\n"
 
         // Data rows (row 2+)
         for (rOffset, row) in rows.enumerated() {
             let rowNum = rOffset + 2
-            sheetXML += "<row r=\"\(rowNum)\">"
+            chunk += "<row r=\"\(rowNum)\">"
             for cIdx in 0..<columns.count {
                 guard cIdx < row.count, let value = row[cIdx] else { continue }
-                let ref = "\(columnLetters(for: cIdx))\(rowNum)"
+                let ref = "\(colLetters[cIdx])\(rowNum)"
                 if isSafeExcelNumber(value) {
-                    sheetXML += "<c r=\"\(ref)\"><v>\(value)</v></c>"
+                    chunk += "<c r=\"\(ref)\"><v>\(value)</v></c>"
                 } else {
-                    sheetXML += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(value))</t></is></c>"
+                    chunk += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(value))</t></is></c>"
                 }
             }
-            sheetXML += "</row>\n"
+            chunk += "</row>\n"
+            if chunk.utf8.count >= 65_536 {
+                try flushChunk()
+            }
         }
 
-        sheetXML += """
+        chunk += """
           </sheetData>
         </worksheet>
         """
-
-        try contentTypesXML.write(to: tempDir.appendingPathComponent("[Content_Types].xml"), atomically: true, encoding: .utf8)
-        try rootRelsXML.write(to: relsDir.appendingPathComponent(".rels"), atomically: true, encoding: .utf8)
-        try workbookXML.write(to: xlDir.appendingPathComponent("workbook.xml"), atomically: true, encoding: .utf8)
-        try workbookRelsXML.write(to: xlRelsDir.appendingPathComponent("workbook.xml.rels"), atomically: true, encoding: .utf8)
-        try sheetXML.write(to: worksheetsDir.appendingPathComponent("sheet1.xml"), atomically: true, encoding: .utf8)
+        try flushChunk()
 
         let stagedZip = fm.temporaryDirectory.appendingPathComponent("dbx-xlsx-out-\(UUID().uuidString).xlsx")
         defer { try? fm.removeItem(at: stagedZip) }

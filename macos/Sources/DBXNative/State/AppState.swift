@@ -37,12 +37,24 @@ final class AppState {
     var connectedIDs: Set<String> = []
 
     // 侧边栏树形结构数据缓存与过滤
+    @ObservationIgnored private var metadataCacheVersion: UInt64 = 0
+    @ObservationIgnored private var cachedCompletionKey: String = ""
+    @ObservationIgnored private var cachedCompletionItems: [SQLCompletionItem] = []
+    @ObservationIgnored private var cachedContextColsKey: String = ""
+    @ObservationIgnored private var cachedContextCols: [String: [ColumnMetadata]] = [:]
+
     var sidebarFilter: String = ""
-    var databasesByConnection: [String: [DatabaseNode]] = [:]
+    var databasesByConnection: [String: [DatabaseNode]] = [:] {
+        didSet { metadataCacheVersion &+= 1 }
+    }
     var schemasByDatabase: [String: [String]] = [:]
     var tablesByDatabase: [String: [TableNode]] = [:]
-    var objectsByDatabase: [String: [DatabaseObjectItem]] = [:]
-    var columnsByTable: [String: [ColumnMetadata]] = [:]
+    var objectsByDatabase: [String: [DatabaseObjectItem]] = [:] {
+        didSet { metadataCacheVersion &+= 1 }
+    }
+    var columnsByTable: [String: [ColumnMetadata]] = [:] {
+        didSet { metadataCacheVersion &+= 1 }
+    }
     var expandedConnectionIDs: Set<String> = []
     var openedDatabaseKeys: Set<String> = []
     var expandedDatabaseKeys: Set<String> = []
@@ -79,6 +91,7 @@ final class AppState {
     var pendingDangerousDatabase: String?
     var pendingDangerousSchema: String?
     var pendingDangerousConnectionID: String?
+    var pendingDangerousTabID: UUID?
     var dangerousSQLReason: String?
 
     // Redis 工作区状态
@@ -112,6 +125,7 @@ final class AppState {
     var activeQueryTask: Task<Void, Never>?
     var activeQueryRunID: UUID?
     var activeQueryID: String?
+    var activeQueryTabID: UUID?
     var activeQueryBusyToken: UUID?
     var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
     var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
@@ -330,7 +344,10 @@ final class AppState {
             sshTunnel: source.sshTunnel,
             groupID: source.groupID,
             environment: source.environment,
-            isReadOnly: source.isReadOnly
+            isReadOnly: source.isReadOnly,
+            redisMode: source.redisMode,
+            redisNodes: source.redisNodes,
+            redisSentinelMaster: source.redisSentinelMaster
         )
         let pwd = KeychainService.loadPassword(account: source.id)
         if !pwd.isEmpty {
@@ -343,6 +360,10 @@ final class AppState {
         let sshPhrase = KeychainService.loadPassword(account: "\(source.id)::ssh_passphrase")
         if !sshPhrase.isEmpty {
             KeychainService.savePassword(sshPhrase, account: "\(newID)::ssh_passphrase")
+        }
+        let sentinelPwd = KeychainService.loadPassword(account: "\(source.id)::redis_sentinel")
+        if !sentinelPwd.isEmpty {
+            KeychainService.savePassword(sentinelPwd, account: "\(newID)::redis_sentinel")
         }
 
         if let idx = profiles.firstIndex(where: { $0.id == source.id }) {
@@ -675,19 +696,26 @@ final class AppState {
     }
 
     var sqlCompletionItems: [SQLCompletionItem] {
-        var items: [SQLCompletionItem] = []
         guard let connID = activeTab?.connectionID ?? selectedProfileID else {
-            return items
-        }
-
-        if let dbs = databasesByConnection[connID] {
-            for db in dbs {
-                items.append(SQLCompletionItem(text: db.name, kind: .database, detail: "数据库"))
-            }
+            return []
         }
 
         let db = activeTab?.database ?? selectedDatabase
         let schema = activeTab?.schema ?? selectedSchema
+        let activeTableName = activeTab?.tableName ?? ""
+        let activeCols = columns
+        let cacheKey = "\(metadataCacheVersion)|\(connID)|\(db ?? "")|\(schema ?? "")|\(activeTableName)|\(activeCols.count)|\(activeCols.first?.name ?? "")"
+        if cachedCompletionKey == cacheKey {
+            return cachedCompletionItems
+        }
+
+        var items: [SQLCompletionItem] = []
+
+        if let dbs = databasesByConnection[connID] {
+            for dbItem in dbs {
+                items.append(SQLCompletionItem(text: dbItem.name, kind: .database, detail: "数据库"))
+            }
+        }
 
         if let db {
             let scopePrefix = objectCacheKey(connectionID: connID, database: db, schema: schema)
@@ -701,7 +729,7 @@ final class AppState {
             }
 
             // 当前已打开表的字段
-            for col in columns {
+            for col in activeCols {
                 let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let detail = (comment?.isEmpty == false) ? comment! : (activeTab?.tableName ?? "字段")
                 items.append(SQLCompletionItem(text: col.name, kind: .column, detail: detail))
@@ -719,6 +747,8 @@ final class AppState {
             }
         }
 
+        cachedCompletionKey = cacheKey
+        cachedCompletionItems = items
         return items
     }
 
@@ -727,15 +757,24 @@ final class AppState {
               let db = activeTab?.database ?? selectedDatabase
         else { return [:] }
         let schema = activeTab?.schema ?? selectedSchema
+        let activeTableName = activeTab?.tableName ?? ""
+        let activeCols = columns
+        let cacheKey = "\(metadataCacheVersion)|\(connID)|\(db)|\(schema ?? "")|\(activeTableName)|\(activeCols.count)"
+        if cachedContextColsKey == cacheKey {
+            return cachedContextCols
+        }
+
         let scopePrefix = objectCacheKey(connectionID: connID, database: db, schema: schema) + "::"
         var map: [String: [ColumnMetadata]] = [:]
         for (key, cols) in columnsByTable where key.hasPrefix(scopePrefix) {
             let tableName = String(key.dropFirst(scopePrefix.count))
             map[tableName] = cols
         }
-        if let activeTbl = activeTab?.tableName, !columns.isEmpty {
-            map[activeTbl.lowercased()] = columns
+        if let activeTbl = activeTab?.tableName, !activeCols.isEmpty {
+            map[activeTbl.lowercased()] = activeCols
         }
+        cachedContextColsKey = cacheKey
+        cachedContextCols = map
         return map
     }
 
@@ -920,8 +959,15 @@ final class AppState {
     }
 
     func recordHistory(sql: String, database: String?, durationMs: UInt64, rowCount: Int, error: String?) {
+        let maxHistorySQLChars = 16_384
+        let storedSQL: String
+        if sql.count > maxHistorySQLChars {
+            storedSQL = String(sql.prefix(maxHistorySQLChars)) + "\n-- [历史记录已截断，原长 \(sql.count) 字符]"
+        } else {
+            storedSQL = sql
+        }
         let item = QueryHistoryItem(
-            sql: sql,
+            sql: storedSQL,
             database: database,
             executedAt: Date(),
             durationMs: durationMs,
@@ -1112,6 +1158,7 @@ final class AppState {
         KeychainService.deletePassword(account: profile.id)
         KeychainService.deletePassword(account: "\(profile.id)::ssh")
         KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
+        KeychainService.deletePassword(account: "\(profile.id)::redis_sentinel")
         profiles.removeAll { $0.id == profile.id }
         if selectedProfileID == profile.id {
             selectedProfileID = nil
@@ -1187,9 +1234,10 @@ final class AppState {
 
         do {
             let schemas = try await backend.listSchemas(connectionId: connectionID, database: database)
+            guard connectedIDs.contains(connectionID) else { return }
             schemasByDatabase[dbKey] = schemas
             let defaultSchema = schemas.contains("public") ? "public" : schemas.first
-            if selectedDatabase == database && (selectedSchema == nil || !schemas.contains(selectedSchema ?? "")) {
+            if selectedProfileID == connectionID && selectedDatabase == database && (selectedSchema == nil || !schemas.contains(selectedSchema ?? "")) {
                 selectedSchema = defaultSchema
             }
             if let defaultSchema {
@@ -1226,6 +1274,7 @@ final class AppState {
                 database: database,
                 schema: effectiveSchema
             )
+            guard connectedIDs.contains(connectionID) else { return }
             objectsByDatabase[key] = items
             tablesByDatabase[key] = items
                 .filter { $0.kind == .table || $0.kind == .view }

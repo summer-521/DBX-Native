@@ -81,11 +81,22 @@ enum SQLParameterExtractor {
             if trimmed.lowercased() == "true" || trimmed.lowercased() == "false" {
                 return trimmed.uppercased()
             }
-            if !trimmed.isEmpty, Double(trimmed) != nil {
+            if isSafeSQLNumberLiteral(trimmed) {
                 return trimmed
             }
             return quoteString(raw, isPG: isPG)
         }
+    }
+
+    private static func isSafeSQLNumberLiteral(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
+        guard let num = Double(s), num.isFinite else { return false }
+        // 拒绝带前导零的整数编码（如 "00123"），保留为字符串避免丢零；允许 "0"、"0.5"、"-0.5"
+        let unsigned = (s.hasPrefix("+") || s.hasPrefix("-")) ? String(s.dropFirst()) : s
+        if unsigned.count > 1 && unsigned.hasPrefix("0") && !unsigned.hasPrefix("0.") {
+            return false
+        }
+        return true
     }
 
     private static func quoteString(_ raw: String, isPG: Bool) -> String {
@@ -100,6 +111,22 @@ enum SQLParameterExtractor {
         return "'\(escaped)'"
     }
 
+    private static func matchDollarQuoteTag(in sql: String, from start: String.Index) -> String? {
+        guard start < sql.endIndex, sql[start] == "$" else { return nil }
+        var j = sql.index(after: start)
+        while j < sql.endIndex {
+            let c = sql[j]
+            if c == "$" {
+                return String(sql[start...j])
+            }
+            if !(c.isLetter || c.isNumber || c == "_") {
+                return nil
+            }
+            j = sql.index(after: j)
+        }
+        return nil
+    }
+
     private static func scanSpans(in sql: String, isPostgreSQL: Bool) -> [Span] {
         var spans: [Span] = []
         var i = sql.startIndex
@@ -110,6 +137,7 @@ enum SQLParameterExtractor {
         var inBacktick = false
         var inLineComment = false
         var inBlockComment = false
+        var dollarQuoteTag: String? = nil
         var prevChar: Character? = nil
 
         while i < end {
@@ -127,6 +155,17 @@ enum SQLParameterExtractor {
                     inBlockComment = false
                     prevChar = "/"
                     i = sql.index(after: next)
+                } else {
+                    prevChar = ch
+                    i = next
+                }
+                continue
+            }
+            if let tag = dollarQuoteTag {
+                if sql[i...].hasPrefix(tag) {
+                    dollarQuoteTag = nil
+                    prevChar = "$"
+                    i = sql.index(i, offsetBy: tag.count)
                 } else {
                     prevChar = ch
                     i = next
@@ -165,7 +204,14 @@ enum SQLParameterExtractor {
                 continue
             }
             if inBacktick {
-                if ch == "`" { inBacktick = false }
+                if ch == "`" {
+                    if next < end, sql[next] == "`" {
+                        prevChar = "`"
+                        i = sql.index(after: next)
+                        continue
+                    }
+                    inBacktick = false
+                }
                 prevChar = ch
                 i = next
                 continue
@@ -195,6 +241,12 @@ enum SQLParameterExtractor {
             if ch == "'" { inSingleQuote = true; prevChar = ch; i = next; continue }
             if ch == "\"" { inDoubleQuote = true; prevChar = ch; i = next; continue }
             if !isPostgreSQL && ch == "`" { inBacktick = true; prevChar = ch; i = next; continue }
+            if isPostgreSQL && ch == "$", !(next < end && sql[next] == "{"), let tag = matchDollarQuoteTag(in: sql, from: i) {
+                dollarQuoteTag = tag
+                prevChar = "$"
+                i = sql.index(i, offsetBy: tag.count)
+                continue
+            }
 
             // `${name}` placeholder
             if ch == "$", next < end, sql[next] == "{" {

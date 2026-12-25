@@ -357,22 +357,6 @@ extension AppState {
               targetProfile.engine.isSQL
         else { return }
 
-        if sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode {
-            sqlTabs[idx].hasOpenTransaction = false
-            sqlTabs[idx].manualTransactionMode = false
-            await backend.closeTransactionSession(sessionId: tabID.uuidString)
-        }
-        guard let idxAfterClose = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
-        sqlTabs[idxAfterClose].connectionID = toConnectionID
-        sqlTabs[idxAfterClose].database = nil
-        sqlTabs[idxAfterClose].schema = nil
-
-        if activeTabID == tabID {
-            selectedProfileID = toConnectionID
-            selectedDatabase = nil
-            selectedSchema = nil
-        }
-
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
@@ -394,6 +378,23 @@ extension AppState {
             if (databasesByConnection[toConnectionID] ?? []).isEmpty {
                 let dbs = try await backend.listDatabases(connectionId: toConnectionID)
                 databasesByConnection[toConnectionID] = dbs
+            }
+
+            guard let idxAfterConnect = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+            if sqlTabs[idxAfterConnect].hasOpenTransaction || sqlTabs[idxAfterConnect].manualTransactionMode {
+                sqlTabs[idxAfterConnect].hasOpenTransaction = false
+                sqlTabs[idxAfterConnect].manualTransactionMode = false
+                await backend.closeTransactionSession(sessionId: tabID.uuidString)
+            }
+            guard let idxReady = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+            sqlTabs[idxReady].connectionID = toConnectionID
+            sqlTabs[idxReady].database = nil
+            sqlTabs[idxReady].schema = nil
+
+            if activeTabID == tabID {
+                selectedProfileID = toConnectionID
+                selectedDatabase = nil
+                selectedSchema = nil
             }
 
             let dbs = databasesByConnection[toConnectionID] ?? []
@@ -621,7 +622,10 @@ extension AppState {
             return
         }
 
-        if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
+        if let idx = tabIndex(for: tabID),
+           sqlTabs[idx].tableName == nil,
+           sqlTabs[idx].connectionID == connectionID,
+           sqlTabs[idx].lastResultSQL == sql {
             sqlTabs[idx].inferredTableName = inferred.tableName
             sqlTabs[idx].inferredDatabase = targetDB
             sqlTabs[idx].inferredSchema = inferred.schema
@@ -658,10 +662,12 @@ extension AppState {
     func cancelActiveQuery() {
         let prevTask = activeQueryTask
         let prevQueryID = activeQueryID
+        let prevQueryTabID = activeQueryTabID
         let prevBusyToken = activeQueryBusyToken
         activeQueryTask = nil
         activeQueryID = nil
         activeQueryRunID = nil
+        activeQueryTabID = nil
         activeQueryBusyToken = nil
         isQueryRunning = false
         if let prevBusyToken {
@@ -671,7 +677,7 @@ extension AppState {
         if let prevQueryID {
             Task { await backend.cancelQuery(queryId: prevQueryID) }
         }
-        if let idx = activeTabIndex {
+        if let idx = tabIndex(for: prevQueryTabID ?? activeTabID) {
             let wasTx = sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
             if wasTx {
                 sqlTabs[idx].hasOpenTransaction = false
@@ -734,7 +740,14 @@ extension AppState {
             let hadOpen = sqlTabs[idx].hasOpenTransaction
             sqlTabs[idx].manualTransactionMode = false
             if hadOpen {
-                await commitTransaction(tabID: targetTabID)
+                let committed = await commitTransaction(tabID: targetTabID)
+                guard committed else {
+                    if let currentIdx = tabIndex(for: targetTabID) {
+                        sqlTabs[currentIdx].manualTransactionMode = true
+                        sqlTabs[currentIdx].hasOpenTransaction = true
+                    }
+                    return
+                }
             } else {
                 await backend.closeTransactionSession(sessionId: sessionID)
             }
@@ -746,9 +759,10 @@ extension AppState {
         }
     }
 
-    func commitTransaction(tabID: UUID? = nil) async {
+    @discardableResult
+    func commitTransaction(tabID: UUID? = nil) async -> Bool {
         let resolvedTabID = tabID ?? activeTabID
-        guard let idx = tabIndex(for: resolvedTabID) else { return }
+        guard let idx = tabIndex(for: resolvedTabID) else { return false }
         let tab = sqlTabs[idx]
         let targetTabID = tab.id
         let sessionID = targetTabID.uuidString
@@ -775,8 +789,10 @@ extension AppState {
                 )
             }
             statusMessage = "事务已提交 (COMMIT)"
+            return true
         } catch {
             errorMessage = formatError(error)
+            return false
         }
     }
 
@@ -958,6 +974,7 @@ extension AppState {
             pendingDangerousConnectionID = connID
             pendingDangerousDatabase = db
             pendingDangerousSchema = schema
+            pendingDangerousTabID = resolvedTabID
             dangerousSQLReason = reason
             return
         }
@@ -974,6 +991,7 @@ extension AppState {
         activeQueryTask = nil
         activeQueryID = nil
         activeQueryRunID = nil
+        activeQueryTabID = nil
         activeQueryBusyToken = nil
         prevTask?.cancel()
         if let prevBusyToken {
@@ -988,6 +1006,7 @@ extension AppState {
         let busyToken = beginBusy()
         activeQueryRunID = runID
         activeQueryID = queryID
+        activeQueryTabID = resolvedTabID
         activeQueryBusyToken = busyToken
         isQueryRunning = true
         errorMessage = nil
@@ -1004,6 +1023,7 @@ extension AppState {
                     activeQueryTask = nil
                     activeQueryID = nil
                     activeQueryRunID = nil
+                    activeQueryTabID = nil
                     activeQueryBusyToken = nil
                 }
             }
@@ -1236,13 +1256,16 @@ extension AppState {
         let connID = pendingDangerousConnectionID
         let db = pendingDangerousDatabase
         let schema = pendingDangerousSchema
+        let tabID = pendingDangerousTabID
         clearPendingDangerousSQL()
         await runCurrentSQL(
             overrideSQL: sql,
             bypassSafetyCheck: true,
+            bypassParameterPrompt: true,
             connectionIDOverride: connID,
             databaseOverride: db,
-            schemaOverride: schema
+            schemaOverride: schema,
+            targetTabID: tabID
         )
     }
 
@@ -1255,6 +1278,7 @@ extension AppState {
         pendingDangerousConnectionID = nil
         pendingDangerousDatabase = nil
         pendingDangerousSchema = nil
+        pendingDangerousTabID = nil
         dangerousSQLReason = nil
     }
 

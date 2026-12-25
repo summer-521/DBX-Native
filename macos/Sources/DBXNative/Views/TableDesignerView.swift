@@ -73,6 +73,8 @@ struct DesignerFieldRow: Identifiable, Hashable {
     var originalSnapshot: String? // 用于对比是否被修改
     var originalDefaultValue: String = ""
     var originalComment: String = ""
+    var originalSQLType: String = ""
+    var originalNotNull: Bool = false
     var name: String
     var baseType: String
     var length: String
@@ -185,6 +187,8 @@ struct DesignerFieldRow: Identifiable, Hashable {
             defaultValue: effectiveDefault,
             comment: comStr
         )
+        row.originalSQLType = row.fullSQLType
+        row.originalNotNull = row.notNull
         row.originalSnapshot = row.snapshotKey
         return row
     }
@@ -282,7 +286,8 @@ struct TableDesignerDraft: Identifiable {
                 for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
                     let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
                     let prefix = idx.indexKind == "UNIQUE" ? "UNIQUE KEY" : (idx.indexKind == "FULLTEXT" ? "FULLTEXT KEY" : "KEY")
-                    lines.append("  \(prefix) \(q(idx.name.trimmingCharacters(in: .whitespaces))) (\(cols)) USING \(idx.indexMethod)")
+                    let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(idx.indexMethod)"
+                    lines.append("  \(prefix) \(q(idx.name.trimmingCharacters(in: .whitespaces))) (\(cols))\(usingClause)")
                 }
             }
             for fk in foreignKeys where !fk.columnName.trimmingCharacters(in: .whitespaces).isEmpty
@@ -346,10 +351,14 @@ struct TableDesignerDraft: Identifiable {
                             if orig != colName {
                                 stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
                             }
-                            stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType);")
-                            stmts.append(f.notNull
-                                ? "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET NOT NULL;"
-                                : "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) DROP NOT NULL;")
+                            if f.originalSQLType.isEmpty || f.fullSQLType.caseInsensitiveCompare(f.originalSQLType) != .orderedSame {
+                                stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType);")
+                            }
+                            if f.originalSQLType.isEmpty || f.notNull != f.originalNotNull {
+                                stmts.append(f.notNull
+                                    ? "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) SET NOT NULL;"
+                                    : "ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) DROP NOT NULL;")
+                            }
                             if f.defaultValue != f.originalDefaultValue {
                                 let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
                                 if defTrim.isEmpty {
@@ -434,7 +443,8 @@ struct TableDesignerDraft: Identifiable {
                             stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
                         } else {
                             let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
-                            stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(origIdxName)), ADD \(kind)INDEX \(q(idx.name)) (\(cols)) USING \(idx.indexMethod);")
+                            let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(idx.indexMethod)"
+                            stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(origIdxName)), ADD \(kind)INDEX \(q(idx.name)) (\(cols))\(usingClause);")
                         }
                     }
                 } else {
@@ -442,7 +452,8 @@ struct TableDesignerDraft: Identifiable {
                         stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget) (\(cols));")
                     } else {
                         let kind = idx.indexKind == "FULLTEXT" ? "FULLTEXT " : unique
-                        stmts.append("ALTER TABLE \(origTarget) ADD \(kind)INDEX \(q(idx.name)) (\(cols)) USING \(idx.indexMethod);")
+                        let usingClause = idx.indexKind == "FULLTEXT" ? "" : " USING \(idx.indexMethod)"
+                        stmts.append("ALTER TABLE \(origTarget) ADD \(kind)INDEX \(q(idx.name)) (\(cols))\(usingClause);")
                     }
                 }
             }

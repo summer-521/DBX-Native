@@ -1461,7 +1461,16 @@ struct SQLTextEditor: NSViewRepresentable {
             scrollHighlightTask?.cancel()
             scrollHighlightTask = nil
             let textLen = (textView.string as NSString).length
-            applySQLHighlighting(to: textView, visibleOnly: textLen > Self.largeDocumentHighlightThreshold)
+            if textLen > 2_500 {
+                let visibleOnly = textLen > Self.largeDocumentHighlightThreshold
+                highlightDebounceTask = Task { @MainActor [weak self, weak textView] in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    guard !Task.isCancelled, let self, let tv = textView else { return }
+                    self.applySQLHighlighting(to: tv, visibleOnly: visibleOnly)
+                }
+            } else {
+                applySQLHighlighting(to: textView, visibleOnly: false)
+            }
             if let sv = textView.enclosingScrollView {
                 let minH = max(0, sv.contentSize.height)
                 if abs(textView.minSize.height - minH) > 0.5 || textView.frame.height < minH {
@@ -1524,26 +1533,26 @@ struct SQLTextEditor: NSViewRepresentable {
             let sel = textView.selectedRange()
             guard sel.length == 0, totalLen > 0, totalLen <= 200_000 else { return }
 
-            let utf16 = Array(textView.string.utf16)
-            let n = utf16.count
+            let nsText = textView.string as NSString
+            let n = nsText.length
             let pairs: [(UInt16, UInt16)] = [(40, 41), (91, 93), (123, 125)] // (), [], {}
 
             func isBracket(_ code: UInt16) -> Bool {
-                pairs.contains { $0.0 == code || $0.1 == code }
+                code == 40 || code == 41 || code == 91 || code == 93 || code == 123 || code == 125
             }
 
             let candidatePos: Int? = {
-                if sel.location > 0 && sel.location - 1 < n && isBracket(utf16[sel.location - 1]) {
+                if sel.location > 0 && sel.location - 1 < n && isBracket(nsText.character(at: sel.location - 1)) {
                     return sel.location - 1
                 }
-                if sel.location < n && isBracket(utf16[sel.location]) {
+                if sel.location < n && isBracket(nsText.character(at: sel.location)) {
                     return sel.location
                 }
                 return nil
             }()
 
             guard let pos = candidatePos else { return }
-            let target = utf16[pos]
+            let target = nsText.character(at: pos)
 
             let matchPos: Int?
             if let pair = pairs.first(where: { $0.0 == target }) {
@@ -1551,8 +1560,9 @@ struct SQLTextEditor: NSViewRepresentable {
                 var found: Int? = nil
                 var i = pos
                 while i < n {
-                    if utf16[i] == pair.0 { depth += 1 }
-                    else if utf16[i] == pair.1 {
+                    let ch = nsText.character(at: i)
+                    if ch == pair.0 { depth += 1 }
+                    else if ch == pair.1 {
                         depth -= 1
                         if depth == 0 { found = i; break }
                     }
@@ -1564,8 +1574,9 @@ struct SQLTextEditor: NSViewRepresentable {
                 var found: Int? = nil
                 var i = pos
                 while i >= 0 {
-                    if utf16[i] == pair.1 { depth += 1 }
-                    else if utf16[i] == pair.0 {
+                    let ch = nsText.character(at: i)
+                    if ch == pair.1 { depth += 1 }
+                    else if ch == pair.0 {
                         depth -= 1
                         if depth == 0 { found = i; break }
                     }
@@ -1617,38 +1628,47 @@ struct SQLTextEditor: NSViewRepresentable {
             var inSingleQuote = false
             var inBlockComment = false
             var inLineComment = false
-            let chars = Array(prefix)
-            var i = 0
-            while i < chars.count {
-                let ch = chars[i]
-                let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+            var i = prefix.startIndex
+            let end = prefix.endIndex
+            while i < end {
+                let ch = prefix[i]
+                let nextIdx = prefix.index(after: i)
+                let next: Character? = (nextIdx < end) ? prefix[nextIdx] : nil
                 if inLineComment {
                     if ch == "\n" { inLineComment = false }
+                    i = nextIdx
                 } else if inBlockComment {
                     if ch == "*" && next == "/" {
                         inBlockComment = false
-                        i += 1
+                        i = prefix.index(after: nextIdx)
+                    } else {
+                        i = nextIdx
                     }
                 } else if inSingleQuote {
                     if ch == "'" {
                         if next == "'" {
-                            i += 1
+                            i = prefix.index(after: nextIdx)
                         } else {
                             inSingleQuote = false
+                            i = nextIdx
                         }
+                    } else {
+                        i = nextIdx
                     }
                 } else {
                     if ch == "'" {
                         inSingleQuote = true
+                        i = nextIdx
                     } else if ch == "-" && next == "-" {
                         inLineComment = true
-                        i += 1
+                        i = prefix.index(after: nextIdx)
                     } else if ch == "/" && next == "*" {
                         inBlockComment = true
-                        i += 1
+                        i = prefix.index(after: nextIdx)
+                    } else {
+                        i = nextIdx
                     }
                 }
-                i += 1
             }
             return inSingleQuote || inBlockComment || inLineComment
         }

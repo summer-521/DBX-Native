@@ -368,12 +368,18 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                     join_set.spawn(async move {
                         let channel_res = tokio::select! {
                             _ = wait_for_shutdown(&mut child_shutdown) => return,
-                            res = sess.channel_open_direct_tcpip(
-                                t_host,
-                                target_port as u32,
-                                peer_addr.ip().to_string(),
-                                peer_addr.port() as u32,
-                            ) => res,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                sess.channel_open_direct_tcpip(
+                                    t_host,
+                                    target_port as u32,
+                                    peer_addr.ip().to_string(),
+                                    peer_addr.port() as u32,
+                                ),
+                            ) => match res {
+                                Ok(inner) => inner,
+                                Err(_) => return,
+                            },
                         };
                         let channel = match channel_res {
                             Ok(ch) => ch,
