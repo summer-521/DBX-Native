@@ -682,7 +682,7 @@ struct RedisAdvancedTypesView: View {
                             guard let lng = Double(lngStr), let lat = Double(latStr),
                                   lng >= -180 && lng <= 180 && lat >= -85.05112878 && lat <= 85.05112878
                             else {
-                                errorText = "请输入有效的经度（-180 ~ 180）和纬度（-85.05 ~ 85.05）。"
+                                toolOutput = "请输入有效的经度（-180 ~ 180）和纬度（-85.05 ~ 85.05）。"
                                 return
                             }
                             Task { await runRaw("GEOADD \(escapeRedisArg(geoKey)) \(lng) \(lat) \(escapeRedisArg(geoMember))", isWrite: true) }
@@ -711,7 +711,7 @@ struct RedisAdvancedTypesView: View {
                         .frame(width: 58)
                         Button("SETBIT") {
                             guard let offset = Int(bitmapOffset.trimmingCharacters(in: .whitespacesAndNewlines)), offset >= 0 else {
-                                errorText = "偏移量 Offset 必须为非负整数。"
+                                toolOutput = "偏移量 Offset 必须为非负整数。"
                                 return
                             }
                             let bit = bitmapValue == "1" ? "1" : "0"
@@ -721,7 +721,7 @@ struct RedisAdvancedTypesView: View {
                         .disabled(bitmapKey.isEmpty)
                         Button("GETBIT") {
                             guard let offset = Int(bitmapOffset.trimmingCharacters(in: .whitespacesAndNewlines)), offset >= 0 else {
-                                errorText = "偏移量 Offset 必须为非负整数。"
+                                toolOutput = "偏移量 Offset 必须为非负整数。"
                                 return
                             }
                             Task { await runRaw("GETBIT \(escapeRedisArg(bitmapKey)) \(offset)") }

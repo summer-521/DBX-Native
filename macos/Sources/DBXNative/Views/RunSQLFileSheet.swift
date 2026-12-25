@@ -346,6 +346,7 @@ struct RunSQLFileSheet: View {
                 var lastUISync = Date()
                 let maxErrorLogs = 500
 
+                @MainActor
                 func syncProgressToUI(force: Bool) {
                     let now = Date()
                     guard force || now.timeIntervalSince(lastUISync) >= 0.05 else { return }
