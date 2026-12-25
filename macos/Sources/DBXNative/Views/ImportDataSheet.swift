@@ -1298,18 +1298,22 @@ struct ImportDataSheet: View {
         var currentField = ""
         var inQuotes = false
         var fieldWasQuoted = false
-        let chars = Array(normalizedContent)
-        var i = 0
+        var i = normalizedContent.startIndex
+        let end = normalizedContent.endIndex
+        var stepCount = 0
 
-        while i < chars.count {
-            if i & 2047 == 0 && Task.isCancelled {
+        while i < end {
+            if stepCount & 2047 == 0 && Task.isCancelled {
                 return []
             }
-            let ch = chars[i]
+            stepCount &+= 1
+            let ch = normalizedContent[i]
+            let next = normalizedContent.index(after: i)
             if let q = quoteChar, ch == q {
-                if inQuotes && i + 1 < chars.count && chars[i + 1] == q {
+                if inQuotes && next < end && normalizedContent[next] == q {
                     currentField.append(q)
-                    i += 1
+                    i = normalizedContent.index(after: next)
+                    continue
                 } else {
                     if !inQuotes { fieldWasQuoted = true }
                     inQuotes.toggle()
@@ -1329,7 +1333,7 @@ struct ImportDataSheet: View {
             } else {
                 currentField.append(ch)
             }
-            i += 1
+            i = next
         }
 
         if fieldWasQuoted || !currentField.isEmpty || !currentRow.isEmpty {

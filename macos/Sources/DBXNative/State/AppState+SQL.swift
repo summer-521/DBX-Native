@@ -1532,7 +1532,7 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            _ = try await backend.executeSQLTransaction(
+            let affected = try await backend.executeSQLTransaction(
                 connectionId: connID,
                 statements: statements,
                 database: db,
@@ -1545,7 +1545,11 @@ extension AppState {
             var summaryParts: [String] = []
             if updateCount > 0 { summaryParts.append("\(updateCount) 条更新") }
             if insertCount > 0 { summaryParts.append("\(insertCount) 条新增") }
-            statusMessage = "已事务提交 " + summaryParts.joined(separator: "、")
+            if affected == 0 && updateCount > 0 && insertCount == 0 {
+                statusMessage = "事务已执行，但实际影响 0 行（目标行可能已被修改，或无主键表浮点/JSON 列未精确匹配）"
+            } else {
+                statusMessage = "已事务提交 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行）"
+            }
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
             if insertCount > 0 && !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
@@ -1589,8 +1593,12 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            _ = try await backend.executeSQL(connectionId: connID, sql: finalSQL, database: db, schema: schema)
-            statusMessage = "已删除第 #\(rowIdx + 1) 行"
+            let delRes = try await backend.executeSQL(connectionId: connID, sql: finalSQL, database: db, schema: schema)
+            if delRes.affectedRows == 0 {
+                statusMessage = "未匹配到第 #\(rowIdx + 1) 行（影响 0 行，可能已被删除或无主键列值不精确匹配）"
+            } else {
+                statusMessage = "已删除第 #\(rowIdx + 1) 行"
+            }
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, targetTabID: targetTabID)
             if !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)

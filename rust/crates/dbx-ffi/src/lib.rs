@@ -1940,42 +1940,10 @@ impl DbxNativeEngine {
     ) -> Result<Vec<NativeIndexInfo>, DbxError> {
         let entry = self.get_entry(&connection_id).await?;
 
-        match &entry.pool {
-            ActivePool::MySql(p) => {
-                let db_esc = escape_mysql_str(&database);
-                let tbl_esc = escape_mysql_str(&table);
-                let sql = format!(
-                    "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS COLS \
-                     FROM information_schema.STATISTICS \
-                     WHERE TABLE_SCHEMA = '{db_esc}' AND TABLE_NAME = '{tbl_esc}' \
-                     GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
-                     ORDER BY INDEX_NAME"
-                );
-                let res = mysql_driver::execute_query(p, &sql, false)
-                    .await
-                    .map_err(|e| DbxError::Query { message: e })?;
-                Ok(res
-                    .rows
-                    .iter()
-                    .filter_map(|row| {
-                        let name = row.first().and_then(json_cell_to_display)?;
-                        let non_unique = row.get(1).and_then(json_cell_to_i64).unwrap_or(1);
-                        let index_type = row.get(2).and_then(json_cell_to_display);
-                        let cols = row
-                            .get(3)
-                            .and_then(json_cell_to_display)
-                            .map(|s| s.split(',').map(|c| c.to_string()).collect())
-                            .unwrap_or_default();
-                        Some(NativeIndexInfo {
-                            is_primary: name.eq_ignore_ascii_case("PRIMARY"),
-                            is_unique: non_unique == 0,
-                            name,
-                            columns: cols,
-                            index_type,
-                        })
-                    })
-                    .collect())
-            }
+        let indexes = match &entry.pool {
+            ActivePool::MySql(p) => mysql_driver::list_indexes(p, &database, &table)
+                .await
+                .map_err(|e| DbxError::Query { message: e })?,
             ActivePool::PostgreSql { .. } => {
                 let p = Self::get_pg_pool(&entry, Some(&database)).await?;
                 let target_schema = schema
@@ -1983,52 +1951,23 @@ impl DbxNativeEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("public");
-                let client = pg_driver::checkout_postgres_client(&p, None, Duration::from_secs(10))
+                pg_driver::list_indexes(&p, target_schema, &table)
                     .await
-                    .map_err(|e| DbxError::Connection { message: e })?;
-                let sql = "SELECT i.relname::text AS index_name, ix.indisunique, ix.indisprimary, am.amname::text AS index_type, \
-                     array_to_string(array_agg(a.attname ORDER BY x.n), ',')::text AS cols \
-                     FROM pg_class t \
-                     JOIN pg_namespace n ON n.oid = t.relnamespace \
-                     JOIN pg_index ix ON t.oid = ix.indrelid \
-                     JOIN pg_class i ON i.oid = ix.indexrelid \
-                     JOIN pg_am am ON i.relam = am.oid \
-                     JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS x(attnum, n) ON true \
-                     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum \
-                     WHERE n.nspname = $1 AND t.relname = $2 \
-                     GROUP BY i.relname, ix.indisunique, ix.indisprimary, am.amname \
-                     ORDER BY i.relname";
-                let rows = client
-                    .query(sql, &[&target_schema, &table.as_str()])
-                    .await
-                    .map_err(|e| DbxError::Query {
-                        message: pg_driver::pg_error_to_string_plain(e),
-                    })?;
-                Ok(rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        let name = row.try_get::<_, Option<String>>(0).ok().flatten()?;
-                        let is_unique = row.try_get::<_, bool>(1).unwrap_or(false);
-                        let is_primary = row.try_get::<_, bool>(2).unwrap_or(false);
-                        let index_type = row.try_get::<_, Option<String>>(3).ok().flatten();
-                        let cols = row
-                            .try_get::<_, Option<String>>(4)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.split(',').map(|c| c.to_string()).collect())
-                            .unwrap_or_default();
-                        Some(NativeIndexInfo {
-                            name,
-                            columns: cols,
-                            is_unique,
-                            is_primary,
-                            index_type,
-                        })
-                    })
-                    .collect())
+                    .map_err(|e| DbxError::Query { message: e })?
             }
-            ActivePool::Redis(_) => Ok(Vec::new()),
-        }
+            ActivePool::Redis(_) => return Ok(Vec::new()),
+        };
+
+        Ok(indexes
+            .into_iter()
+            .map(|idx| NativeIndexInfo {
+                name: idx.name,
+                columns: idx.columns,
+                is_unique: idx.is_unique,
+                is_primary: idx.is_primary,
+                index_type: idx.index_type,
+            })
+            .collect())
     }
 
     pub async fn list_table_foreign_keys(
@@ -3852,14 +3791,20 @@ impl DbxNativeEngine {
         }
         let entry = self.get_entry(&connection_id).await?;
         let driver_cfg = to_redis_driver_config(&entry.config, &entry.effective_host, entry.effective_port);
-        let mut pubsub = redis_driver::connect_pubsub(
-            &driver_cfg,
-            &entry.effective_host,
-            entry.effective_port,
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| DbxError::Connection { message: e })?;
+        let mut pubsub = if matches!(entry.config.redis_mode, Some(NativeRedisMode::Sentinel)) {
+            redis_driver::connect_sentinel_pubsub(&driver_cfg, Duration::from_secs(10))
+                .await
+                .map_err(|e| DbxError::Connection { message: e })?
+        } else {
+            redis_driver::connect_pubsub(
+                &driver_cfg,
+                &entry.effective_host,
+                entry.effective_port,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| DbxError::Connection { message: e })?
+        };
 
         let clean_channels: Vec<String> = channels
             .into_iter()

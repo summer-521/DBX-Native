@@ -329,7 +329,7 @@ async fn connect_ssh_session(
 }
 
 pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel, SshTunnelError> {
-    let session = Arc::new(connect_ssh_session(&cfg).await?);
+    let initial_session = Arc::new(connect_ssh_session(&cfg).await?);
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
         SshTunnelError::Connection(format!("无法绑定本地隧道端口：{e}"))
     })?;
@@ -338,8 +338,9 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
         .map_err(|e| SshTunnelError::Connection(format!("获取本地端口失败：{e}")))?
         .port();
 
-    let target_host = cfg.target_host.clone();
-    let target_port = cfg.target_port;
+    let cfg = Arc::new(cfg);
+    let session_slot = Arc::new(tokio::sync::RwLock::new(initial_session));
+    let reconnect_lock = Arc::new(tokio::sync::Mutex::new(()));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     tokio::spawn(async move {
@@ -362,29 +363,99 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                             }
                         }
                     };
-                    let sess = Arc::clone(&session);
-                    let t_host = target_host.clone();
+                    let slot = Arc::clone(&session_slot);
+                    let reconn_lock = Arc::clone(&reconnect_lock);
+                    let fwd_cfg = Arc::clone(&cfg);
                     let mut child_shutdown = shutdown_rx.clone();
                     join_set.spawn(async move {
-                        let channel_res = tokio::select! {
-                            _ = wait_for_shutdown(&mut child_shutdown) => return,
-                            res = tokio::time::timeout(
+                        let open_channel = |sess: Arc<client::Handle<VerifyingSshHandler>>,
+                                            host: String,
+                                            port: u16,
+                                            peer: std::net::SocketAddr| async move {
+                            tokio::time::timeout(
                                 Duration::from_secs(10),
                                 sess.channel_open_direct_tcpip(
-                                    t_host,
-                                    target_port as u32,
-                                    peer_addr.ip().to_string(),
-                                    peer_addr.port() as u32,
+                                    host,
+                                    port as u32,
+                                    peer.ip().to_string(),
+                                    peer.port() as u32,
                                 ),
-                            ) => match res {
-                                Ok(inner) => inner,
-                                Err(_) => return,
-                            },
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
                         };
-                        let channel = match channel_res {
-                            Ok(ch) => ch,
-                            Err(_) => return,
+
+                        let first_sess = Arc::clone(&*slot.read().await);
+                        let first_try = tokio::select! {
+                            _ = wait_for_shutdown(&mut child_shutdown) => return,
+                            ch = open_channel(
+                                Arc::clone(&first_sess),
+                                fwd_cfg.target_host.clone(),
+                                fwd_cfg.target_port,
+                                peer_addr,
+                            ) => ch,
                         };
+
+                        let channel = match first_try {
+                            Some(ch) => ch,
+                            None => {
+                                // SSH 会话可能因网络切换/系统休眠断开：串行重连并重试一次
+                                let refreshed_sess = {
+                                    let _guard = tokio::select! {
+                                        _ = wait_for_shutdown(&mut child_shutdown) => return,
+                                        g = reconn_lock.lock() => g,
+                                    };
+                                    let current = Arc::clone(&*slot.read().await);
+                                    if !Arc::ptr_eq(&current, &first_sess) {
+                                        Some(current)
+                                    } else {
+                                        let reconnected = tokio::select! {
+                                            _ = wait_for_shutdown(&mut child_shutdown) => return,
+                                            res = connect_ssh_session(&fwd_cfg) => res.ok(),
+                                        };
+                                        if let Some(new_handle) = reconnected {
+                                            let new_arc = Arc::new(new_handle);
+                                            let old_arc = {
+                                                let mut w = slot.write().await;
+                                                std::mem::replace(&mut *w, Arc::clone(&new_arc))
+                                            };
+                                            tokio::spawn(async move {
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_secs(2),
+                                                    old_arc.disconnect(
+                                                        russh::Disconnect::ByApplication,
+                                                        "reconnected",
+                                                        "",
+                                                    ),
+                                                )
+                                                .await;
+                                            });
+                                            Some(new_arc)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                let Some(new_sess) = refreshed_sess else {
+                                    return;
+                                };
+                                let retry = tokio::select! {
+                                    _ = wait_for_shutdown(&mut child_shutdown) => return,
+                                    ch = open_channel(
+                                        new_sess,
+                                        fwd_cfg.target_host.clone(),
+                                        fwd_cfg.target_port,
+                                        peer_addr,
+                                    ) => ch,
+                                };
+                                match retry {
+                                    Some(ch) => ch,
+                                    None => return,
+                                }
+                            }
+                        };
+
                         let mut ssh_stream = channel.into_stream();
                         tokio::select! {
                             _ = wait_for_shutdown(&mut child_shutdown) => {}
@@ -401,9 +472,10 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
             while join_set.join_next().await.is_some() {}
         })
         .await;
+        let last_session = Arc::clone(&*session_slot.read().await);
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            session.disconnect(russh::Disconnect::ByApplication, "tunnel closed", ""),
+            last_session.disconnect(russh::Disconnect::ByApplication, "tunnel closed", ""),
         )
         .await;
     });

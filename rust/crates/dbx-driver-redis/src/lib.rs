@@ -1593,6 +1593,25 @@ pub async fn connect_monitor(
     Err(last_error)
 }
 
+pub async fn connect_sentinel_pubsub(
+    config: &ConnectionConfig,
+    timeout: std::time::Duration,
+) -> Result<redis::aio::PubSub, String> {
+    let service_name = config.redis_sentinel_master.trim();
+    if service_name.is_empty() {
+        return Err("Redis Sentinel master name is required".to_string());
+    }
+    let nodes = redis_sentinel_nodes(config)?;
+    let client = tokio::time::timeout(timeout, sentinel_master_client(config, &nodes, service_name))
+        .await
+        .map_err(|_| format!("Redis Sentinel lookup timed out ({}s)", timeout.as_secs()))?
+        .map_err(|e| format!("Redis Sentinel master lookup failed: {e}"))?;
+    tokio::time::timeout(timeout, client.get_async_pubsub())
+        .await
+        .map_err(|_| format!("Redis PubSub connection timed out ({}s)", timeout.as_secs()))?
+        .map_err(|e| e.to_string())
+}
+
 pub async fn connect_pubsub(
     config: &ConnectionConfig,
     host: &str,
