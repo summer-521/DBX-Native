@@ -47,7 +47,7 @@ final class ResultDisplayBridge {
 /// SQL 结果网格与表数据工作面板（独立持有搜索、筛选、多选统计、单元格弹窗状态，避免触发编辑器与侧边栏重绘）
 struct SQLResultPanelView: View {
     @Bindable var appState: AppState
-    let tab: SQLWorkspaceTab
+    let tabID: UUID
     let editorController: SQLEditorController
     let resultDisplayBridge: ResultDisplayBridge
     let mode: SQLResultPanelMode
@@ -196,56 +196,63 @@ struct SQLResultPanelView: View {
 
     var body: some View {
         Group {
-            switch mode {
-            case .table:
-                VStack(spacing: 0) {
-                    tableModeStrip(tab: tab)
-                    if tab.viewMode == .data && tab.showVisualFilterBar,
-                       let tabIdx = appState.activeTabIndex
-                    {
-                        Divider()
-                        VisualFilterBarView(
-                            rules: Binding(
-                                get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterRules : [] },
-                                set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterRules = $0 } }
-                            ),
-                            logic: Binding(
-                                get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterLogic : .and },
-                                set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterLogic = $0 } }
-                            ),
-                            columns: tab.columns,
-                            fallbackColumnNames: tab.result?.columns ?? [],
-                            isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
-                            onApply: { generatedWhere in
-                                Task { await appState.applyTableFilter(generatedWhere) }
-                            },
-                            onClear: {
-                                Task { await appState.applyTableFilter("") }
-                            }
-                        )
-                    }
-                    Divider()
-
-                    // 使用 ZStack 保持数据网格存活，切换 数据/结构/DDL 时零重建延迟
-                    ZStack {
-                        resultGridArea(tab: tab, showExecuteButton: false)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .opacity(tab.viewMode == .data ? 1 : 0)
-                            .allowsHitTesting(tab.viewMode == .data)
-
-                        if tab.viewMode == .structure {
-                            TableStructureView(appState: appState)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if tab.viewMode == .ddl {
-                            TableDDLView(appState: appState)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let tab = appState.sqlTabs.first(where: { $0.id == tabID }) {
+                switch mode {
+                case .table:
+                    VStack(spacing: 0) {
+                        tableModeStrip(tab: tab)
+                        if tab.viewMode == .data && tab.showVisualFilterBar,
+                           let tabIdx = appState.activeTabIndex
+                        {
+                            Divider()
+                            VisualFilterBarView(
+                                rules: Binding(
+                                    get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterRules : [] },
+                                    set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterRules = $0 } }
+                                ),
+                                logic: Binding(
+                                    get: { appState.sqlTabs.indices.contains(tabIdx) ? appState.sqlTabs[tabIdx].filterLogic : .and },
+                                    set: { if appState.sqlTabs.indices.contains(tabIdx) { appState.sqlTabs[tabIdx].filterLogic = $0 } }
+                                ),
+                                columns: tab.columns,
+                                fallbackColumnNames: tab.result?.columns ?? [],
+                                isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
+                                onApply: { generatedWhere in
+                                    Task { await appState.applyTableFilter(generatedWhere) }
+                                },
+                                onClear: {
+                                    Task { await appState.applyTableFilter("") }
+                                }
+                            )
                         }
+                        Divider()
+
+                        // 使用 ZStack 保持数据网格存活，切换 数据/结构/DDL 时零重建延迟
+                        ZStack {
+                            resultGridArea(tab: tab, showExecuteButton: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(tab.viewMode == .data ? 1 : 0)
+                                .allowsHitTesting(tab.viewMode == .data)
+
+                            if tab.viewMode == .structure {
+                                TableStructureView(appState: appState)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if tab.viewMode == .ddl {
+                                TableDDLView(appState: appState)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .query:
+                    resultGridArea(tab: tab, showExecuteButton: true)
                 }
-            case .query:
-                resultGridArea(tab: tab, showExecuteButton: true)
             }
+        }
+        .onDisappear {
+            resultSearchDebounceTask?.cancel()
+            resultSearchDebounceTask = nil
+            resultDisplayBridge.filteredCache = nil
         }
         .onChange(of: appState.activeTabID) { _, _ in
             resultSearchText = ""

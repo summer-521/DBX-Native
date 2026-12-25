@@ -32,7 +32,7 @@ struct SQLWorkspacePanelView: View {
                 if tab.tableName != nil {
                     SQLResultPanelView(
                         appState: appState,
-                        tab: tab,
+                        tabID: tab.id,
                         editorController: editorController,
                         resultDisplayBridge: resultDisplayBridge,
                         mode: .table
@@ -82,16 +82,10 @@ struct SQLWorkspacePanelView: View {
                         .onChange(of: appState.findBarTriggerToken) { _, _ in
                             editorController.openFind(showReplace: appState.findBarShowReplace)
                         }
-                        .onChange(of: appState.activeTabID) { _, _ in
-                            editorController.selectedText = ""
-                            if editorController.isFindBarVisible {
-                                editorController.recomputeMatches(selectNearest: false)
-                            }
-                        }
 
                         SQLResultPanelView(
                             appState: appState,
-                            tab: tab,
+                            tabID: tab.id,
                             editorController: editorController,
                             resultDisplayBridge: resultDisplayBridge,
                             mode: .query
@@ -107,6 +101,13 @@ struct SQLWorkspacePanelView: View {
                     description: Text("点击左侧数据表，或点击上方“+”新建 SQL 查询。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onChange(of: appState.activeTabID) { _, _ in
+            editorController.selectedText = ""
+            resultDisplayBridge.filteredCache = nil
+            if editorController.isFindBarVisible {
+                editorController.recomputeMatches(selectNearest: false)
             }
         }
         .sheet(isPresented: $appState.showSaveQuerySheet) {
@@ -472,8 +473,6 @@ struct SQLWorkspacePanelView: View {
         .frame(height: 38)
         .background(.bar)
     }
-
-    @ViewBuilder
 
     private var sqlTabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
