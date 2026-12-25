@@ -42,8 +42,8 @@ final class AppState {
     @ObservationIgnored private var cachedCompletionItems: [SQLCompletionItem] = []
     @ObservationIgnored private var cachedContextColsKey: String = ""
     @ObservationIgnored private var cachedContextCols: [String: [ColumnMetadata]] = [:]
-    @ObservationIgnored private var columnsCacheOrder: [String] = []
-    @ObservationIgnored private var redisSnapshotOrder: [String] = []
+    @ObservationIgnored var columnsCacheOrder: [String] = []
+    @ObservationIgnored var redisSnapshotOrder: [String] = []
 
     var sidebarFilter: String = ""
     var databasesByConnection: [String: [DatabaseNode]] = [:] {
