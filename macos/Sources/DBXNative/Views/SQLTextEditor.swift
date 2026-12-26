@@ -1250,10 +1250,15 @@ struct SQLTextEditor: NSViewRepresentable {
         private var pendingReferencedTables: Set<String> = []
         private var isProgrammaticEdit = false
         private var highlightDebounceTask: Task<Void, Never>?
+        private var highlightComputeTask: Task<Void, Never>?
+        private var highlightGeneration: UInt64 = 0
         private var scrollHighlightTask: Task<Void, Never>?
         private var completionDebounceTask: Task<Void, Never>?
+        private var completionComputeTask: Task<Void, Never>?
+        private var completionGeneration: UInt64 = 0
         private var lastHighlightedRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private static let largeDocumentHighlightThreshold = 12_000
+        private static let asyncHighlightLengthThreshold = 4_000
 
         var isCompletionVisible: Bool {
             popup.isVisible
@@ -1330,28 +1335,6 @@ struct SQLTextEditor: NSViewRepresentable {
             return kws + fns
         }()
 
-        private static let keywordRegex: NSRegularExpression? = {
-            let pattern = "\\b(\(sqlKeywords.filter { !$0.contains(" ") }.joined(separator: "|")))\\b"
-            return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-        }()
-
-        private static let numberRegex = try? NSRegularExpression(pattern: "\\b\\d+(?:\\.\\d+)?\\b", options: [])
-        private static let identifierRegex = try? NSRegularExpression(pattern: "`[^`]*`|\"[^\"]*\"", options: [])
-        private static let stringRegex = try? NSRegularExpression(pattern: "'(?:''|[^'])*'", options: [])
-        private static let lineCommentRegex = try? NSRegularExpression(pattern: "--[^\\n]*", options: [])
-        private static let blockCommentRegex = try? NSRegularExpression(pattern: "/\\*[\\s\\S]*?\\*/", options: [])
-        private static let dotRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_`\"]+)\\.([A-Za-z0-9_]*)$", options: [])
-        private static let wordRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_]+)$", options: [])
-        private static let tableRefRegex = try? NSRegularExpression(
-            pattern: #"\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?"#,
-            options: [.caseInsensitive]
-        )
-        private static let aliasStopWords: Set<String> = [
-            "WHERE", "ON", "SET", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
-            "JOIN", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "VALUES",
-            "SELECT", "AND", "OR", "AS", "INTO", "FROM", "USING", "FORCE", "USE", "IGNORE"
-        ]
-
         init(_ parent: SQLTextEditor) {
             self.parent = parent
             super.init()
@@ -1363,18 +1346,24 @@ struct SQLTextEditor: NSViewRepresentable {
 
         deinit {
             highlightDebounceTask?.cancel()
+            highlightComputeTask?.cancel()
             scrollHighlightTask?.cancel()
             completionDebounceTask?.cancel()
+            completionComputeTask?.cancel()
             NotificationCenter.default.removeObserver(self)
         }
 
         func cancelPendingWork() {
             highlightDebounceTask?.cancel()
             highlightDebounceTask = nil
+            highlightComputeTask?.cancel()
+            highlightComputeTask = nil
             scrollHighlightTask?.cancel()
             scrollHighlightTask = nil
             completionDebounceTask?.cancel()
             completionDebounceTask = nil
+            completionComputeTask?.cancel()
+            completionComputeTask = nil
         }
 
         func invalidateHighlightRange() {
@@ -1410,6 +1399,9 @@ struct SQLTextEditor: NSViewRepresentable {
         func dismissCompletion() {
             completionDebounceTask?.cancel()
             completionDebounceTask = nil
+            completionComputeTask?.cancel()
+            completionComputeTask = nil
+            completionGeneration &+= 1
             pendingDotQualifier = nil
             popup.hide()
         }
@@ -1600,18 +1592,6 @@ struct SQLTextEditor: NSViewRepresentable {
             lastBracketRanges = [r1, r2]
         }
 
-        private enum PositionalTriggerKind {
-            case table
-            case columnAndFunction
-        }
-
-        private static let tableTriggerKeywords: Set<String> = [
-            "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE", "DESC", "TRUNCATE"
-        ]
-        private static let columnTriggerKeywords: Set<String> = [
-            "SELECT", "DISTINCT", "WHERE", "AND", "OR", "ON", "SET", "BY", "HAVING"
-        ]
-
         func refreshCompletionIfPending(for textView: NSTextView) {
             if let qualifier = pendingDotQualifier,
                parent.columnsByTable[qualifier.lowercased()] != nil {
@@ -1627,374 +1607,99 @@ struct SQLTextEditor: NSViewRepresentable {
             }
         }
 
-        private func isSuppressedContext(prefix: String) -> Bool {
-            var inSingleQuote = false
-            var inBlockComment = false
-            var inLineComment = false
-            var i = prefix.startIndex
-            let end = prefix.endIndex
-            while i < end {
-                let ch = prefix[i]
-                let nextIdx = prefix.index(after: i)
-                let next: Character? = (nextIdx < end) ? prefix[nextIdx] : nil
-                if inLineComment {
-                    if ch == "\n" { inLineComment = false }
-                    i = nextIdx
-                } else if inBlockComment {
-                    if ch == "*" && next == "/" {
-                        inBlockComment = false
-                        i = prefix.index(after: nextIdx)
-                    } else {
-                        i = nextIdx
-                    }
-                } else if inSingleQuote {
-                    if ch == "'" {
-                        if next == "'" {
-                            i = prefix.index(after: nextIdx)
-                        } else {
-                            inSingleQuote = false
-                            i = nextIdx
-                        }
-                    } else {
-                        i = nextIdx
-                    }
-                } else {
-                    if ch == "'" {
-                        inSingleQuote = true
-                        i = nextIdx
-                    } else if ch == "-" && next == "-" {
-                        inLineComment = true
-                        i = prefix.index(after: nextIdx)
-                    } else if ch == "/" && next == "*" {
-                        inBlockComment = true
-                        i = prefix.index(after: nextIdx)
-                    } else {
-                        i = nextIdx
-                    }
-                }
-            }
-            return inSingleQuote || inBlockComment || inLineComment
-        }
-
-        private func detectPositionalTrigger(
-            fullSQL: NSString,
-            cursor: Int,
-            prefix: String,
-            referencedTables: [String]
-        ) -> PositionalTriggerKind? {
-            guard let prevChar = prefix.last, prevChar.isWhitespace else { return nil }
-            // DBX 规则：光标紧邻下一个标识符字符前插入空格（排版缩进），不弹出联想
-            if cursor < fullSQL.length {
-                let nextUnit = fullSQL.character(at: cursor)
-                if let scalar = UnicodeScalar(nextUnit) {
-                    let nextChar = Character(scalar)
-                    if nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "`" || nextChar == "\"" {
-                        return nil
-                    }
-                }
-            }
-
-            let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-
-            let words = trimmed
-                .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "();")))
-                .filter { !$0.isEmpty }
-            let lastToken = words.last?.uppercased() ?? ""
-
-            if Self.tableTriggerKeywords.contains(lastToken) {
-                return .table
-            }
-            if Self.columnTriggerKeywords.contains(lastToken) {
-                if lastToken == "SELECT" || lastToken == "DISTINCT" {
-                    return referencedTables.isEmpty ? nil : .columnAndFunction
-                }
-                return .columnAndFunction
-            }
-            if trimmed.hasSuffix(","), !referencedTables.isEmpty {
-                return .columnAndFunction
-            }
-            return nil
-        }
-
-        private func columnDetail(table: String, col: ColumnMetadata) -> String {
-            if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
-                return comment
-            }
-            return table
-        }
-
-        private func parseTableReferences(in sql: String) -> (aliasToTable: [String: String], tables: [String]) {
-            guard let regex = Self.tableRefRegex else { return ([:], []) }
-            let nsSQL = sql as NSString
-            let fullRange = NSRange(location: 0, length: nsSQL.length)
-            var aliasToTable: [String: String] = [:]
-            var tables: [String] = []
-            var seenTables = Set<String>()
-
-            for match in regex.matches(in: sql, range: fullRange) {
-                guard match.numberOfRanges >= 2, match.range(at: 1).location != NSNotFound else { continue }
-                let rawTable = nsSQL.substring(with: match.range(at: 1))
-                let table = rawTable.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
-                let tableKey = table.lowercased()
-                guard !tableKey.isEmpty, !Self.aliasStopWords.contains(table.uppercased()) else { continue }
-
-                if seenTables.insert(tableKey).inserted {
-                    tables.append(table)
-                }
-                aliasToTable[tableKey] = table
-
-                if match.numberOfRanges >= 3, match.range(at: 2).location != NSNotFound {
-                    let rawAlias = nsSQL.substring(with: match.range(at: 2))
-                    let alias = rawAlias.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
-                    if !alias.isEmpty && !Self.aliasStopWords.contains(alias.uppercased()) {
-                        aliasToTable[alias.lowercased()] = table
-                    }
-                }
-            }
-            return (aliasToTable, tables)
-        }
-
         func updateCompletion(for textView: NSTextView, force: Bool) {
             if !parent.autoCompletionEnabled && !force {
-                popup.hide()
+                dismissCompletion()
                 return
             }
             if textView.hasMarkedText() {
-                popup.hide()
+                dismissCompletion()
                 return
             }
 
             let selected = textView.selectedRange()
             guard selected.length == 0 else {
-                popup.hide()
+                dismissCompletion()
                 return
             }
 
             let fullSQL = textView.string
             let nsString = fullSQL as NSString
             let cursor = min(selected.location, nsString.length)
-            let prefix = nsString.substring(to: cursor)
 
-            if isSuppressedContext(prefix: prefix) {
-                dismissCompletion()
-                return
-            }
+            completionComputeTask?.cancel()
+            completionGeneration &+= 1
+            let generation = completionGeneration
 
-            let (aliasToTable, referencedTables) = parseTableReferences(in: fullSQL)
+            let completionItems = parent.completionItems
+            let columnsByTable = parent.columnsByTable
+            let builtInItems = Self.builtInCompletionItems
 
-            // 主动预加载当前 SQL 中引用到的表字段，保证 WHERE / SELECT / 别名点号补全立即可用
-            for tbl in referencedTables {
-                let key = tbl.lowercased()
-                if parent.columnsByTable[key] == nil && !pendingReferencedTables.contains(key) {
-                    pendingReferencedTables.insert(key)
-                    parent.onRequestTableColumns?(tbl)
+            completionComputeTask = Task { @MainActor [weak self, weak textView] in
+                let bgTask = Task.detached(priority: .userInitiated) {
+                    SQLBackgroundEngine.computeCompletion(
+                        fullSQL: fullSQL,
+                        cursor: cursor,
+                        force: force,
+                        completionItems: completionItems,
+                        columnsByTable: columnsByTable,
+                        builtInItems: builtInItems
+                    )
                 }
-            }
-
-            let prefixNS = prefix as NSString
-            let prefixRange = NSRange(location: 0, length: prefixNS.length)
-
-            var candidates: [SQLCompletionItem] = []
-            var partial = ""
-            var replaceRange = NSRange(location: cursor, length: 0)
-            var allowEmptyQuery = force
-
-            // 1. Dot-triggered completion (`t.`, `table.` or `db.`)
-            if let dotRegex = Self.dotRegex,
-               let match = dotRegex.firstMatch(in: prefix, range: prefixRange),
-               match.numberOfRanges >= 3 {
-                allowEmptyQuery = true
-                let rawQualifier = prefixNS.substring(with: match.range(at: 1))
-                let qualifier = rawQualifier.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
-                let qualifierKey = qualifier.lowercased()
-                let partialRange = match.range(at: 2)
-                partial = prefixNS.substring(with: partialRange)
-                replaceRange = partialRange
-
-                let resolvedTable = aliasToTable[qualifierKey] ?? qualifier
-                let isKnownTableOrAlias = aliasToTable[qualifierKey] != nil
-                    || parent.completionItems.contains { ($0.kind == .table || $0.kind == .view) && $0.text.caseInsensitiveCompare(resolvedTable) == .orderedSame }
-                let isKnownDatabase = parent.completionItems.contains { $0.kind == .database && $0.text.caseInsensitiveCompare(qualifier) == .orderedSame }
-                    || qualifierKey == "public"
-
-                if let cols = parent.columnsByTable[resolvedTable.lowercased()], !cols.isEmpty {
-                    pendingDotQualifier = nil
-                    candidates = cols.map { col in
-                        SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: resolvedTable, col: col))
-                    }
-                } else if isKnownTableOrAlias || !isKnownDatabase {
-                    pendingDotQualifier = resolvedTable
-                    parent.onRequestTableColumns?(resolvedTable)
+                let result = await withTaskCancellationHandler {
+                    await bgTask.value
+                } onCancel: {
+                    bgTask.cancel()
                 }
 
-                // 仅当限定符像库名/Schema（而非已知表别名）时才补充表/视图候选
-                if isKnownDatabase && !isKnownTableOrAlias {
-                    let tableMatches = parent.completionItems.filter { $0.kind == .table || $0.kind == .view }
-                    candidates.append(contentsOf: tableMatches)
-                }
-            } else if let wordRegex = Self.wordRegex,
-                      let match = wordRegex.firstMatch(in: prefix, range: prefixRange),
-                      match.numberOfRanges >= 2 {
-                pendingDotQualifier = nil
-                let wordRange = match.range(at: 1)
-                partial = prefixNS.substring(with: wordRange)
-                replaceRange = wordRange
-                candidates = rankedContextCandidates(
-                    beforeTokenOffset: wordRange.location,
-                    in: prefix,
-                    referencedTables: referencedTables
-                )
-            } else if let positional = detectPositionalTrigger(
-                fullSQL: nsString,
-                cursor: cursor,
-                prefix: prefix,
-                referencedTables: referencedTables
-            ) {
-                // 2. DBX 风格：关键字后打空格自动触发（FROM -> 表名，WHERE/AND/OR/ON/SET/BY -> 字段 + 函数）
-                pendingDotQualifier = nil
-                allowEmptyQuery = true
-                partial = ""
-                replaceRange = NSRange(location: cursor, length: 0)
-                switch positional {
-                case .table:
-                    let tables = parent.completionItems
-                        .filter { $0.kind == .table || $0.kind == .view }
-                        .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
-                    let dbs = parent.completionItems
-                        .filter { $0.kind == .database }
-                        .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
-                    candidates = tables + dbs
+                guard !Task.isCancelled,
+                      let self,
+                      let textView,
+                      generation == self.completionGeneration,
+                      textView.string == fullSQL,
+                      textView.selectedRange() == selected
+                else { return }
 
-                case .columnAndFunction:
-                    var refCols: [SQLCompletionItem] = []
-                    for tbl in referencedTables {
-                        if let cols = parent.columnsByTable[tbl.lowercased()] {
-                            for col in cols {
-                                refCols.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
-                            }
-                        }
-                    }
-                    let functions = Self.builtInCompletionItems.filter { $0.kind == .function }
-                    candidates = refCols + functions
-                }
-            } else if force {
-                pendingDotQualifier = nil
-                allowEmptyQuery = true
-                partial = ""
-                replaceRange = NSRange(location: cursor, length: 0)
-                candidates = rankedContextCandidates(
-                    beforeTokenOffset: cursor,
-                    in: prefix,
-                    referencedTables: referencedTables
-                )
-            } else {
-                dismissCompletion()
-                return
-            }
-
-            let filtered = filterAndDeduplicate(
-                candidates: candidates,
-                partial: partial,
-                allowEmptyQuery: allowEmptyQuery
-            )
-            if filtered.isEmpty {
-                popup.hide()
-                return
-            }
-            if !allowEmptyQuery && filtered.count == 1 && filtered[0].text.caseInsensitiveCompare(partial) == .orderedSame {
-                popup.hide()
-                return
-            }
-
-            currentReplacementRange = replaceRange
-            let anchorLoc = replaceRange.location
-            let caretScreenRect = textView.firstRect(forCharacterRange: NSRange(location: anchorLoc, length: 0), actualRange: nil)
-            popup.show(items: filtered, query: partial, near: caretScreenRect, parentWindow: textView.window)
-        }
-
-        private func rankedContextCandidates(
-            beforeTokenOffset offset: Int,
-            in prefix: String,
-            referencedTables: [String]
-        ) -> [SQLCompletionItem] {
-            let before = (prefix as NSString).substring(to: max(0, offset))
-            let prevWord = before
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",();")))
-                .last?
-                .uppercased() ?? ""
-
-            let isTableContext = Self.tableTriggerKeywords.contains(prevWord)
-            let isColumnContext = Self.columnTriggerKeywords.contains(prevWord)
-
-            let priorityOrder: [SQLCompletionKind]
-            if isTableContext {
-                priorityOrder = [.table, .view, .database, .keyword, .column, .function]
-            } else if isColumnContext {
-                priorityOrder = [.column, .function, .table, .view, .keyword, .database]
-            } else {
-                priorityOrder = [.column, .keyword, .table, .view, .function, .database]
-            }
-
-            // 当前 SQL 中引用的表字段优先排在最前
-            var referencedColumnItems: [SQLCompletionItem] = []
-            for tbl in referencedTables {
-                if let cols = parent.columnsByTable[tbl.lowercased()] {
-                    for col in cols {
-                        referencedColumnItems.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
+                // 主动预加载当前 SQL 中引用到的表字段，保证 WHERE / SELECT / 别名点号补全立即可用
+                for tbl in result.tablesToPrefetch {
+                    let key = tbl.lowercased()
+                    if self.parent.columnsByTable[key] == nil && !self.pendingReferencedTables.contains(key) {
+                        self.pendingReferencedTables.insert(key)
+                        self.parent.onRequestTableColumns?(tbl)
                     }
                 }
-            }
 
-            let rankMap = Dictionary(uniqueKeysWithValues: priorityOrder.enumerated().map { ($0.element, $0.offset) })
-            let all = parent.completionItems + Self.builtInCompletionItems
-            let sortedRest = all.sorted { lhs, rhs in
-                let lRank = rankMap[lhs.kind] ?? 99
-                let rRank = rankMap[rhs.kind] ?? 99
-                if lRank != rRank { return lRank < rRank }
-                return lhs.text.localizedCaseInsensitiveCompare(rhs.text) == .orderedAscending
-            }
-
-            if isTableContext {
-                return sortedRest + referencedColumnItems
-            }
-            return referencedColumnItems + sortedRest
-        }
-
-        private func filterAndDeduplicate(
-            candidates: [SQLCompletionItem],
-            partial: String,
-            allowEmptyQuery: Bool
-        ) -> [SQLCompletionItem] {
-            let query = partial.lowercased()
-            if query.isEmpty && !allowEmptyQuery && pendingDotQualifier == nil {
-                return []
-            }
-
-            var seen = Set<String>()
-            var prefixMatches: [SQLCompletionItem] = []
-            var containsMatches: [SQLCompletionItem] = []
-
-            for item in candidates {
-                guard seen.insert(item.id).inserted else { continue }
-                if query.isEmpty {
-                    prefixMatches.append(item)
+                if let dotQualifier = result.pendingDotQualifier {
+                    self.pendingDotQualifier = dotQualifier
+                    let key = dotQualifier.lowercased()
+                    if self.parent.columnsByTable[key] == nil && !self.pendingReferencedTables.contains(key) {
+                        self.pendingReferencedTables.insert(key)
+                        self.parent.onRequestTableColumns?(dotQualifier)
+                    }
                 } else {
-                    let lower = item.text.lowercased()
-                    if lower.hasPrefix(query) {
-                        prefixMatches.append(item)
-                    } else if lower.contains(query) {
-                        containsMatches.append(item)
-                    }
+                    self.pendingDotQualifier = nil
                 }
-            }
 
-            return Array((prefixMatches + containsMatches).prefix(60))
+                if result.shouldDismiss || result.items.isEmpty {
+                    self.popup.hide()
+                    return
+                }
+                if !result.allowEmptyQuery,
+                   result.items.count == 1,
+                   result.items[0].text.caseInsensitiveCompare(result.partial) == .orderedSame {
+                    self.popup.hide()
+                    return
+                }
+
+                self.currentReplacementRange = result.replaceRange
+                let anchorLoc = result.replaceRange.location
+                let caretScreenRect = textView.firstRect(forCharacterRange: NSRange(location: anchorLoc, length: 0), actualRange: nil)
+                self.popup.show(items: result.items, query: result.partial, near: caretScreenRect, parentWindow: textView.window)
+            }
         }
 
         func applySQLHighlighting(to textView: NSTextView, visibleOnly: Bool = false) {
-            guard let storage = textView.textStorage else { return }
+            guard textView.textStorage != nil else { return }
             let fullString = textView.string
             let nsString = fullString as NSString
             let totalLen = nsString.length
@@ -2018,62 +1723,608 @@ struct SQLTextEditor: NSViewRepresentable {
                 targetRange = NSRange(location: 0, length: totalLen)
             }
 
+            highlightComputeTask?.cancel()
+            highlightGeneration &+= 1
+            let generation = highlightGeneration
+
+            // 短文档直接同步高亮（亚毫秒级，零闪烁）；长文档或大视口移至后台线程正则扫描
+            if targetRange.length <= Self.asyncHighlightLengthThreshold {
+                let spans = SQLBackgroundEngine.computeHighlightSpans(fullString: fullString, targetRange: targetRange)
+                applyHighlightSpans(
+                    spans,
+                    targetRange: targetRange,
+                    to: textView,
+                    baseFont: activeBaseFont,
+                    boldFont: activeBoldFont
+                )
+                return
+            }
+
+            let fontSize = parent.fontSize
+            highlightComputeTask = Task { @MainActor [weak self, weak textView] in
+                let bgTask = Task.detached(priority: .userInitiated) {
+                    SQLBackgroundEngine.computeHighlightSpans(fullString: fullString, targetRange: targetRange)
+                }
+                let spans = await withTaskCancellationHandler {
+                    await bgTask.value
+                } onCancel: {
+                    bgTask.cancel()
+                }
+
+                guard !Task.isCancelled,
+                      let self,
+                      let textView,
+                      generation == self.highlightGeneration,
+                      textView.string == fullString,
+                      NSMaxRange(targetRange) <= (textView.string as NSString).length
+                else { return }
+
+                let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                let boldFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
+                self.applyHighlightSpans(
+                    spans,
+                    targetRange: targetRange,
+                    to: textView,
+                    baseFont: baseFont,
+                    boldFont: boldFont
+                )
+            }
+        }
+
+        private func applyHighlightSpans(
+            _ spans: [SQLBackgroundEngine.HighlightSpan],
+            targetRange: NSRange,
+            to textView: NSTextView,
+            baseFont: NSFont,
+            boldFont: NSFont
+        ) {
+            guard let storage = textView.textStorage else { return }
+            guard NSMaxRange(targetRange) <= storage.length else { return }
+
             storage.beginEditing()
             storage.setAttributes([
-                .font: activeBaseFont,
+                .font: baseFont,
                 .foregroundColor: NSColor.labelColor,
             ], range: targetRange)
 
-            if let regex = Self.keywordRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
+            for span in spans {
+                guard NSMaxRange(span.range) <= storage.length else { continue }
+                switch span.kind {
+                case .keyword:
                     storage.addAttributes([
-                        .font: activeBoldFont,
+                        .font: boldFont,
                         .foregroundColor: Self.keywordColor,
-                    ], range: match.range)
-                }
-            }
-            if let regex = Self.numberRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
-                    storage.addAttribute(.foregroundColor, value: Self.numberColor, range: match.range)
-                }
-            }
-            if let regex = Self.identifierRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
-                    storage.addAttribute(.foregroundColor, value: Self.identifierColor, range: match.range)
-                }
-            }
-            if let regex = Self.stringRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
+                    ], range: span.range)
+                case .number:
+                    storage.addAttribute(.foregroundColor, value: Self.numberColor, range: span.range)
+                case .identifier:
+                    storage.addAttribute(.foregroundColor, value: Self.identifierColor, range: span.range)
+                case .string:
                     storage.addAttributes([
-                        .font: activeBaseFont,
+                        .font: baseFont,
                         .foregroundColor: Self.stringColor,
-                    ], range: match.range)
-                }
-            }
-            if let regex = Self.lineCommentRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
+                    ], range: span.range)
+                case .comment:
                     storage.addAttributes([
-                        .font: activeBaseFont,
+                        .font: baseFont,
                         .foregroundColor: NSColor.secondaryLabelColor,
-                    ], range: match.range)
-                }
-            }
-            if let regex = Self.blockCommentRegex {
-                for match in regex.matches(in: fullString, range: targetRange) {
-                    storage.addAttributes([
-                        .font: activeBaseFont,
-                        .foregroundColor: NSColor.secondaryLabelColor,
-                    ], range: match.range)
+                    ], range: span.range)
                 }
             }
             storage.endEditing()
             lastHighlightedRange = targetRange
 
             textView.typingAttributes = [
-                .font: activeBaseFont,
+                .font: baseFont,
                 .foregroundColor: NSColor.labelColor,
             ]
         }
+    }
+}
+
+/// 纯值类型 SQL 后台计算引擎（语法高亮正则扫描与自动补全候选计算），与 @MainActor 完全解耦
+private enum SQLBackgroundEngine {
+    enum HighlightKind: Sendable {
+        case keyword
+        case number
+        case identifier
+        case string
+        case comment
+    }
+
+    struct HighlightSpan: Sendable {
+        let range: NSRange
+        let kind: HighlightKind
+    }
+
+    struct CompletionResult: Sendable {
+        let items: [SQLCompletionItem]
+        let partial: String
+        let replaceRange: NSRange
+        let allowEmptyQuery: Bool
+        let pendingDotQualifier: String?
+        let tablesToPrefetch: [String]
+        let shouldDismiss: Bool
+
+        static let dismissed = CompletionResult(
+            items: [],
+            partial: "",
+            replaceRange: NSRange(location: NSNotFound, length: 0),
+            allowEmptyQuery: false,
+            pendingDotQualifier: nil,
+            tablesToPrefetch: [],
+            shouldDismiss: true
+        )
+    }
+
+    private enum PositionalTriggerKind {
+        case table
+        case columnAndFunction
+    }
+
+    private static let sqlKeywords: [String] = [
+        "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+        "DELETE", "CREATE", "ALTER", "DROP", "TABLE", "INDEX", "VIEW", "JOIN",
+        "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "GROUP", "BY",
+        "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "AND", "OR", "NOT", "NULL",
+        "IS", "IN", "AS", "DISTINCT", "HAVING", "UNION", "ALL", "BEGIN", "COMMIT",
+        "ROLLBACK", "EXPLAIN", "ANALYZE", "SHOW", "DESCRIBE", "USE", "LIKE",
+        "ILIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "PRIMARY",
+        "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "EXISTS", "TRUNCATE",
+        "DATABASE", "SCHEMA", "COMMENT", "WITH", "RETURNING",
+    ]
+
+    private static let tableTriggerKeywords: Set<String> = [
+        "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE", "DESC", "TRUNCATE"
+    ]
+    private static let columnTriggerKeywords: Set<String> = [
+        "SELECT", "DISTINCT", "WHERE", "AND", "OR", "ON", "SET", "BY", "HAVING"
+    ]
+    private static let aliasStopWords: Set<String> = [
+        "WHERE", "ON", "SET", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
+        "JOIN", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "VALUES",
+        "SELECT", "AND", "OR", "AS", "INTO", "FROM", "USING", "FORCE", "USE", "IGNORE"
+    ]
+
+    nonisolated(unsafe) private static let keywordRegex: NSRegularExpression? = {
+        let pattern = "\\b(\(sqlKeywords.joined(separator: "|")))\\b"
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+    nonisolated(unsafe) private static let numberRegex = try? NSRegularExpression(pattern: "\\b\\d+(?:\\.\\d+)?\\b", options: [])
+    nonisolated(unsafe) private static let identifierRegex = try? NSRegularExpression(pattern: "`[^`]*`|\"[^\"]*\"", options: [])
+    nonisolated(unsafe) private static let stringRegex = try? NSRegularExpression(pattern: "'(?:''|[^'])*'", options: [])
+    nonisolated(unsafe) private static let lineCommentRegex = try? NSRegularExpression(pattern: "--[^\\n]*", options: [])
+    nonisolated(unsafe) private static let blockCommentRegex = try? NSRegularExpression(pattern: "/\\*[\\s\\S]*?\\*/", options: [])
+    nonisolated(unsafe) private static let dotRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_`\"]+)\\.([A-Za-z0-9_]*)$", options: [])
+    nonisolated(unsafe) private static let wordRegex = try? NSRegularExpression(pattern: "([A-Za-z0-9_]+)$", options: [])
+    nonisolated(unsafe) private static let tableRefRegex = try? NSRegularExpression(
+        pattern: #"\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?"#,
+        options: [.caseInsensitive]
+    )
+
+    static func computeHighlightSpans(fullString: String, targetRange: NSRange) -> [HighlightSpan] {
+        guard targetRange.length > 0 else { return [] }
+        var spans: [HighlightSpan] = []
+        spans.reserveCapacity(min(targetRange.length / 8, 4_096))
+
+        if let regex = keywordRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .keyword))
+            }
+        }
+        if Task.isCancelled { return [] }
+        if let regex = numberRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .number))
+            }
+        }
+        if Task.isCancelled { return [] }
+        if let regex = identifierRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .identifier))
+            }
+        }
+        if Task.isCancelled { return [] }
+        if let regex = stringRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .string))
+            }
+        }
+        if Task.isCancelled { return [] }
+        if let regex = lineCommentRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .comment))
+            }
+        }
+        if Task.isCancelled { return [] }
+        if let regex = blockCommentRegex {
+            for match in regex.matches(in: fullString, range: targetRange) {
+                spans.append(HighlightSpan(range: match.range, kind: .comment))
+            }
+        }
+        return spans
+    }
+
+    static func computeCompletion(
+        fullSQL: String,
+        cursor: Int,
+        force: Bool,
+        completionItems: [SQLCompletionItem],
+        columnsByTable: [String: [ColumnMetadata]],
+        builtInItems: [SQLCompletionItem]
+    ) -> CompletionResult {
+        let nsString = fullSQL as NSString
+        let safeCursor = max(0, min(cursor, nsString.length))
+        let prefix = nsString.substring(to: safeCursor)
+
+        if isSuppressedContext(prefix: prefix) {
+            return .dismissed
+        }
+        if Task.isCancelled { return .dismissed }
+
+        let (aliasToTable, referencedTables) = parseTableReferences(in: fullSQL)
+        let tablesToPrefetch = referencedTables.filter { columnsByTable[$0.lowercased()] == nil }
+
+        let prefixNS = prefix as NSString
+        let prefixRange = NSRange(location: 0, length: prefixNS.length)
+
+        var candidates: [SQLCompletionItem] = []
+        var partial = ""
+        var replaceRange = NSRange(location: safeCursor, length: 0)
+        var allowEmptyQuery = force
+        var pendingDotQualifier: String? = nil
+
+        // 1. Dot-triggered completion (`t.`, `table.` or `db.`)
+        if let dotRegex,
+           let match = dotRegex.firstMatch(in: prefix, range: prefixRange),
+           match.numberOfRanges >= 3 {
+            allowEmptyQuery = true
+            let rawQualifier = prefixNS.substring(with: match.range(at: 1))
+            let qualifier = rawQualifier.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+            let qualifierKey = qualifier.lowercased()
+            let partialRange = match.range(at: 2)
+            partial = prefixNS.substring(with: partialRange)
+            replaceRange = partialRange
+
+            let resolvedTable = aliasToTable[qualifierKey] ?? qualifier
+            let isKnownTableOrAlias = aliasToTable[qualifierKey] != nil
+                || completionItems.contains { ($0.kind == .table || $0.kind == .view) && $0.text.caseInsensitiveCompare(resolvedTable) == .orderedSame }
+            let isKnownDatabase = completionItems.contains { $0.kind == .database && $0.text.caseInsensitiveCompare(qualifier) == .orderedSame }
+                || qualifierKey == "public"
+
+            if let cols = columnsByTable[resolvedTable.lowercased()], !cols.isEmpty {
+                candidates = cols.map { col in
+                    SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: resolvedTable, col: col))
+                }
+            } else if isKnownTableOrAlias || !isKnownDatabase {
+                pendingDotQualifier = resolvedTable
+            }
+
+            if isKnownDatabase && !isKnownTableOrAlias {
+                let tableMatches = completionItems.filter { $0.kind == .table || $0.kind == .view }
+                candidates.append(contentsOf: tableMatches)
+            }
+        } else if let wordRegex,
+                  let match = wordRegex.firstMatch(in: prefix, range: prefixRange),
+                  match.numberOfRanges >= 2 {
+            let wordRange = match.range(at: 1)
+            partial = prefixNS.substring(with: wordRange)
+            replaceRange = wordRange
+            candidates = rankedContextCandidates(
+                beforeTokenOffset: wordRange.location,
+                in: prefix,
+                partial: partial,
+                referencedTables: referencedTables,
+                completionItems: completionItems,
+                columnsByTable: columnsByTable,
+                builtInItems: builtInItems
+            )
+        } else if let positional = detectPositionalTrigger(
+            fullSQL: nsString,
+            cursor: safeCursor,
+            prefix: prefix,
+            referencedTables: referencedTables
+        ) {
+            allowEmptyQuery = true
+            partial = ""
+            replaceRange = NSRange(location: safeCursor, length: 0)
+            switch positional {
+            case .table:
+                let tables = completionItems
+                    .filter { $0.kind == .table || $0.kind == .view }
+                    .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
+                let dbs = completionItems
+                    .filter { $0.kind == .database }
+                    .sorted { $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending }
+                candidates = tables + dbs
+
+            case .columnAndFunction:
+                var refCols: [SQLCompletionItem] = []
+                for tbl in referencedTables {
+                    if let cols = columnsByTable[tbl.lowercased()] {
+                        for col in cols {
+                            refCols.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
+                        }
+                    }
+                }
+                let functions = builtInItems.filter { $0.kind == .function }
+                candidates = refCols + functions
+            }
+        } else if force {
+            allowEmptyQuery = true
+            partial = ""
+            replaceRange = NSRange(location: safeCursor, length: 0)
+            candidates = rankedContextCandidates(
+                beforeTokenOffset: safeCursor,
+                in: prefix,
+                partial: "",
+                referencedTables: referencedTables,
+                completionItems: completionItems,
+                columnsByTable: columnsByTable,
+                builtInItems: builtInItems
+            )
+        } else {
+            return CompletionResult(
+                items: [],
+                partial: "",
+                replaceRange: NSRange(location: NSNotFound, length: 0),
+                allowEmptyQuery: false,
+                pendingDotQualifier: nil,
+                tablesToPrefetch: tablesToPrefetch,
+                shouldDismiss: true
+            )
+        }
+
+        if Task.isCancelled { return .dismissed }
+
+        let filtered = filterAndDeduplicate(
+            candidates: candidates,
+            partial: partial,
+            allowEmptyQuery: allowEmptyQuery,
+            hasPendingDotQualifier: pendingDotQualifier != nil
+        )
+
+        return CompletionResult(
+            items: filtered,
+            partial: partial,
+            replaceRange: replaceRange,
+            allowEmptyQuery: allowEmptyQuery,
+            pendingDotQualifier: pendingDotQualifier,
+            tablesToPrefetch: tablesToPrefetch,
+            shouldDismiss: false
+        )
+    }
+
+    private static func isSuppressedContext(prefix: String) -> Bool {
+        var inSingleQuote = false
+        var inBlockComment = false
+        var inLineComment = false
+        var i = prefix.startIndex
+        let end = prefix.endIndex
+        while i < end {
+            let ch = prefix[i]
+            let nextIdx = prefix.index(after: i)
+            let next: Character? = (nextIdx < end) ? prefix[nextIdx] : nil
+            if inLineComment {
+                if ch == "\n" { inLineComment = false }
+                i = nextIdx
+            } else if inBlockComment {
+                if ch == "*" && next == "/" {
+                    inBlockComment = false
+                    i = prefix.index(after: nextIdx)
+                } else {
+                    i = nextIdx
+                }
+            } else if inSingleQuote {
+                if ch == "'" {
+                    if next == "'" {
+                        i = prefix.index(after: nextIdx)
+                    } else {
+                        inSingleQuote = false
+                        i = nextIdx
+                    }
+                } else {
+                    i = nextIdx
+                }
+            } else {
+                if ch == "'" {
+                    inSingleQuote = true
+                    i = nextIdx
+                } else if ch == "-" && next == "-" {
+                    inLineComment = true
+                    i = prefix.index(after: nextIdx)
+                } else if ch == "/" && next == "*" {
+                    inBlockComment = true
+                    i = prefix.index(after: nextIdx)
+                } else {
+                    i = nextIdx
+                }
+            }
+        }
+        return inSingleQuote || inBlockComment || inLineComment
+    }
+
+    private static func detectPositionalTrigger(
+        fullSQL: NSString,
+        cursor: Int,
+        prefix: String,
+        referencedTables: [String]
+    ) -> PositionalTriggerKind? {
+        guard let prevChar = prefix.last, prevChar.isWhitespace else { return nil }
+        if cursor < fullSQL.length {
+            let nextUnit = fullSQL.character(at: cursor)
+            if let scalar = UnicodeScalar(nextUnit) {
+                let nextChar = Character(scalar)
+                if nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "`" || nextChar == "\"" {
+                    return nil
+                }
+            }
+        }
+
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let words = trimmed
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "();")))
+            .filter { !$0.isEmpty }
+        let lastToken = words.last?.uppercased() ?? ""
+
+        if tableTriggerKeywords.contains(lastToken) {
+            return .table
+        }
+        if columnTriggerKeywords.contains(lastToken) {
+            if lastToken == "SELECT" || lastToken == "DISTINCT" {
+                return referencedTables.isEmpty ? nil : .columnAndFunction
+            }
+            return .columnAndFunction
+        }
+        if trimmed.hasSuffix(","), !referencedTables.isEmpty {
+            return .columnAndFunction
+        }
+        return nil
+    }
+
+    private static func columnDetail(table: String, col: ColumnMetadata) -> String {
+        if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+            return comment
+        }
+        return table
+    }
+
+    private static func parseTableReferences(in sql: String) -> (aliasToTable: [String: String], tables: [String]) {
+        guard let regex = tableRefRegex else { return ([:], []) }
+        let nsSQL = sql as NSString
+        let fullRange = NSRange(location: 0, length: nsSQL.length)
+        var aliasToTable: [String: String] = [:]
+        var tables: [String] = []
+        var seenTables = Set<String>()
+
+        for match in regex.matches(in: sql, range: fullRange) {
+            guard match.numberOfRanges >= 2, match.range(at: 1).location != NSNotFound else { continue }
+            let rawTable = nsSQL.substring(with: match.range(at: 1))
+            let table = rawTable.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+            let tableKey = table.lowercased()
+            guard !tableKey.isEmpty, !aliasStopWords.contains(table.uppercased()) else { continue }
+
+            if seenTables.insert(tableKey).inserted {
+                tables.append(table)
+            }
+            aliasToTable[tableKey] = table
+
+            if match.numberOfRanges >= 3, match.range(at: 2).location != NSNotFound {
+                let rawAlias = nsSQL.substring(with: match.range(at: 2))
+                let alias = rawAlias.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                if !alias.isEmpty && !aliasStopWords.contains(alias.uppercased()) {
+                    aliasToTable[alias.lowercased()] = table
+                }
+            }
+        }
+        return (aliasToTable, tables)
+    }
+
+    private static func rankedContextCandidates(
+        beforeTokenOffset offset: Int,
+        in prefix: String,
+        partial: String,
+        referencedTables: [String],
+        completionItems: [SQLCompletionItem],
+        columnsByTable: [String: [ColumnMetadata]],
+        builtInItems: [SQLCompletionItem]
+    ) -> [SQLCompletionItem] {
+        let before = (prefix as NSString).substring(to: max(0, offset))
+        let prevWord = before
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",();")))
+            .last?
+            .uppercased() ?? ""
+
+        let isTableContext = tableTriggerKeywords.contains(prevWord)
+        let isColumnContext = columnTriggerKeywords.contains(prevWord)
+
+        let priorityOrder: [SQLCompletionKind]
+        if isTableContext {
+            priorityOrder = [.table, .view, .database, .keyword, .column, .function]
+        } else if isColumnContext {
+            priorityOrder = [.column, .function, .table, .view, .keyword, .database]
+        } else {
+            priorityOrder = [.column, .keyword, .table, .view, .function, .database]
+        }
+
+        let query = partial.lowercased()
+
+        // 当前 SQL 中引用的表字段优先排在最前
+        var referencedColumnItems: [SQLCompletionItem] = []
+        for tbl in referencedTables {
+            if let cols = columnsByTable[tbl.lowercased()] {
+                for col in cols {
+                    if query.isEmpty || col.name.lowercased().contains(query) {
+                        referencedColumnItems.append(SQLCompletionItem(text: col.name, kind: .column, detail: columnDetail(table: tbl, col: col)))
+                    }
+                }
+            }
+        }
+
+        let rankMap = Dictionary(uniqueKeysWithValues: priorityOrder.enumerated().map { ($0.element, $0.offset) })
+        // 先按 query 过滤再排序，避免在数千个对象上做全量排序
+        let matchingRest: [SQLCompletionItem]
+        if query.isEmpty {
+            matchingRest = completionItems + builtInItems
+        } else {
+            var filtered: [SQLCompletionItem] = []
+            filtered.reserveCapacity(128)
+            for item in completionItems where item.text.lowercased().contains(query) {
+                filtered.append(item)
+            }
+            for item in builtInItems where item.text.lowercased().contains(query) {
+                filtered.append(item)
+            }
+            matchingRest = filtered
+        }
+
+        let sortedRest = matchingRest.sorted { lhs, rhs in
+            let lRank = rankMap[lhs.kind] ?? 99
+            let rRank = rankMap[rhs.kind] ?? 99
+            if lRank != rRank { return lRank < rRank }
+            return lhs.text.localizedCaseInsensitiveCompare(rhs.text) == .orderedAscending
+        }
+
+        if isTableContext {
+            return sortedRest + referencedColumnItems
+        }
+        return referencedColumnItems + sortedRest
+    }
+
+    private static func filterAndDeduplicate(
+        candidates: [SQLCompletionItem],
+        partial: String,
+        allowEmptyQuery: Bool,
+        hasPendingDotQualifier: Bool
+    ) -> [SQLCompletionItem] {
+        let query = partial.lowercased()
+        if query.isEmpty && !allowEmptyQuery && !hasPendingDotQualifier {
+            return []
+        }
+
+        var seen = Set<String>()
+        var prefixMatches: [SQLCompletionItem] = []
+        var containsMatches: [SQLCompletionItem] = []
+
+        for item in candidates {
+            guard seen.insert(item.id).inserted else { continue }
+            if query.isEmpty {
+                prefixMatches.append(item)
+                if prefixMatches.count >= 60 { break }
+            } else {
+                let lower = item.text.lowercased()
+                if lower.hasPrefix(query) {
+                    prefixMatches.append(item)
+                } else if lower.contains(query) {
+                    containsMatches.append(item)
+                }
+            }
+        }
+
+        return Array((prefixMatches + containsMatches).prefix(60))
     }
 }
 

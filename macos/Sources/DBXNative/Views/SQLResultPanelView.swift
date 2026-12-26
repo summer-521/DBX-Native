@@ -12,7 +12,7 @@ enum SQLResultPanelMode {
     case query
 }
 
-struct FilteredGridCache {
+struct FilteredGridCache: Sendable {
     let sourceResultID: UUID
     let query: String
     let caseSensitive: Bool
@@ -61,6 +61,7 @@ struct SQLResultPanelView: View {
     @State private var resultSearchMatches: [CellCoordinate] = []
     @State private var resultSearchMatchIndex: Int = 0
     @State private var resultSearchDebounceTask: Task<Void, Never>? = nil
+    @State private var resultSearchComputeTask: Task<Void, Never>? = nil
     @FocusState private var isResultSearchFocused: Bool
     @State private var showColumnManagerPopover: Bool = false
     @State private var selectedGridRows: [Int] = []
@@ -118,6 +119,9 @@ struct SQLResultPanelView: View {
     }
 
     private func refreshFilteredGridCache() {
+        resultSearchComputeTask?.cancel()
+        resultSearchComputeTask = nil
+
         let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, let result = appState.queryResult else {
             filteredGridCache = nil
@@ -128,85 +132,102 @@ struct SQLResultPanelView: View {
 
         let hiddenCols = appState.activeTab?.hiddenColumns ?? []
         let caseSensitive = resultSearchCaseSensitive
-        let compareOptions: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
-        let visibleColumnIndices = result.columns.indices.filter { colIdx in
-            let colName = result.columns[colIdx]
-            return colName != "__dbx_ctid" && !hiddenCols.contains(colName)
-        }
+        let filterRowsOnly = resultSearchFilterRowsOnly
+        let existingCache = filteredGridCache
+        let cacheValid = filterRowsOnly
+            && existingCache != nil
+            && existingCache?.sourceResultID == result.id
+            && existingCache?.query == q
+            && existingCache?.caseSensitive == caseSensitive
+        let cachedDisplayResult = cacheValid ? existingCache?.displayResult : nil
 
-        func matches(_ text: String) -> Bool {
-            text.range(of: q, options: compareOptions) != nil
-        }
+        resultSearchComputeTask = Task {
+            let computed: (cache: FilteredGridCache?, coords: [CellCoordinate])? = await Task.detached(priority: .userInitiated) {
+                let compareOptions: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+                let visibleColumnIndices = result.columns.indices.filter { colIdx in
+                    let colName = result.columns[colIdx]
+                    return colName != "__dbx_ctid" && !hiddenCols.contains(colName)
+                }
 
-        var coords: [CellCoordinate] = []
-        let maxMatches = 2_000
+                func matches(_ text: String) -> Bool {
+                    text.range(of: q, options: compareOptions) != nil
+                }
 
-        if resultSearchFilterRowsOnly {
-            let cacheValid = filteredGridCache != nil
-                && filteredGridCache?.sourceResultID == result.id
-                && filteredGridCache?.query == q
-                && filteredGridCache?.caseSensitive == caseSensitive
-            if !cacheValid {
-                var matchedRows: [[String?]] = []
-                var sourceIndices: [Int] = []
-                for (idx, row) in result.rows.enumerated() {
-                    var rowMatched = false
-                    let displayRowIndex = matchedRows.count
-                    for colIdx in visibleColumnIndices where colIdx < row.count {
-                        if matches(row[colIdx] ?? "NULL") {
-                            rowMatched = true
-                            if coords.count < maxMatches {
-                                coords.append(CellCoordinate(row: displayRowIndex, col: colIdx))
+                var coords: [CellCoordinate] = []
+                let maxMatches = 2_000
+                var nextCache: FilteredGridCache? = nil
+
+                if filterRowsOnly {
+                    if let targetResult = cachedDisplayResult {
+                        nextCache = existingCache
+                        outer: for (rIdx, row) in targetResult.rows.enumerated() {
+                            if Task.isCancelled { return nil }
+                            for colIdx in visibleColumnIndices where colIdx < row.count {
+                                if matches(row[colIdx] ?? "NULL") {
+                                    coords.append(CellCoordinate(row: rIdx, col: colIdx))
+                                    if coords.count >= maxMatches { break outer }
+                                }
+                            }
+                        }
+                    } else {
+                        var matchedRows: [[String?]] = []
+                        var sourceIndices: [Int] = []
+                        for (idx, row) in result.rows.enumerated() {
+                            if idx % 256 == 0 && Task.isCancelled { return nil }
+                            var rowMatched = false
+                            let displayRowIndex = matchedRows.count
+                            for colIdx in visibleColumnIndices where colIdx < row.count {
+                                if matches(row[colIdx] ?? "NULL") {
+                                    rowMatched = true
+                                    if coords.count < maxMatches {
+                                        coords.append(CellCoordinate(row: displayRowIndex, col: colIdx))
+                                    }
+                                }
+                            }
+                            if rowMatched {
+                                matchedRows.append(row)
+                                sourceIndices.append(idx)
+                            }
+                        }
+                        let display = QueryResultSet(
+                            columns: result.columns,
+                            columnTypes: result.columnTypes,
+                            rows: matchedRows,
+                            affectedRows: result.affectedRows,
+                            executionTimeMs: result.executionTimeMs,
+                            truncated: result.truncated
+                        )
+                        nextCache = FilteredGridCache(
+                            sourceResultID: result.id,
+                            query: q,
+                            caseSensitive: caseSensitive,
+                            displayResult: display,
+                            sourceRowIndices: sourceIndices
+                        )
+                    }
+                } else {
+                    outer: for (rIdx, row) in result.rows.enumerated() {
+                        if rIdx % 256 == 0 && Task.isCancelled { return nil }
+                        for colIdx in visibleColumnIndices where colIdx < row.count {
+                            if matches(row[colIdx] ?? "NULL") {
+                                coords.append(CellCoordinate(row: rIdx, col: colIdx))
+                                if coords.count >= maxMatches { break outer }
                             }
                         }
                     }
-                    if rowMatched {
-                        matchedRows.append(row)
-                        sourceIndices.append(idx)
-                    }
                 }
-                let display = QueryResultSet(
-                    columns: result.columns,
-                    columnTypes: result.columnTypes,
-                    rows: matchedRows,
-                    affectedRows: result.affectedRows,
-                    executionTimeMs: result.executionTimeMs,
-                    truncated: result.truncated
-                )
-                filteredGridCache = FilteredGridCache(
-                    sourceResultID: result.id,
-                    query: q,
-                    caseSensitive: caseSensitive,
-                    displayResult: display,
-                    sourceRowIndices: sourceIndices
-                )
-            } else if let targetResult = activeDisplayResult {
-                outer: for (rIdx, row) in targetResult.rows.enumerated() {
-                    for colIdx in visibleColumnIndices where colIdx < row.count {
-                        if matches(row[colIdx] ?? "NULL") {
-                            coords.append(CellCoordinate(row: rIdx, col: colIdx))
-                            if coords.count >= maxMatches { break outer }
-                        }
-                    }
-                }
-            }
-        } else {
-            filteredGridCache = nil
-            outer: for (rIdx, row) in result.rows.enumerated() {
-                for colIdx in visibleColumnIndices where colIdx < row.count {
-                    if matches(row[colIdx] ?? "NULL") {
-                        coords.append(CellCoordinate(row: rIdx, col: colIdx))
-                        if coords.count >= maxMatches { break outer }
-                    }
-                }
-            }
-        }
 
-        resultSearchMatches = coords
-        if coords.isEmpty {
-            resultSearchMatchIndex = 0
-        } else {
-            resultSearchMatchIndex = min(resultSearchMatchIndex, coords.count - 1)
+                return (nextCache, coords)
+            }.value
+
+            guard !Task.isCancelled, let computed else { return }
+            filteredGridCache = computed.cache
+            resultSearchMatches = computed.coords
+            if computed.coords.isEmpty {
+                resultSearchMatchIndex = 0
+            } else {
+                resultSearchMatchIndex = min(resultSearchMatchIndex, computed.coords.count - 1)
+            }
         }
     }
 
@@ -268,6 +289,8 @@ struct SQLResultPanelView: View {
         .onDisappear {
             resultSearchDebounceTask?.cancel()
             resultSearchDebounceTask = nil
+            resultSearchComputeTask?.cancel()
+            resultSearchComputeTask = nil
             resultDisplayBridge.filteredCache = nil
         }
         .onChange(of: appState.activeTabID) { _, _ in

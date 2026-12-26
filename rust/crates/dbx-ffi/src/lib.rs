@@ -2365,16 +2365,16 @@ impl DbxNativeEngine {
                         "SELECT pg_get_functiondef(p.oid)::text \
                          FROM pg_proc p \
                          JOIN pg_namespace n ON n.oid = p.pronamespace \
-                         WHERE n.nspname = $1 AND p.proname = $2 \
-                         LIMIT 1"
+                         WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f', 'p') \
+                         ORDER BY pg_get_function_identity_arguments(p.oid)"
                     }
                     "TRIGGER" => {
-                        "SELECT pg_get_triggerdef(t.oid, true)::text \
+                        "SELECT ('-- Table: ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E'\\n' || pg_get_triggerdef(t.oid, true) || ';')::text \
                          FROM pg_trigger t \
                          JOIN pg_class c ON c.oid = t.tgrelid \
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
                          WHERE n.nspname = $1 AND t.tgname = $2 AND NOT t.tgisinternal \
-                         LIMIT 1"
+                         ORDER BY c.relname"
                     }
                     "SEQUENCE" => {
                         "SELECT (CASE WHEN last_value IS NOT NULL THEN '-- Current last_value: ' || last_value::text || E'\\n' ELSE '' END \
@@ -2402,10 +2402,12 @@ impl DbxNativeEngine {
                     .map_err(|e| DbxError::Query {
                         message: pg_driver::pg_error_to_string_plain(e),
                     })?;
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-                    .unwrap_or_default())
+                let defs: Vec<String> = rows
+                    .iter()
+                    .filter_map(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                Ok(defs.join("\n\n"))
             }
             ActivePool::Redis(_) => Ok(String::new()),
         }

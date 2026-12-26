@@ -10,7 +10,7 @@ struct ImportTarget: Identifiable {
     let tableName: String
 }
 
-private enum ImportSourceFormat: String, CaseIterable, Identifiable {
+private enum ImportSourceFormat: String, CaseIterable, Identifiable, Sendable {
     case txt
     case csv
     case json
@@ -51,7 +51,7 @@ private enum WizardStep: Int, CaseIterable {
     case result = 6
 }
 
-private enum TextEncodingOption: String, CaseIterable, Identifiable {
+private enum TextEncodingOption: String, CaseIterable, Identifiable, Sendable {
     case utf8 = "65001 - [utf-8] Unicode (UTF-8)"
     case utf16 = "1200 - [utf-16] Unicode (UTF-16)"
     case gb18030 = "54936 - [gb18030] 简体中文 (GB18030 / GBK)"
@@ -69,7 +69,7 @@ private enum TextEncodingOption: String, CaseIterable, Identifiable {
     }
 }
 
-private enum RecordDelimiterOption: String, CaseIterable, Identifiable {
+private enum RecordDelimiterOption: String, CaseIterable, Identifiable, Sendable {
     case auto = "自动 (LF / CRLF)"
     case lf = "LF"
     case crlf = "CRLF"
@@ -78,7 +78,7 @@ private enum RecordDelimiterOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum FieldDelimiterOption: String, CaseIterable, Identifiable {
+private enum FieldDelimiterOption: String, CaseIterable, Identifiable, Sendable {
     case comma = "逗号 (,)"
     case tab = "制表符 (Tab)"
     case semicolon = "分号 (;)"
@@ -89,7 +89,7 @@ private enum FieldDelimiterOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum TextQualifierOption: String, CaseIterable, Identifiable {
+private enum TextQualifierOption: String, CaseIterable, Identifiable, Sendable {
     case doubleQuote = "\""
     case singleQuote = "'"
     case none = "无"
@@ -97,7 +97,7 @@ private enum TextQualifierOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum FieldValueStrategy: String, CaseIterable, Identifiable, Hashable {
+private enum FieldValueStrategy: String, CaseIterable, Identifiable, Hashable, Sendable {
     case sourceValue = "使用源值"
     case autoIncrement = "数据库自增（忽略源值）"
     case uuid32 = "生成 UUID（32位）"
@@ -145,7 +145,7 @@ private enum FieldValueStrategy: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-private struct FieldMappingRow: Identifiable, Hashable {
+private struct FieldMappingRow: Identifiable, Hashable, Sendable {
     let id: String
     let sourceIndex: Int? // nil for virtual auto-generated columns not in source file
     let sourceName: String
@@ -192,6 +192,8 @@ struct ImportDataSheet: View {
     // 解析与执行状态
     @State private var parsedColumns: [String] = []
     @State private var parsedRows: [[String?]] = []
+    @State private var previewIsTruncated: Bool = false
+    @State private var sourceFileByteSize: Int64 = 0
     @State private var parseError: String?
     @State private var parseTask: Task<Void, Never>?
     @State private var isParsingFile: Bool = false
@@ -201,6 +203,10 @@ struct ImportDataSheet: View {
     @State private var importedRowCount: Int = 0
     @State private var importDurationSeconds: Double = 0
     @State private var importLogs: [String] = []
+
+    private var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: sourceFileByteSize, countStyle: .file)
+    }
 
     private var activeSteps: [WizardStep] {
         sourceFormat.usesTextDelimiters
@@ -453,7 +459,9 @@ struct ImportDataSheet: View {
                         .foregroundStyle(.red)
                         .lineLimit(2)
                 } else if !parsedColumns.isEmpty {
-                    Text("已解析 \(parsedColumns.count) 列 · \(parsedRows.count) 行")
+                    Text(previewIsTruncated
+                         ? "已识别 \(parsedColumns.count) 列 · 流式预览前 \(parsedRows.count) 行（文件 \(formattedFileSize)）"
+                         : "已解析 \(parsedColumns.count) 列 · \(parsedRows.count) 行")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.green)
                 }
@@ -609,7 +617,9 @@ struct ImportDataSheet: View {
 
             Divider()
 
-            Text("数据预览（共 \(parsedRows.count) 行，下方展示前 8 行）")
+            Text(previewIsTruncated
+                 ? "数据预览（大文件流式预览：已采样 \(parsedRows.count) 行，下方展示前 8 行，导入时后台分块读取全量）"
+                 : "数据预览（共 \(parsedRows.count) 行，下方展示前 8 行）")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
@@ -798,7 +808,7 @@ struct ImportDataSheet: View {
                 HStack(spacing: 12) {
                     Label("目标：\(target.tableName)", systemImage: "tablecells")
                     Label("映射字段：\(effectiveMappedCount) 列", systemImage: "arrow.left.arrow.right")
-                    Label("待处理：\(parsedRows.count) 行", systemImage: "list.number")
+                    Label(previewIsTruncated ? "待处理：流式全量（\(formattedFileSize)）" : "待处理：\(parsedRows.count) 行", systemImage: "list.number")
                 }
                 if !activeSpecialStrategySummaries.isEmpty {
                     Text("值策略：\(activeSpecialStrategySummaries.joined(separator: " · "))")
@@ -824,7 +834,9 @@ struct ImportDataSheet: View {
                     ProgressView()
                         .controlSize(.regular)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("正在事务导入 \(parsedRows.count) 行数据…")
+                        Text(previewIsTruncated
+                             ? "正在后台分块流式导入（已处理 \(importedRowCount) 行）…"
+                             : "正在事务导入 \(parsedRows.count) 行数据…")
                             .font(.headline)
                         Text("请勿关闭窗口，正在写入 \(target.tableName)")
                             .font(.caption)
@@ -880,7 +892,7 @@ struct ImportDataSheet: View {
                     Text("处理行数")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("\(importedRowCount) / \(parsedRows.count)")
+                    Text(previewIsTruncated ? "\(importedRowCount) 行" : "\(importedRowCount) / \(parsedRows.count)")
                         .font(.caption.monospacedDigit().weight(.medium))
                 }
                 Divider().frame(height: 24)
@@ -958,7 +970,9 @@ struct ImportDataSheet: View {
             } else {
                 if isImporting {
                     ProgressView().controlSize(.small)
-                    Text("正在事务导入 \(parsedRows.count) 行数据…")
+                    Text(previewIsTruncated
+                         ? "正在后台分块流式导入（已处理 \(importedRowCount) 行）…"
+                         : "正在事务导入 \(parsedRows.count) 行数据…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1020,6 +1034,8 @@ struct ImportDataSheet: View {
         importError = nil
         parsedColumns = []
         parsedRows = []
+        previewIsTruncated = false
+        sourceFileByteSize = 0
 
         guard let url = fileURL else {
             isParsingFile = false
@@ -1051,12 +1067,16 @@ struct ImportDataSheet: View {
                     let sheets: [XLSXSheetData]?
                     let columns: [String]
                     let rows: [[String?]]
+                    let isTruncated: Bool
+                    let fileByteSize: Int64
                     let error: String?
                 }
 
-                let worker = Task.detached(priority: .userInitiated) { () throws -> ParsedPayload in
+                let worker = Task.detached(priority: .userInitiated) { () async throws -> ParsedPayload in
+                    let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
                     var loadedSheets: [XLSXSheetData]? = nil
                     var rawTableRows: [[String?]] = []
+                    var reachedEOF = true
 
                     switch format {
                     case .excel:
@@ -1077,7 +1097,7 @@ struct ImportDataSheet: View {
                         let data = try Data(contentsOf: url)
                         try Task.checkCancellation()
                         guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], !array.isEmpty else {
-                            return ParsedPayload(sheets: nil, columns: [], rows: [], error: "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）")
+                            return ParsedPayload(sheets: nil, columns: [], rows: [], isTruncated: false, fileByteSize: fileSize, error: "JSON 文件必须是非空的对象数组（[{\"col\": \"val\"}]）")
                         }
                         try Task.checkCancellation()
                         var orderedKeys: [String] = []
@@ -1114,33 +1134,38 @@ struct ImportDataSheet: View {
                                 return "\(v)"
                             }
                         }
-                        return ParsedPayload(sheets: nil, columns: orderedKeys, rows: rows, error: nil)
+                        return ParsedPayload(sheets: nil, columns: orderedKeys, rows: rows, isTruncated: false, fileByteSize: fileSize, error: nil)
 
                     case .csv, .txt:
-                        let data = try Data(contentsOf: url)
-                        try Task.checkCancellation()
-                        guard let content = String(data: data, encoding: encoding)
-                            ?? String(data: data, encoding: .utf8) else {
-                            return ParsedPayload(sheets: nil, columns: [], rows: [], error: "无法使用所选编码读取文本文件。")
-                        }
-                        rawTableRows = Self.parseDelimitedTextStatic(
-                            content,
+                        let headerIdx = max(0, (Int(headerRowStr) ?? 1) - 1)
+                        let defaultStart = hasHeader ? (headerIdx + 2) : 1
+                        let startIdx = max(0, (Int(dataStartStr) ?? defaultStart) - 1)
+                        let previewRowLimit = max(200, startIdx + 50)
+                        let previewByteLimit: Int64 = 512 * 1024
+
+                        let reader = try DelimitedStreamReader(
+                            url: url,
+                            encoding: encoding,
                             recordDelimiter: recDelim,
                             fieldDelimiter: fldDelim,
                             customDelimiter: custDelim,
                             textQualifier: qualifier
                         )
+                        let preview = try await reader.readPreview(maxRows: previewRowLimit, maxBytes: previewByteLimit)
+                        await reader.close()
+                        rawTableRows = preview.rows
+                        reachedEOF = preview.reachedEOF
                     }
 
                     try Task.checkCancellation()
                     guard !rawTableRows.isEmpty else {
-                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], error: "文件中没有数据行。")
+                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], isTruncated: false, fileByteSize: fileSize, error: "文件中没有数据行。")
                     }
 
                     let headerIndex = max(0, (Int(headerRowStr) ?? 1) - 1)
                     let maxWidth = rawTableRows.map(\.count).max() ?? 0
                     guard maxWidth > 0 else {
-                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], error: "未识别到有效列。")
+                        return ParsedPayload(sheets: loadedSheets, columns: [], rows: [], isTruncated: false, fileByteSize: fileSize, error: "未识别到有效列。")
                     }
 
                     let cols: [String]
@@ -1157,7 +1182,8 @@ struct ImportDataSheet: View {
                     let defaultStart = hasHeader ? (headerIndex + 2) : 1
                     let startRow1Based = Int(dataStartStr) ?? defaultStart
                     let startIdx = max(0, startRow1Based - 1)
-                    let endIdx = Int(dataEndStr).map { min(rawTableRows.count, max(startIdx, $0)) } ?? rawTableRows.count
+                    let parsedEndRow = Int(dataEndStr)
+                    let endIdx = parsedEndRow.map { min(rawTableRows.count, max(startIdx, $0)) } ?? rawTableRows.count
 
                     let rows: [[String?]]
                     if startIdx < endIdx {
@@ -1168,7 +1194,17 @@ struct ImportDataSheet: View {
                         rows = []
                     }
 
-                    return ParsedPayload(sheets: loadedSheets, columns: cols, rows: rows, error: nil)
+                    let endRowAlreadyReached = parsedEndRow.map { rawTableRows.count >= $0 } ?? false
+                    let isTruncated = !reachedEOF && !endRowAlreadyReached
+
+                    return ParsedPayload(
+                        sheets: loadedSheets,
+                        columns: cols,
+                        rows: rows,
+                        isTruncated: isTruncated,
+                        fileByteSize: fileSize,
+                        error: nil
+                    )
                 }
 
                 let payload = try await withTaskCancellationHandler {
@@ -1178,6 +1214,7 @@ struct ImportDataSheet: View {
                 }
 
                 guard !Task.isCancelled else { return }
+                sourceFileByteSize = payload.fileByteSize
                 if let sheets = payload.sheets {
                     workbookSheets = sheets
                 }
@@ -1187,6 +1224,7 @@ struct ImportDataSheet: View {
                 }
                 parsedColumns = payload.columns
                 parsedRows = payload.rows
+                previewIsTruncated = payload.isTruncated
                 rebuildMappings()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1376,8 +1414,13 @@ struct ImportDataSheet: View {
         importLogs = []
 
         let startTime = Date()
+        let isStreamedTextImport = previewIsTruncated && sourceFormat.usesTextDelimiters && fileURL != nil
         appendLog("开始导入：源文件 \(fileURL?.lastPathComponent ?? "") -> 目标表 \(target.tableName)")
-        appendLog("导入模式：\(importMode.title)，待处理 \(parsedRows.count) 行，写入 \(activeMappings.count) 列")
+        if isStreamedTextImport {
+            appendLog("导入模式：\(importMode.title)，大文件流式分块读取（\(formattedFileSize)），写入 \(activeMappings.count) 列")
+        } else {
+            appendLog("导入模式：\(importMode.title)，待处理 \(parsedRows.count) 行，写入 \(activeMappings.count) 列")
+        }
         if !activeSpecialStrategySummaries.isEmpty {
             appendLog("值策略：\(activeSpecialStrategySummaries.joined(separator: "；"))")
         }
@@ -1393,40 +1436,9 @@ struct ImportDataSheet: View {
 
         let nowDateTime = dateTimeFormatter.string(from: now)
         let nowDateOnly = dateOnlyFormatter.string(from: now)
-        let targetColLookup = Dictionary(targetColumns.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-
+        let dateOnlyTargetCols = Set(targetColumns.filter(\.isDateOnlyType).map(\.name))
         let targetCols = activeMappings.map(\.targetColumn)
-        let projectedRows: [[String?]] = parsedRows.map { srcRow in
-            activeMappings.map { mapRow in
-                let srcVal: String? = if let idx = mapRow.sourceIndex, idx < srcRow.count {
-                    srcRow[idx]
-                } else {
-                    nil
-                }
-                let isEmptySource = srcVal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-                let targetMeta = targetColLookup[mapRow.targetColumn]
-                let nowFormatted = (targetMeta?.isDateOnlyType == true) ? nowDateOnly : nowDateTime
-
-                switch mapRow.valueStrategy {
-                case .sourceValue:
-                    return srcVal
-                case .autoIncrement:
-                    return nil
-                case .uuid32:
-                    return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-                case .uuid36:
-                    return UUID().uuidString.lowercased()
-                case .uuid32IfEmpty:
-                    return isEmptySource ? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() : srcVal
-                case .uuid36IfEmpty:
-                    return isEmptySource ? UUID().uuidString.lowercased() : srcVal
-                case .currentTimestamp:
-                    return nowFormatted
-                case .currentTimestampIfEmpty:
-                    return isEmptySource ? nowFormatted : srcVal
-                }
-            }
-        }
+        let chunkSize = 500
 
         defer {
             isImporting = false
@@ -1434,22 +1446,91 @@ struct ImportDataSheet: View {
         }
 
         do {
-            let count = try await appState.importRowsIntoTable(
-                connectionID: target.connectionID,
-                database: target.database,
-                schema: target.schema,
-                tableName: target.tableName,
-                columns: targetCols,
-                rows: projectedRows,
-                mode: importMode,
-                primaryKeyColumns: selectedPKColumns,
-                onProgress: { processed, total in
-                    importedRowCount = processed
-                    if processed < total {
-                        appendLog("已分批提交 \(processed) / \(total) 行…")
-                    }
+            let count: Int
+            if isStreamedTextImport, let url = fileURL {
+                let headerIndex = max(0, (Int(headerRowText) ?? 1) - 1)
+                let defaultStart = hasHeaderRow ? (headerIndex + 2) : 1
+                let startIdx = max(0, (Int(dataStartRowText) ?? defaultStart) - 1)
+                let endIdx = Int(dataEndRowText).map { max(startIdx, $0) }
+                let reader = try DelimitedStreamReader(
+                    url: url,
+                    encoding: textEncoding.encoding,
+                    recordDelimiter: recordDelimiter,
+                    fieldDelimiter: fieldDelimiter,
+                    customDelimiter: customDelimiter,
+                    textQualifier: textQualifier
+                )
+
+                do {
+                    count = try await appState.importStreamedChunksIntoTable(
+                        connectionID: target.connectionID,
+                        database: target.database,
+                        schema: target.schema,
+                        tableName: target.tableName,
+                        columns: targetCols,
+                        totalExpectedRows: nil,
+                        mode: importMode,
+                        primaryKeyColumns: selectedPKColumns,
+                        nextChunk: {
+                            guard let rawChunk = try await reader.readNextDataChunk(
+                                chunkSize: chunkSize,
+                                startRowIndex: startIdx,
+                                endRowIndex: endIdx
+                            ) else {
+                                return nil
+                            }
+                            return ImportRowProjector.projectChunk(
+                                rawChunk,
+                                mappings: activeMappings,
+                                dateOnlyTargetCols: dateOnlyTargetCols,
+                                nowDateTime: nowDateTime,
+                                nowDateOnly: nowDateOnly
+                            )
+                        },
+                        onProgress: { processed, _ in
+                            importedRowCount = processed
+                            appendLog("已流式分块提交 \(processed) 行…")
+                        }
+                    )
+                    await reader.close()
+                } catch {
+                    await reader.close()
+                    throw error
                 }
-            )
+            } else {
+                let cachedRows = parsedRows
+                let totalCount = cachedRows.count
+                let producer = InMemoryChunkProducer(rows: cachedRows, chunkSize: chunkSize)
+                count = try await appState.importStreamedChunksIntoTable(
+                    connectionID: target.connectionID,
+                    database: target.database,
+                    schema: target.schema,
+                    tableName: target.tableName,
+                    columns: targetCols,
+                    totalExpectedRows: totalCount,
+                    mode: importMode,
+                    primaryKeyColumns: selectedPKColumns,
+                    nextChunk: {
+                        guard let rawChunk = await producer.nextChunk() else {
+                            return nil
+                        }
+                        return ImportRowProjector.projectChunk(
+                            rawChunk,
+                            mappings: activeMappings,
+                            dateOnlyTargetCols: dateOnlyTargetCols,
+                            nowDateTime: nowDateTime,
+                            nowDateOnly: nowDateOnly
+                        )
+                    },
+                    onProgress: { processed, total in
+                        importedRowCount = processed
+                        if let total, processed < total {
+                            appendLog("已分批提交 \(processed) / \(total) 行…")
+                        }
+                    }
+                )
+            }
+
             importedRowCount = count
             importSucceeded = true
             let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
@@ -1658,5 +1739,411 @@ private struct WizardRadioRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// 纯后台行投影工具：将原始行按字段映射与值策略（UUID / 时间戳）转换为目标列值
+private enum ImportRowProjector {
+    static func projectChunk(
+        _ rawRows: [[String?]],
+        mappings: [FieldMappingRow],
+        dateOnlyTargetCols: Set<String>,
+        nowDateTime: String,
+        nowDateOnly: String
+    ) -> [[String?]] {
+        rawRows.map { srcRow in
+            mappings.map { mapRow in
+                let srcVal: String? = if let idx = mapRow.sourceIndex, idx < srcRow.count {
+                    srcRow[idx]
+                } else {
+                    nil
+                }
+                let isEmptySource = srcVal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+                let nowFormatted = dateOnlyTargetCols.contains(mapRow.targetColumn) ? nowDateOnly : nowDateTime
+
+                switch mapRow.valueStrategy {
+                case .sourceValue:
+                    return srcVal
+                case .autoIncrement:
+                    return nil
+                case .uuid32:
+                    return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                case .uuid36:
+                    return UUID().uuidString.lowercased()
+                case .uuid32IfEmpty:
+                    return isEmptySource ? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() : srcVal
+                case .uuid36IfEmpty:
+                    return isEmptySource ? UUID().uuidString.lowercased() : srcVal
+                case .currentTimestamp:
+                    return nowFormatted
+                case .currentTimestampIfEmpty:
+                    return isEmptySource ? nowFormatted : srcVal
+                }
+            }
+        }
+    }
+}
+
+/// 将已解析的内存行按块切分，便于在后台线程增量投影并提交
+private actor InMemoryChunkProducer {
+    private let rows: [[String?]]
+    private let chunkSize: Int
+    private var offset: Int = 0
+
+    init(rows: [[String?]], chunkSize: Int) {
+        self.rows = rows
+        self.chunkSize = max(1, chunkSize)
+    }
+
+    func nextChunk() -> [[String?]]? {
+        guard offset < rows.count else { return nil }
+        let end = min(offset + chunkSize, rows.count)
+        let slice = Array(rows[offset..<end])
+        offset = end
+        return slice
+    }
+}
+
+/// 增量式 CSV / TXT 流式读取器（按 64KB 分块读取，安全处理跨块多字节编码与引号/CRLF 转义）
+private actor DelimitedStreamReader {
+    private let fileHandle: FileHandle
+    private let encoding: String.Encoding
+    private let recordDelimiter: RecordDelimiterOption
+    private let delimiterChar: Character
+    private let quoteChar: Character?
+    private let ioChunkSize: Int = 65_536
+
+    private var pendingBytes = Data()
+    private var hasStrippedBOM = false
+    private var eofReached = false
+    private var totalBytesRead: Int64 = 0
+
+    // 增量状态机
+    private var inQuotes = false
+    private var pendingQuote = false
+    private var pendingCR = false
+    private var fieldWasQuoted = false
+    private var currentField = ""
+    private var currentRow: [String?] = []
+
+    // 已解析待消费的行队列
+    private var queuedRows: [[String?]] = []
+    private var queueHead: Int = 0
+    private var rawRowIndex: Int = 0
+
+    init(
+        url: URL,
+        encoding: String.Encoding,
+        recordDelimiter: RecordDelimiterOption,
+        fieldDelimiter: FieldDelimiterOption,
+        customDelimiter: String,
+        textQualifier: TextQualifierOption
+    ) throws {
+        self.fileHandle = try FileHandle(forReadingFrom: url)
+        self.encoding = encoding
+        self.recordDelimiter = recordDelimiter
+        self.delimiterChar = switch fieldDelimiter {
+        case .comma: ","
+        case .tab: "\t"
+        case .semicolon: ";"
+        case .pipe: "|"
+        case .space: " "
+        case .custom: customDelimiter.first ?? ","
+        }
+        self.quoteChar = switch textQualifier {
+        case .doubleQuote: "\""
+        case .singleQuote: "'"
+        case .none: nil
+        }
+    }
+
+    deinit {
+        try? fileHandle.close()
+    }
+
+    func close() {
+        try? fileHandle.close()
+    }
+
+    /// 仅流式读取文件头部预览行（最多 maxRows 行或 maxBytes 字节），避免大文件全量读入内存
+    func readPreview(maxRows: Int, maxBytes: Int64) throws -> (rows: [[String?]], reachedEOF: Bool) {
+        var result: [[String?]] = []
+        result.reserveCapacity(min(maxRows, 256))
+
+        while result.count < maxRows {
+            try Task.checkCancellation()
+            if let row = popQueuedRow() {
+                result.append(row)
+                continue
+            }
+            if eofReached {
+                break
+            }
+            if totalBytesRead >= maxBytes && result.count >= 2 {
+                break
+            }
+            try pumpNextIOChunk()
+        }
+
+        let fullyRead = eofReached && queueHead >= queuedRows.count
+        return (result, fullyRead)
+    }
+
+    /// 按块流式读取数据行（自动跳过 startRowIndex 之前行、截断 endRowIndex 之后行并过滤空行）
+    func readNextDataChunk(
+        chunkSize: Int,
+        startRowIndex: Int,
+        endRowIndex: Int?
+    ) throws -> [[String?]]? {
+        var chunk: [[String?]] = []
+        chunk.reserveCapacity(chunkSize)
+
+        while chunk.count < chunkSize {
+            try Task.checkCancellation()
+            if let endRowIndex, rawRowIndex >= endRowIndex {
+                break
+            }
+            if let row = popQueuedRow() {
+                let idx = rawRowIndex
+                rawRowIndex += 1
+                if idx < startRowIndex {
+                    continue
+                }
+                if row.contains(where: { $0?.isEmpty == false }) {
+                    chunk.append(row)
+                }
+                continue
+            }
+            if eofReached {
+                break
+            }
+            try pumpNextIOChunk()
+        }
+
+        return chunk.isEmpty ? nil : chunk
+    }
+
+    private func popQueuedRow() -> [String?]? {
+        guard queueHead < queuedRows.count else { return nil }
+        let row = queuedRows[queueHead]
+        queueHead += 1
+        if queueHead >= 256 && queueHead * 2 >= queuedRows.count {
+            queuedRows.removeFirst(queueHead)
+            queueHead = 0
+        }
+        return row
+    }
+
+    private func pumpNextIOChunk() throws {
+        guard !eofReached else { return }
+        let data = try fileHandle.read(upToCount: ioChunkSize) ?? Data()
+        if data.isEmpty {
+            eofReached = true
+            if !pendingBytes.isEmpty {
+                let text = try decodeCombinedData(pendingBytes, isEOF: true)
+                pendingBytes.removeAll(keepingCapacity: false)
+                if !text.isEmpty {
+                    feedString(text)
+                }
+            }
+            finalizeEOF()
+            return
+        }
+
+        totalBytesRead += Int64(data.count)
+        var combined: Data
+        if pendingBytes.isEmpty {
+            combined = data
+        } else {
+            combined = pendingBytes
+            combined.append(data)
+            pendingBytes.removeAll(keepingCapacity: true)
+        }
+
+        let text = try decodeCombinedData(combined, isEOF: false)
+        if !text.isEmpty {
+            feedString(text)
+        }
+    }
+
+    private func decodeCombinedData(_ combined: Data, isEOF: Bool) throws -> String {
+        guard !combined.isEmpty else { return "" }
+
+        var decoded: String?
+        if isEOF {
+            decoded = String(data: combined, encoding: encoding) ?? String(data: combined, encoding: .utf8)
+        } else if encoding == .utf8 {
+            let splitCount = utf8CompletePrefixLength(combined)
+            if splitCount < combined.count {
+                pendingBytes = Data(combined.suffix(combined.count - splitCount))
+            }
+            let prefix = combined.prefix(splitCount)
+            decoded = prefix.isEmpty ? "" : String(data: prefix, encoding: .utf8)
+        } else if encoding == .utf16 {
+            let evenCount = combined.count - (combined.count % 2)
+            if evenCount < combined.count {
+                pendingBytes = Data(combined.suffix(combined.count - evenCount))
+            }
+            let prefix = combined.prefix(evenCount)
+            decoded = prefix.isEmpty ? "" : String(data: prefix, encoding: .utf16)
+        } else if encoding == .isoLatin1 {
+            decoded = String(data: combined, encoding: .isoLatin1)
+        } else {
+            // GB18030 等变长多字节编码：若尾部截断了单个字符，最多回退 3 字节留待下一块拼接
+            let maxTrim = min(3, combined.count - 1)
+            for trim in 0...max(0, maxTrim) {
+                let candidate = combined.prefix(combined.count - trim)
+                if let str = String(data: candidate, encoding: encoding) {
+                    if trim > 0 {
+                        pendingBytes = Data(combined.suffix(trim))
+                    }
+                    decoded = str
+                    break
+                }
+            }
+            if decoded == nil {
+                decoded = String(data: combined, encoding: .utf8)
+            }
+        }
+
+        guard var text = decoded else {
+            throw NSError(
+                domain: "DBXImportStream",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "无法使用所选编码读取文本文件。"]
+            )
+        }
+
+        if !hasStrippedBOM {
+            hasStrippedBOM = true
+            if text.hasPrefix("\u{FEFF}") {
+                text.removeFirst()
+            }
+        }
+        return text
+    }
+
+    private func utf8CompletePrefixLength(_ data: Data) -> Int {
+        let count = data.count
+        guard count > 0 else { return 0 }
+        // 向前最多检查 3 个字节，定位最后一个 UTF-8 起始字节
+        let maxBack = min(3, count)
+        for back in 1...maxBack {
+            let byte = data[data.index(data.startIndex, offsetBy: count - back)]
+            if (byte & 0xC0) != 0x80 {
+                // 找到起始字节
+                let expectedLen: Int
+                if (byte & 0x80) == 0 {
+                    expectedLen = 1
+                } else if (byte & 0xE0) == 0xC0 {
+                    expectedLen = 2
+                } else if (byte & 0xF0) == 0xE0 {
+                    expectedLen = 3
+                } else if (byte & 0xF8) == 0xF0 {
+                    expectedLen = 4
+                } else {
+                    return count
+                }
+                return back < expectedLen ? (count - back) : count
+            }
+        }
+        return count
+    }
+
+    private func feedString(_ text: String) {
+        for ch in text {
+            if pendingQuote {
+                pendingQuote = false
+                if let q = quoteChar, ch == q {
+                    currentField.append(q)
+                    continue
+                } else {
+                    inQuotes = false
+                }
+            }
+
+            if pendingCR {
+                pendingCR = false
+                if ch == "\n" {
+                    if recordDelimiter == .auto {
+                        continue
+                    } else if recordDelimiter == .crlf {
+                        finishRow()
+                        continue
+                    }
+                } else if recordDelimiter == .crlf {
+                    currentField.append("\r")
+                }
+            }
+
+            if inQuotes {
+                if let q = quoteChar, ch == q {
+                    pendingQuote = true
+                } else {
+                    currentField.append(ch)
+                }
+                continue
+            }
+
+            if let q = quoteChar, ch == q {
+                if currentField.isEmpty {
+                    fieldWasQuoted = true
+                }
+                inQuotes = true
+            } else if ch == delimiterChar {
+                finishField()
+            } else if ch == "\r" {
+                switch recordDelimiter {
+                case .auto:
+                    finishRow()
+                    pendingCR = true
+                case .cr:
+                    finishRow()
+                case .crlf:
+                    pendingCR = true
+                case .lf:
+                    currentField.append(ch)
+                }
+            } else if ch == "\n" {
+                switch recordDelimiter {
+                case .auto, .lf:
+                    finishRow()
+                case .crlf, .cr:
+                    currentField.append(ch)
+                }
+            } else {
+                currentField.append(ch)
+            }
+        }
+    }
+
+    private func finishField() {
+        currentRow.append((!fieldWasQuoted && currentField.isEmpty) ? nil : currentField)
+        currentField = ""
+        fieldWasQuoted = false
+    }
+
+    private func finishRow() {
+        finishField()
+        if currentRow.contains(where: { $0 != nil }) {
+            queuedRows.append(currentRow)
+        }
+        currentRow = []
+    }
+
+    private func finalizeEOF() {
+        if pendingQuote {
+            inQuotes = false
+            pendingQuote = false
+        }
+        if pendingCR {
+            if recordDelimiter == .crlf {
+                currentField.append("\r")
+            }
+            pendingCR = false
+        }
+        if fieldWasQuoted || !currentField.isEmpty || !currentRow.isEmpty {
+            finishRow()
+        }
     }
 }

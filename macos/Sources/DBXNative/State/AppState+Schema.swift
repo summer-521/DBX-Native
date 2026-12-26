@@ -285,6 +285,8 @@ extension AppState {
             let tblCollation = objMeta?.collation ?? "utf8mb4_general_ci"
             let tblCharset = tblCollation.split(separator: "_").first.map(String.init) ?? "utf8mb4"
             let origPKs = loadedCols.filter(\.isPrimaryKey).map(\.name)
+            let origPKConstraintName = loadedIndexes.first(where: \.isPrimary)?.name
+            let origFieldOrder = fieldRows.map(\.name)
 
             let draft = TableDesignerDraft(
                 isNewTable: false,
@@ -303,6 +305,8 @@ extension AppState {
                 originalCollation: tblCollation,
                 collation: tblCollation,
                 originalPrimaryKeyColumns: origPKs,
+                originalPrimaryKeyConstraintName: origPKConstraintName,
+                originalFieldOrder: origFieldOrder,
                 fields: fieldRows,
                 indexes: indexRows,
                 foreignKeys: fkRows
@@ -845,8 +849,7 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            let batchSize = 100
-            let chunkRowLimit = (mode == .copy) ? max(1, rows.count) : 500
+            let chunkRowLimit = 500
             let totalRows = rows.count
             let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
 
@@ -866,101 +869,18 @@ extension AppState {
                 let includeCopyDelete = (mode == .copy && chunkStart == 0)
 
                 let statements: [String] = await Task.detached(priority: .userInitiated) {
-                    var stmts: [String] = []
-                    if includeCopyDelete {
-                        stmts.append("DELETE FROM \(target);")
-                    }
-
-                    switch mode {
-                    case .copy, .append:
-                        for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
-                            let end = min(start + batchSize, chunkRows.count)
-                            let valueGroups = chunkRows[start..<end].map { row -> String in
-                                let vals = (0..<columns.count).map { i -> String in
-                                    Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
-                                }
-                                return "(\(vals.joined(separator: ", ")))"
-                            }
-                            stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
-                        }
-
-                    case .appendIgnore:
-                        for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
-                            let end = min(start + batchSize, chunkRows.count)
-                            let valueGroups = chunkRows[start..<end].map { row -> String in
-                                let vals = (0..<columns.count).map { i -> String in
-                                    Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
-                                }
-                                return "(\(vals.joined(separator: ", ")))"
-                            }
-                            if isPG {
-                                let conflictTarget = primaryKeyColumns.isEmpty
-                                    ? ""
-                                    : "(\(primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", "))) "
-                                stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT \(conflictTarget)DO NOTHING;")
-                            } else {
-                                stmts.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
-                            }
-                        }
-
-                    case .appendOrUpdate:
-                        for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
-                            let end = min(start + batchSize, chunkRows.count)
-                            let valueGroups = chunkRows[start..<end].map { row -> String in
-                                let vals = (0..<columns.count).map { i -> String in
-                                    Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
-                                }
-                                return "(\(vals.joined(separator: ", ")))"
-                            }
-                            if isPG {
-                                let pkList = primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", ")
-                                if nonPKCols.isEmpty {
-                                    stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO NOTHING;")
-                                } else {
-                                    let updates = nonPKCols.map { col in
-                                        let q = Self.staticQuoteIdent(col, isPG: true)
-                                        return "\(q) = EXCLUDED.\(q)"
-                                    }.joined(separator: ", ")
-                                    stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO UPDATE SET \(updates);")
-                                }
-                            } else {
-                                if nonPKCols.isEmpty {
-                                    stmts.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
-                                } else {
-                                    let updates = nonPKCols.map { col in
-                                        let q = Self.staticQuoteIdent(col, isPG: false)
-                                        return "\(q) = VALUES(\(q))"
-                                    }.joined(separator: ", ")
-                                    stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON DUPLICATE KEY UPDATE \(updates);")
-                                }
-                            }
-                        }
-
-                    case .update:
-                        for row in chunkRows {
-                            let setClauses = nonPKCols.map { col -> String in
-                                let val = colIndexMap[col].flatMap { $0 < row.count ? row[$0] : nil }
-                                return "\(Self.staticQuoteIdent(col, isPG: isPG)) = \(Self.staticSQLLiteral(val, isPG: isPG))"
-                            }.joined(separator: ", ")
-                            let whereClauses = primaryKeyColumns.map { pk -> String in
-                                let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
-                                let q = Self.staticQuoteIdent(pk, isPG: isPG)
-                                return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
-                            }.joined(separator: " AND ")
-                            stmts.append("UPDATE \(target) SET \(setClauses) WHERE \(whereClauses);")
-                        }
-
-                    case .delete:
-                        for row in chunkRows {
-                            let whereClauses = primaryKeyColumns.map { pk -> String in
-                                let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
-                                let q = Self.staticQuoteIdent(pk, isPG: isPG)
-                                return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
-                            }.joined(separator: " AND ")
-                            stmts.append("DELETE FROM \(target) WHERE \(whereClauses);")
-                        }
-                    }
-                    return stmts
+                    Self.buildImportStatements(
+                        target: target,
+                        colList: colList,
+                        columns: columns,
+                        nonPKCols: nonPKCols,
+                        primaryKeyColumns: primaryKeyColumns,
+                        colIndexMap: colIndexMap,
+                        chunkRows: chunkRows,
+                        mode: mode,
+                        isPG: isPG,
+                        includeCopyDelete: includeCopyDelete
+                    )
                 }.value
 
                 _ = try await backend.executeSQLTransaction(
@@ -987,5 +907,218 @@ extension AppState {
             statusMessage = "导入数据失败"
             throw error
         }
+    }
+
+    /// 流式分块导入（由调用方按块提供已映射行，避免大文件一次性占用全量内存）
+    func importStreamedChunksIntoTable(
+        connectionID: String,
+        database: String,
+        schema: String?,
+        tableName: String,
+        columns: [String],
+        totalExpectedRows: Int?,
+        mode: ImportMode,
+        primaryKeyColumns: [String],
+        nextChunk: @Sendable () async throws -> [[String?]]?,
+        onProgress: (@MainActor (Int, Int?) -> Void)? = nil
+    ) async throws -> Int {
+        guard !columns.isEmpty else {
+            throw DBXBackendError.queryFailed("未选择任何可导入的列。")
+        }
+
+        let isPG = isPostgreSQL(connectionID)
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let colList = columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+        let colIndexMap = Dictionary(columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
+
+        if mode == .appendOrUpdate && isPG && primaryKeyColumns.isEmpty {
+            throw DBXBackendError.queryFailed("PostgreSQL 追加/更新模式必须至少指定一个主键列。")
+        }
+        if mode == .update {
+            guard !primaryKeyColumns.isEmpty, !nonPKCols.isEmpty else {
+                throw DBXBackendError.queryFailed("更新模式需要指定至少一个主键列和至少一个非主键更新列。")
+            }
+        }
+        if mode == .delete && primaryKeyColumns.isEmpty {
+            throw DBXBackendError.queryFailed("删除模式需要指定至少一个主键列。")
+        }
+
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        do {
+            var processed = 0
+            var isFirstChunk = true
+
+            while let chunkRows = try await nextChunk() {
+                try Task.checkCancellation()
+                guard !chunkRows.isEmpty else { continue }
+                let includeCopyDelete = (mode == .copy && isFirstChunk)
+                isFirstChunk = false
+
+                let statements: [String] = await Task.detached(priority: .userInitiated) {
+                    Self.buildImportStatements(
+                        target: target,
+                        colList: colList,
+                        columns: columns,
+                        nonPKCols: nonPKCols,
+                        primaryKeyColumns: primaryKeyColumns,
+                        colIndexMap: colIndexMap,
+                        chunkRows: chunkRows,
+                        mode: mode,
+                        isPG: isPG,
+                        includeCopyDelete: includeCopyDelete
+                    )
+                }.value
+
+                _ = try await backend.executeSQLTransaction(
+                    connectionId: connectionID,
+                    statements: statements,
+                    database: database,
+                    schema: schema
+                )
+                processed += chunkRows.count
+                if let totalExpectedRows {
+                    statusMessage = "正在导入：\(processed) / \(totalExpectedRows) 行..."
+                } else {
+                    statusMessage = "正在流式导入：已处理 \(processed) 行..."
+                }
+                onProgress?(processed, totalExpectedRows)
+            }
+
+            if mode == .copy && isFirstChunk {
+                _ = try await backend.executeSQLTransaction(
+                    connectionId: connectionID,
+                    statements: ["DELETE FROM \(target);"],
+                    database: database,
+                    schema: schema
+                )
+            }
+
+            statusMessage = "已成功执行导入（处理 \(processed) 行）"
+            await loadDatabaseObjects(connectionID: connectionID, database: database, schema: schema, forceRefresh: true)
+            if activeTab?.connectionID == connectionID,
+               activeTab?.database == database,
+               activeTab?.tableName == tableName {
+                await refreshCurrentTableData()
+            }
+            return processed
+        } catch {
+            errorMessage = formatError(error)
+            statusMessage = "导入数据失败"
+            throw error
+        }
+    }
+
+    private nonisolated static func buildImportStatements(
+        target: String,
+        colList: String,
+        columns: [String],
+        nonPKCols: [String],
+        primaryKeyColumns: [String],
+        colIndexMap: [String: Int],
+        chunkRows: [[String?]],
+        mode: ImportMode,
+        isPG: Bool,
+        includeCopyDelete: Bool
+    ) -> [String] {
+        let batchSize = 100
+        var stmts: [String] = []
+        if includeCopyDelete {
+            stmts.append("DELETE FROM \(target);")
+        }
+
+        switch mode {
+        case .copy, .append:
+            for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
+                let end = min(start + batchSize, chunkRows.count)
+                let valueGroups = chunkRows[start..<end].map { row -> String in
+                    let vals = (0..<columns.count).map { i -> String in
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                    }
+                    return "(\(vals.joined(separator: ", ")))"
+                }
+                stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+            }
+
+        case .appendIgnore:
+            for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
+                let end = min(start + batchSize, chunkRows.count)
+                let valueGroups = chunkRows[start..<end].map { row -> String in
+                    let vals = (0..<columns.count).map { i -> String in
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                    }
+                    return "(\(vals.joined(separator: ", ")))"
+                }
+                if isPG {
+                    let conflictTarget = primaryKeyColumns.isEmpty
+                        ? ""
+                        : "(\(primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", "))) "
+                    stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT \(conflictTarget)DO NOTHING;")
+                } else {
+                    stmts.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+                }
+            }
+
+        case .appendOrUpdate:
+            for start in stride(from: 0, to: chunkRows.count, by: batchSize) {
+                let end = min(start + batchSize, chunkRows.count)
+                let valueGroups = chunkRows[start..<end].map { row -> String in
+                    let vals = (0..<columns.count).map { i -> String in
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                    }
+                    return "(\(vals.joined(separator: ", ")))"
+                }
+                if isPG {
+                    let pkList = primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", ")
+                    if nonPKCols.isEmpty {
+                        stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO NOTHING;")
+                    } else {
+                        let updates = nonPKCols.map { col in
+                            let q = Self.staticQuoteIdent(col, isPG: true)
+                            return "\(q) = EXCLUDED.\(q)"
+                        }.joined(separator: ", ")
+                        stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO UPDATE SET \(updates);")
+                    }
+                } else {
+                    if nonPKCols.isEmpty {
+                        stmts.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
+                    } else {
+                        let updates = nonPKCols.map { col in
+                            let q = Self.staticQuoteIdent(col, isPG: false)
+                            return "\(q) = VALUES(\(q))"
+                        }.joined(separator: ", ")
+                        stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON DUPLICATE KEY UPDATE \(updates);")
+                    }
+                }
+            }
+
+        case .update:
+            for row in chunkRows {
+                let setClauses = nonPKCols.map { col -> String in
+                    let val = colIndexMap[col].flatMap { $0 < row.count ? row[$0] : nil }
+                    return "\(Self.staticQuoteIdent(col, isPG: isPG)) = \(Self.staticSQLLiteral(val, isPG: isPG))"
+                }.joined(separator: ", ")
+                let whereClauses = primaryKeyColumns.map { pk -> String in
+                    let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
+                    let q = Self.staticQuoteIdent(pk, isPG: isPG)
+                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
+                }.joined(separator: " AND ")
+                stmts.append("UPDATE \(target) SET \(setClauses) WHERE \(whereClauses);")
+            }
+
+        case .delete:
+            for row in chunkRows {
+                let whereClauses = primaryKeyColumns.map { pk -> String in
+                    let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
+                    let q = Self.staticQuoteIdent(pk, isPG: isPG)
+                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
+                }.joined(separator: " AND ")
+                stmts.append("DELETE FROM \(target) WHERE \(whereClauses);")
+            }
+        }
+        return stmts
     }
 }
