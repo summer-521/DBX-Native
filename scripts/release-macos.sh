@@ -254,19 +254,55 @@ else
   codesign --verify --deep --strict "$APP_PATH"
 fi
 
-# 4. 生成最终分发包与 SHA-256
+# 4. 生成最终分发包（ZIP + DMG）与 SHA-256
 mkdir -p "$DIST_DIR"
 ZIP_NAME="DBX-Native-${APP_VERSION}-${ARCH_LABEL}.zip"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
-SHA_PATH="$ZIP_PATH.sha256"
+ZIP_SHA_PATH="$ZIP_PATH.sha256"
 
-rm -f "$ZIP_PATH" "$SHA_PATH"
+DMG_NAME="DBX-Native-${APP_VERSION}-${ARCH_LABEL}.dmg"
+DMG_PATH="$DIST_DIR/$DMG_NAME"
+DMG_SHA_PATH="$DMG_PATH.sha256"
+
+rm -f "$ZIP_PATH" "$ZIP_SHA_PATH" "$DMG_PATH" "$DMG_SHA_PATH"
+
 echo "==> Packaging $ZIP_PATH..."
 ditto -c -k --norsrc --noextattr --keepParent "$APP_PATH" "$ZIP_PATH"
 (cd "$DIST_DIR" && shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256")
 
-ls -lh "$ZIP_PATH" "$SHA_PATH"
-cat "$SHA_PATH"
+DMG_STAGE="$WORK_DIR/dmg-stage"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_PATH" "$DMG_STAGE/DBX Native.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+
+echo "==> Creating $DMG_PATH..."
+hdiutil create \
+  -volname "DBX Native" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH"
+
+if [ -n "$TEAM_ID" ]; then
+  echo "==> Signing $DMG_PATH..."
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_PATH"
+fi
+
+if [ -n "$NOTARY_PROFILE" ]; then
+  echo "==> Submitting $DMG_NAME to Apple Notary Service..."
+  xcrun notarytool submit "$DMG_PATH" \
+    --keychain-profile "$NOTARY_PROFILE" \
+    --wait
+
+  echo "==> Stapling notarization ticket to $DMG_NAME..."
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
+fi
+
+(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+
+ls -lh "$ZIP_PATH" "$ZIP_SHA_PATH" "$DMG_PATH" "$DMG_SHA_PATH"
+cat "$ZIP_SHA_PATH" "$DMG_SHA_PATH"
 
 # 5. 可选发布 GitHub Release
 if [ "$PUBLISH" -eq 1 ]; then
@@ -278,7 +314,8 @@ if [ "$PUBLISH" -eq 1 ]; then
   TAG_NAME="v${APP_VERSION}"
   GH_ARGS=(
     release create "$TAG_NAME"
-    "$ZIP_PATH" "$SHA_PATH"
+    "$ZIP_PATH" "$ZIP_SHA_PATH"
+    "$DMG_PATH" "$DMG_SHA_PATH"
     --title "DBX Native ${TAG_NAME}"
   )
   if [ -n "$NOTES_FILE" ]; then

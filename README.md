@@ -59,7 +59,7 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
 
 无需 Apple Developer 账号，以下任选一种方式即可生成本机自用的 Release 包：
 
-- **方式 A（基于 Xcode 工程一键归档，输出 ZIP 与 SHA-256 到 `dist/`）**：
+- **方式 A（基于 Xcode 工程一键归档，输出 ZIP、DMG 与 SHA-256 到 `dist/`）**：
 
   ```bash
   ./scripts/release-macos.sh --version 0.2.0
