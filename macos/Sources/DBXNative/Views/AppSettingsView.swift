@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct AppSettingsView: View {
@@ -22,6 +23,11 @@ struct AppSettingsView: View {
             backupTab
                 .tabItem {
                     Label("连接备份", systemImage: "externaldrive.badge.timemachine")
+                }
+
+            aboutTab
+                .tabItem {
+                    Label("关于", systemImage: "info.circle")
                 }
         }
         .frame(width: 560, height: 420)
@@ -67,30 +73,6 @@ struct AppSettingsView: View {
                     Text("双击编辑").tag(false)
                 }
                 .pickerStyle(.segmented)
-            }
-
-            Section("软件更新") {
-                LabeledContent("当前版本") {
-                    Text(updater.currentVersionDescription)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                if updater.isSupported {
-                    Toggle("自动检查更新", isOn: $updater.automaticallyChecksForUpdates)
-                    Toggle("自动下载新版本", isOn: $updater.automaticallyDownloadsUpdates)
-                        .disabled(!updater.automaticallyChecksForUpdates)
-                    HStack {
-                        Spacer()
-                        Button("立即检查更新…") {
-                            updater.checkForUpdates()
-                        }
-                        .disabled(!updater.canCheckForUpdates)
-                    }
-                } else {
-                    Text("当前构建方式未集成 Sparkle 自动更新框架。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .formStyle(.grouped)
@@ -204,6 +186,60 @@ struct AppSettingsView: View {
                 LabeledContent("已保存查询数") {
                     Text("\(appState.savedQueries.count)")
                         .monospacedDigit()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var aboutTab: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 56, height: 56)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("DBX Native")
+                            .font(.title3.weight(.semibold))
+                        Text("版本 \(updater.currentVersionDescription)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Text("面向 macOS 的原生数据库客户端")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("软件更新") {
+                if updater.isSupported {
+                    Toggle("自动检查更新", isOn: $updater.automaticallyChecksForUpdates)
+                    Toggle("自动下载新版本", isOn: $updater.automaticallyDownloadsUpdates)
+                        .disabled(!updater.automaticallyChecksForUpdates)
+                    HStack {
+                        Spacer()
+                        Button("立即检查更新…") {
+                            updater.checkForUpdates()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!updater.canCheckForUpdates)
+                    }
+                } else {
+                    Text("当前构建方式未集成 Sparkle 自动更新框架。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("相关链接") {
+                if let releasesURL = URL(string: "https://github.com/summer-521/DBX-Native/releases") {
+                    Link("GitHub Releases 更新历史", destination: releasesURL)
                 }
             }
         }
