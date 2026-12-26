@@ -1,0 +1,738 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		08836248BE90F0FDE2642F9E /* RunSQLFileSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F1695D7C5470E12CADE4634 /* RunSQLFileSheet.swift */; };
+		09F1653AA70173EEC781307F /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A4EB9B41B1881344875C7534 /* SystemConfiguration.framework */; };
+		0B1E8D0DBA4A96C812195C9F /* CellDetailEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A693536688376EEBB9E986 /* CellDetailEditorSheet.swift */; };
+		11237CD527A7E9D4C11EC408 /* AppState+SQL.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32DF8E129F0A1B702C8AFEEB /* AppState+SQL.swift */; };
+		17770C1F0FDE98B3B24E0385 /* SQLBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C895C7C934F513E06D3E5F4 /* SQLBuilder.swift */; };
+		1D4B483FF7261BF3F69C4E8A /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 428D98EC2EC9766C1938B6F6 /* InfoPlist.strings */; };
+		262B04E3794C5D23CB2572F0 /* SidebarPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 475D6292CF3C150CAEE4A042 /* SidebarPanelView.swift */; };
+		34E0B734CBD1728DA7B2FCEC /* SQLTextEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D209B321808F9FD8860C5A4 /* SQLTextEditor.swift */; };
+		44C40392955DD093D0C3E18E /* SQLEditorController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AF6725B0720AB5AECC77E0C /* SQLEditorController.swift */; };
+		46794316985D00B41C7CB126 /* CoreFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B824CF50DCF1E118E420C123 /* CoreFoundation.framework */; };
+		4741B4E34C0AED54409408CA /* dbx_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E071F8DFF2ED5B642369D12 /* dbx_ffi.swift */; };
+		51DAC9A7DF9C4E965E670662 /* libDBXFFI.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 876020BE94961F5F5A67E0B2 /* libDBXFFI.a */; };
+		56FBE46D0D244553C1A517CC /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DC46BA648B555D53171262B /* ContentView.swift */; };
+		5FBC5DBFE4E56EA0ACAAB4C9 /* InsertRowSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23B1C965D66A1D8DD91C3755 /* InsertRowSheet.swift */; };
+		6110BCF6E8E4B10F01BD1AC1 /* InspectorPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71B73C07602036B2947AD6D8 /* InspectorPanelView.swift */; };
+		639E5EAF537C6C9D840E599C /* VirtualizedDataGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600CF86AACB1C5E5BBA8E71D /* VirtualizedDataGrid.swift */; };
+		69F812C791BEA9DDD5940A59 /* XLSXCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19E6AA2821BDAD1EDA1FDCD8 /* XLSXCodec.swift */; };
+		6D98D0A922374298F82B11B5 /* AppState+Redis.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0711DAD77F5A7313EDF75D8 /* AppState+Redis.swift */; };
+		7048F5D43D035B0564D6991C /* DBXBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFBEB7F3E5E3601FDC36D6D6 /* DBXBackend.swift */; };
+		7AAD563E67C724DDA3648C0A /* ObjectBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F558B146D82C5AFCB60380D /* ObjectBrowserView.swift */; };
+		7C17F2A7A73361273DEAEDEF /* DBXNativeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E8954A0C28FEE72779551DA /* DBXNativeApp.swift */; };
+		7D8A84497303454EB4F6C4C9 /* AppState+Schema.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20E5F3F0169BADE33CC1EA7 /* AppState+Schema.swift */; };
+		7F8385494DB1994581B9AB63 /* DatabaseModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0507438BF0B9B78E652B9A5 /* DatabaseModels.swift */; };
+		80E1AAAEA371AB77D02DCF62 /* SQLResultPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 668C37A04D14A1DBB592332F /* SQLResultPanelView.swift */; };
+		856721DF6B2F1D9C6A55E18C /* GeneratedSQLSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295F1E6DA2B1FB913F9C0775 /* GeneratedSQLSheet.swift */; };
+		9242088E62C921413EC46434 /* RedisOpsToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 525006CC56068E5FC3FDEC3F /* RedisOpsToolsView.swift */; };
+		949CC7C09006C372723E09CC /* DatabaseDocExportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B71D5B013A256E9029FBDA /* DatabaseDocExportSheet.swift */; };
+		A0DC910B00A50E0EEEB03BCA /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */; };
+		A4C8312C2CC19E4C66637833 /* StreamingSQLStatementReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FE64651E4519CF06E97DB44 /* StreamingSQLStatementReader.swift */; };
+		A942D12AFEDD32671E01A37D /* dbx_ffi.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AD3CF7C95C687FCF5F0BBC1F /* dbx_ffi.xcframework */; };
+		ABFDDDDCC3FD5613317416E8 /* ExplainPlanSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB7205BD2091D72FA77B11F0 /* ExplainPlanSheet.swift */; };
+		AC3A8AA92AFA1FB74BB2051F /* TableDesignerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 534DDD4A23C09DBD3733EE71 /* TableDesignerView.swift */; };
+		AE20C5B778B0E02264B491FE /* ConnectionEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73EF46E2C9E4E05602544777 /* ConnectionEditorSheet.swift */; };
+		B06460926ECFED2FE240F32D /* RedisWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96F515F73EB7D57AAD9E042B /* RedisWorkspaceView.swift */; };
+		B08BF0458E66E3E2C47F0BA9 /* TableStructureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A876C461A2FCA682FCE335C /* TableStructureView.swift */; };
+		B0D44D042A861FB4428CFE3E /* CreateSchemaSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EF6BCC34EBB9AA5F4AE2A97 /* CreateSchemaSheets.swift */; };
+		B888626B21460CEBAABBB841 /* VisualFilterBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2B6D23F2DD42CA37C36235 /* VisualFilterBarView.swift */; };
+		C4A7AC26DCDC48C1E6A42614 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8DDFF73E1AB42B5CDF5B1DC0 /* Security.framework */; };
+		C996C2EE381FE5C83F3B6738 /* SQLWorkspacePanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EF08CF0C9B2304CF2F07E04 /* SQLWorkspacePanelView.swift */; };
+		CA3513122A8805EB3C564757 /* ProcessMonitorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A23D8B09BE9758F3C62A3CB /* ProcessMonitorSheet.swift */; };
+		D089FED27698D69FB403383D /* RedisValueDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAC384AED8A3DDC40DB28A60 /* RedisValueDecoder.swift */; };
+		D29A046492AF9A42B7808F60 /* RustFFIBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6F48154A08B285AF948D84A /* RustFFIBackend.swift */; };
+		D6D2BA581C16FF181B32201F /* AppSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D6DA9AFCCA176905312E302 /* AppSettingsView.swift */; };
+		D82F594F069051E871CF34D7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A8464BF8E53AB393AFD47A5E /* Assets.xcassets */; };
+		DF5F6468112B288CE7D8E203 /* AppStorageFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 808E9E17129A6B20AE102872 /* AppStorageFiles.swift */; };
+		E1B69E9D69C452471160D76E /* ImportDataSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A573C120DF2E7B6B1A609A87 /* ImportDataSheet.swift */; };
+		EB5EEB7E570B25DA7EB90B6F /* QuickSwitcherSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C729A2D7F52376ACA3A6766B /* QuickSwitcherSheet.swift */; };
+		EC1920AEF7CA021A3771E867 /* SQLParameterPromptSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CD4CD176D436D3D37340534 /* SQLParameterPromptSheet.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		573FBA75AE6C4AA3D92E8D2E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2A912906D22E70AC0F559BBC /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FDA5AF1D99D0BE7D21513223;
+			remoteInfo = DBXFFI;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		0AF6725B0720AB5AECC77E0C /* SQLEditorController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLEditorController.swift; sourceTree = "<group>"; };
+		0E8954A0C28FEE72779551DA /* DBXNativeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DBXNativeApp.swift; sourceTree = "<group>"; };
+		157506F2425D5DD5429E68C0 /* DBX Native.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "DBX Native.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		19E6AA2821BDAD1EDA1FDCD8 /* XLSXCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XLSXCodec.swift; sourceTree = "<group>"; };
+		1A23D8B09BE9758F3C62A3CB /* ProcessMonitorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessMonitorSheet.swift; sourceTree = "<group>"; };
+		23B1C965D66A1D8DD91C3755 /* InsertRowSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertRowSheet.swift; sourceTree = "<group>"; };
+		295F1E6DA2B1FB913F9C0775 /* GeneratedSQLSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedSQLSheet.swift; sourceTree = "<group>"; };
+		2A876C461A2FCA682FCE335C /* TableStructureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TableStructureView.swift; sourceTree = "<group>"; };
+		2D209B321808F9FD8860C5A4 /* SQLTextEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLTextEditor.swift; sourceTree = "<group>"; };
+		32DF8E129F0A1B702C8AFEEB /* AppState+SQL.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+SQL.swift"; sourceTree = "<group>"; };
+		33B71D5B013A256E9029FBDA /* DatabaseDocExportSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseDocExportSheet.swift; sourceTree = "<group>"; };
+		3DC46BA648B555D53171262B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		428D98EC2EC9766C1938B6F6 /* InfoPlist.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; path = InfoPlist.strings; sourceTree = "<group>"; };
+		475D6292CF3C150CAEE4A042 /* SidebarPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarPanelView.swift; sourceTree = "<group>"; };
+		4E071F8DFF2ED5B642369D12 /* dbx_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = dbx_ffi.swift; sourceTree = "<group>"; };
+		4EF6BCC34EBB9AA5F4AE2A97 /* CreateSchemaSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateSchemaSheets.swift; sourceTree = "<group>"; };
+		4F558B146D82C5AFCB60380D /* ObjectBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObjectBrowserView.swift; sourceTree = "<group>"; };
+		525006CC56068E5FC3FDEC3F /* RedisOpsToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RedisOpsToolsView.swift; sourceTree = "<group>"; };
+		534DDD4A23C09DBD3733EE71 /* TableDesignerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TableDesignerView.swift; sourceTree = "<group>"; };
+		5C895C7C934F513E06D3E5F4 /* SQLBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLBuilder.swift; sourceTree = "<group>"; };
+		5D6DA9AFCCA176905312E302 /* AppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsView.swift; sourceTree = "<group>"; };
+		5FE64651E4519CF06E97DB44 /* StreamingSQLStatementReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingSQLStatementReader.swift; sourceTree = "<group>"; };
+		600CF86AACB1C5E5BBA8E71D /* VirtualizedDataGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualizedDataGrid.swift; sourceTree = "<group>"; };
+		668C37A04D14A1DBB592332F /* SQLResultPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLResultPanelView.swift; sourceTree = "<group>"; };
+		6CD4CD176D436D3D37340534 /* SQLParameterPromptSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLParameterPromptSheet.swift; sourceTree = "<group>"; };
+		6F1695D7C5470E12CADE4634 /* RunSQLFileSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunSQLFileSheet.swift; sourceTree = "<group>"; };
+		71B73C07602036B2947AD6D8 /* InspectorPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorPanelView.swift; sourceTree = "<group>"; };
+		73EF46E2C9E4E05602544777 /* ConnectionEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionEditorSheet.swift; sourceTree = "<group>"; };
+		808E9E17129A6B20AE102872 /* AppStorageFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStorageFiles.swift; sourceTree = "<group>"; };
+		876020BE94961F5F5A67E0B2 /* libDBXFFI.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libDBXFFI.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		8DDFF73E1AB42B5CDF5B1DC0 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		8EF08CF0C9B2304CF2F07E04 /* SQLWorkspacePanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLWorkspacePanelView.swift; sourceTree = "<group>"; };
+		96F515F73EB7D57AAD9E042B /* RedisWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RedisWorkspaceView.swift; sourceTree = "<group>"; };
+		A0507438BF0B9B78E652B9A5 /* DatabaseModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseModels.swift; sourceTree = "<group>"; };
+		A4EB9B41B1881344875C7534 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		A573C120DF2E7B6B1A609A87 /* ImportDataSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportDataSheet.swift; sourceTree = "<group>"; };
+		A8464BF8E53AB393AFD47A5E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AD3CF7C95C687FCF5F0BBC1F /* dbx_ffi.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = dbx_ffi.xcframework; path = Frameworks/dbx_ffi.xcframework; sourceTree = "<group>"; };
+		B824CF50DCF1E118E420C123 /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
+		BB7205BD2091D72FA77B11F0 /* ExplainPlanSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplainPlanSheet.swift; sourceTree = "<group>"; };
+		C729A2D7F52376ACA3A6766B /* QuickSwitcherSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSwitcherSheet.swift; sourceTree = "<group>"; };
+		D0711DAD77F5A7313EDF75D8 /* AppState+Redis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Redis.swift"; sourceTree = "<group>"; };
+		DAC384AED8A3DDC40DB28A60 /* RedisValueDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RedisValueDecoder.swift; sourceTree = "<group>"; };
+		E6F48154A08B285AF948D84A /* RustFFIBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustFFIBackend.swift; sourceTree = "<group>"; };
+		E8A693536688376EEBB9E986 /* CellDetailEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CellDetailEditorSheet.swift; sourceTree = "<group>"; };
+		F20E5F3F0169BADE33CC1EA7 /* AppState+Schema.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Schema.swift"; sourceTree = "<group>"; };
+		FA2B6D23F2DD42CA37C36235 /* VisualFilterBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualFilterBarView.swift; sourceTree = "<group>"; };
+		FFBEB7F3E5E3601FDC36D6D6 /* DBXBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DBXBackend.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		41F14F33395E3298C371516A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51DAC9A7DF9C4E965E670662 /* libDBXFFI.a in Frameworks */,
+				A942D12AFEDD32671E01A37D /* dbx_ffi.xcframework in Frameworks */,
+				C4A7AC26DCDC48C1E6A42614 /* Security.framework in Frameworks */,
+				46794316985D00B41C7CB126 /* CoreFoundation.framework in Frameworks */,
+				09F1653AA70173EEC781307F /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		08E23EA9C5B9C270AA007A0A /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				21BCCEA1F9BE6870BCFABF74 /* DBXFFI */,
+				7C41FF05B0EF0747518875E1 /* DBXNative */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		1C5A1A9B0060E29FFB99D25B /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				157506F2425D5DD5429E68C0 /* DBX Native.app */,
+				876020BE94961F5F5A67E0B2 /* libDBXFFI.a */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		21BCCEA1F9BE6870BCFABF74 /* DBXFFI */ = {
+			isa = PBXGroup;
+			children = (
+				4E071F8DFF2ED5B642369D12 /* dbx_ffi.swift */,
+			);
+			path = DBXFFI;
+			sourceTree = "<group>";
+		};
+		5A48C276C51D2D8E3B035969 /* zh-Hans.lproj */ = {
+			isa = PBXGroup;
+			children = (
+				428D98EC2EC9766C1938B6F6 /* InfoPlist.strings */,
+			);
+			path = "zh-Hans.lproj";
+			sourceTree = "<group>";
+		};
+		6EC303895DACFC9711ACA1CE /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				B824CF50DCF1E118E420C123 /* CoreFoundation.framework */,
+				AD3CF7C95C687FCF5F0BBC1F /* dbx_ffi.xcframework */,
+				8DDFF73E1AB42B5CDF5B1DC0 /* Security.framework */,
+				A4EB9B41B1881344875C7534 /* SystemConfiguration.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		7C41FF05B0EF0747518875E1 /* DBXNative */ = {
+			isa = PBXGroup;
+			children = (
+				0E8954A0C28FEE72779551DA /* DBXNativeApp.swift */,
+				9ED110FC5DAA234FAD9C4F1F /* Models */,
+				EBC218E8D48DFE84E1D7D275 /* Services */,
+				9FCD7C62C5EC5131A15CC27F /* State */,
+				E92D347801704953852D71CF /* Views */,
+			);
+			path = DBXNative;
+			sourceTree = "<group>";
+		};
+		9ED110FC5DAA234FAD9C4F1F /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				A0507438BF0B9B78E652B9A5 /* DatabaseModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		9FCD7C62C5EC5131A15CC27F /* State */ = {
+			isa = PBXGroup;
+			children = (
+				04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */,
+				D0711DAD77F5A7313EDF75D8 /* AppState+Redis.swift */,
+				F20E5F3F0169BADE33CC1EA7 /* AppState+Schema.swift */,
+				32DF8E129F0A1B702C8AFEEB /* AppState+SQL.swift */,
+			);
+			path = State;
+			sourceTree = "<group>";
+		};
+		A5F618BF4A6EA5C925AF0D63 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				A8464BF8E53AB393AFD47A5E /* Assets.xcassets */,
+				5A48C276C51D2D8E3B035969 /* zh-Hans.lproj */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		BD10F14CCC8E9E8C9D952668 = {
+			isa = PBXGroup;
+			children = (
+				A5F618BF4A6EA5C925AF0D63 /* Resources */,
+				08E23EA9C5B9C270AA007A0A /* Sources */,
+				6EC303895DACFC9711ACA1CE /* Frameworks */,
+				1C5A1A9B0060E29FFB99D25B /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E92D347801704953852D71CF /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				5D6DA9AFCCA176905312E302 /* AppSettingsView.swift */,
+				E8A693536688376EEBB9E986 /* CellDetailEditorSheet.swift */,
+				73EF46E2C9E4E05602544777 /* ConnectionEditorSheet.swift */,
+				3DC46BA648B555D53171262B /* ContentView.swift */,
+				4EF6BCC34EBB9AA5F4AE2A97 /* CreateSchemaSheets.swift */,
+				33B71D5B013A256E9029FBDA /* DatabaseDocExportSheet.swift */,
+				BB7205BD2091D72FA77B11F0 /* ExplainPlanSheet.swift */,
+				295F1E6DA2B1FB913F9C0775 /* GeneratedSQLSheet.swift */,
+				A573C120DF2E7B6B1A609A87 /* ImportDataSheet.swift */,
+				23B1C965D66A1D8DD91C3755 /* InsertRowSheet.swift */,
+				71B73C07602036B2947AD6D8 /* InspectorPanelView.swift */,
+				4F558B146D82C5AFCB60380D /* ObjectBrowserView.swift */,
+				1A23D8B09BE9758F3C62A3CB /* ProcessMonitorSheet.swift */,
+				C729A2D7F52376ACA3A6766B /* QuickSwitcherSheet.swift */,
+				525006CC56068E5FC3FDEC3F /* RedisOpsToolsView.swift */,
+				96F515F73EB7D57AAD9E042B /* RedisWorkspaceView.swift */,
+				6F1695D7C5470E12CADE4634 /* RunSQLFileSheet.swift */,
+				475D6292CF3C150CAEE4A042 /* SidebarPanelView.swift */,
+				0AF6725B0720AB5AECC77E0C /* SQLEditorController.swift */,
+				6CD4CD176D436D3D37340534 /* SQLParameterPromptSheet.swift */,
+				668C37A04D14A1DBB592332F /* SQLResultPanelView.swift */,
+				2D209B321808F9FD8860C5A4 /* SQLTextEditor.swift */,
+				8EF08CF0C9B2304CF2F07E04 /* SQLWorkspacePanelView.swift */,
+				534DDD4A23C09DBD3733EE71 /* TableDesignerView.swift */,
+				2A876C461A2FCA682FCE335C /* TableStructureView.swift */,
+				600CF86AACB1C5E5BBA8E71D /* VirtualizedDataGrid.swift */,
+				FA2B6D23F2DD42CA37C36235 /* VisualFilterBarView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		EBC218E8D48DFE84E1D7D275 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				808E9E17129A6B20AE102872 /* AppStorageFiles.swift */,
+				FFBEB7F3E5E3601FDC36D6D6 /* DBXBackend.swift */,
+				DAC384AED8A3DDC40DB28A60 /* RedisValueDecoder.swift */,
+				E6F48154A08B285AF948D84A /* RustFFIBackend.swift */,
+				5C895C7C934F513E06D3E5F4 /* SQLBuilder.swift */,
+				5FE64651E4519CF06E97DB44 /* StreamingSQLStatementReader.swift */,
+				19E6AA2821BDAD1EDA1FDCD8 /* XLSXCodec.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		25BE92E68FD82E2E26271F63 /* DBXNative */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA61B8D3F560DBAD1ACF540E /* Build configuration list for PBXNativeTarget "DBXNative" */;
+			buildPhases = (
+				3A7563F8B75F881FC16B8F19 /* Sources */,
+				F9E3F5535B79DFC9A453C9C7 /* Resources */,
+				41F14F33395E3298C371516A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5838381EAEC9C9C4E9A65637 /* PBXTargetDependency */,
+			);
+			name = DBXNative;
+			packageProductDependencies = (
+			);
+			productName = DBXNative;
+			productReference = 157506F2425D5DD5429E68C0 /* DBX Native.app */;
+			productType = "com.apple.product-type.application";
+		};
+		FDA5AF1D99D0BE7D21513223 /* DBXFFI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 33064F5BA5DC7658EDF87514 /* Build configuration list for PBXNativeTarget "DBXFFI" */;
+			buildPhases = (
+				9436440806873D075AF396F2 /* Sources */,
+				A161CF292AA56891E1487F6E /* Copy Swift Objective-C Interface Header */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DBXFFI;
+			packageProductDependencies = (
+			);
+			productName = DBXFFI;
+			productReference = 876020BE94961F5F5A67E0B2 /* libDBXFFI.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2A912906D22E70AC0F559BBC /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					25BE92E68FD82E2E26271F63 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = D035C93D465D457B4519BFB9 /* Build configuration list for PBXProject "DBXNative" */;
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				zh_CN,
+			);
+			mainGroup = BD10F14CCC8E9E8C9D952668;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 1C5A1A9B0060E29FFB99D25B /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				FDA5AF1D99D0BE7D21513223 /* DBXFFI */,
+				25BE92E68FD82E2E26271F63 /* DBXNative */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F9E3F5535B79DFC9A453C9C7 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D82F594F069051E871CF34D7 /* Assets.xcassets in Resources */,
+				1D4B483FF7261BF3F69C4E8A /* InfoPlist.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A161CF292AA56891E1487F6E /* Copy Swift Objective-C Interface Header */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(DERIVED_SOURCES_DIR)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			name = "Copy Swift Objective-C Interface Header";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/include/$(PRODUCT_MODULE_NAME)/$(SWIFT_OBJC_INTERFACE_HEADER_NAME)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "ditto \"${SCRIPT_INPUT_FILE_0}\" \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3A7563F8B75F881FC16B8F19 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D6D2BA581C16FF181B32201F /* AppSettingsView.swift in Sources */,
+				6D98D0A922374298F82B11B5 /* AppState+Redis.swift in Sources */,
+				11237CD527A7E9D4C11EC408 /* AppState+SQL.swift in Sources */,
+				7D8A84497303454EB4F6C4C9 /* AppState+Schema.swift in Sources */,
+				A0DC910B00A50E0EEEB03BCA /* AppState.swift in Sources */,
+				DF5F6468112B288CE7D8E203 /* AppStorageFiles.swift in Sources */,
+				0B1E8D0DBA4A96C812195C9F /* CellDetailEditorSheet.swift in Sources */,
+				AE20C5B778B0E02264B491FE /* ConnectionEditorSheet.swift in Sources */,
+				56FBE46D0D244553C1A517CC /* ContentView.swift in Sources */,
+				B0D44D042A861FB4428CFE3E /* CreateSchemaSheets.swift in Sources */,
+				7048F5D43D035B0564D6991C /* DBXBackend.swift in Sources */,
+				7C17F2A7A73361273DEAEDEF /* DBXNativeApp.swift in Sources */,
+				949CC7C09006C372723E09CC /* DatabaseDocExportSheet.swift in Sources */,
+				7F8385494DB1994581B9AB63 /* DatabaseModels.swift in Sources */,
+				ABFDDDDCC3FD5613317416E8 /* ExplainPlanSheet.swift in Sources */,
+				856721DF6B2F1D9C6A55E18C /* GeneratedSQLSheet.swift in Sources */,
+				E1B69E9D69C452471160D76E /* ImportDataSheet.swift in Sources */,
+				5FBC5DBFE4E56EA0ACAAB4C9 /* InsertRowSheet.swift in Sources */,
+				6110BCF6E8E4B10F01BD1AC1 /* InspectorPanelView.swift in Sources */,
+				7AAD563E67C724DDA3648C0A /* ObjectBrowserView.swift in Sources */,
+				CA3513122A8805EB3C564757 /* ProcessMonitorSheet.swift in Sources */,
+				EB5EEB7E570B25DA7EB90B6F /* QuickSwitcherSheet.swift in Sources */,
+				9242088E62C921413EC46434 /* RedisOpsToolsView.swift in Sources */,
+				D089FED27698D69FB403383D /* RedisValueDecoder.swift in Sources */,
+				B06460926ECFED2FE240F32D /* RedisWorkspaceView.swift in Sources */,
+				08836248BE90F0FDE2642F9E /* RunSQLFileSheet.swift in Sources */,
+				D29A046492AF9A42B7808F60 /* RustFFIBackend.swift in Sources */,
+				17770C1F0FDE98B3B24E0385 /* SQLBuilder.swift in Sources */,
+				44C40392955DD093D0C3E18E /* SQLEditorController.swift in Sources */,
+				EC1920AEF7CA021A3771E867 /* SQLParameterPromptSheet.swift in Sources */,
+				80E1AAAEA371AB77D02DCF62 /* SQLResultPanelView.swift in Sources */,
+				34E0B734CBD1728DA7B2FCEC /* SQLTextEditor.swift in Sources */,
+				C996C2EE381FE5C83F3B6738 /* SQLWorkspacePanelView.swift in Sources */,
+				262B04E3794C5D23CB2572F0 /* SidebarPanelView.swift in Sources */,
+				A4C8312C2CC19E4C66637833 /* StreamingSQLStatementReader.swift in Sources */,
+				AC3A8AA92AFA1FB74BB2051F /* TableDesignerView.swift in Sources */,
+				B08BF0458E66E3E2C47F0BA9 /* TableStructureView.swift in Sources */,
+				639E5EAF537C6C9D840E599C /* VirtualizedDataGrid.swift in Sources */,
+				B888626B21460CEBAABBB841 /* VisualFilterBarView.swift in Sources */,
+				69F812C791BEA9DDD5940A59 /* XLSXCodec.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9436440806873D075AF396F2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4741B4E34C0AED54409408CA /* dbx_ffi.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		5838381EAEC9C9C4E9A65637 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FDA5AF1D99D0BE7D21513223 /* DBXFFI */;
+			targetProxy = 573FBA75AE6C4AA3D92E8D2E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		3504770D5FE23F5D169966BA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		541F7FDDB9CF100DBA26D709 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEFINES_MODULE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dbx.DBXFFI;
+				PRODUCT_MODULE_NAME = DBXFFI;
+				PRODUCT_NAME = DBXFFI;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Sources/CdbxFFI/include",
+				);
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		5EAC664AC1DCA5DED09A67A0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEFINES_MODULE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dbx.DBXFFI;
+				PRODUCT_MODULE_NAME = DBXFFI;
+				PRODUCT_NAME = DBXFFI;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Sources/CdbxFFI/include",
+				);
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A66A9E314084135674BFEBBB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Resources/DBXNative.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 5;
+				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.5;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-liconv",
+					"-lz",
+					"-lresolv",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dbx.native;
+				PRODUCT_MODULE_NAME = DBXNative;
+				PRODUCT_NAME = "DBX Native";
+				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Sources/CdbxFFI/include",
+				);
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		EE3D75F130214BE0B046AE78 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		EEF3B9A05ABCA09E24744038 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Resources/DBXNative.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 5;
+				ENABLE_HARDENED_RUNTIME = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Frameworks\"",
+				);
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.5;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-liconv",
+					"-lz",
+					"-lresolv",
+					"-ObjC",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dbx.native;
+				PRODUCT_MODULE_NAME = DBXNative;
+				PRODUCT_NAME = "DBX Native";
+				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Sources/CdbxFFI/include",
+				);
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		33064F5BA5DC7658EDF87514 /* Build configuration list for PBXNativeTarget "DBXFFI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				541F7FDDB9CF100DBA26D709 /* Debug */,
+				5EAC664AC1DCA5DED09A67A0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AA61B8D3F560DBAD1ACF540E /* Build configuration list for PBXNativeTarget "DBXNative" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A66A9E314084135674BFEBBB /* Debug */,
+				EEF3B9A05ABCA09E24744038 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D035C93D465D457B4519BFB9 /* Build configuration list for PBXProject "DBXNative" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EE3D75F130214BE0B046AE78 /* Debug */,
+				3504770D5FE23F5D169966BA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 2A912906D22E70AC0F559BBC /* Project object */;
+}

@@ -6,7 +6,7 @@ license = "Apache-2.0"
 publish = false
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 name = "dbx_ffi"
 
 [[bin]]

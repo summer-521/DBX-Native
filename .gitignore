@@ -3,7 +3,9 @@ rust/target/
 macos/.build/
 macos/DBX Native.app/
 macos/.swiftpm/
+macos/Frameworks/dbx_ffi.xcframework/
 upstream-dbx/
 dist/
 *.xcuserstate
+xcuserdata/
 DerivedData/

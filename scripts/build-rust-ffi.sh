@@ -43,4 +43,8 @@ cp "$GEN_DIR/dbx_ffiFFI.h" "$ROOT_DIR/macos/Sources/CdbxFFI/include/dbx_ffiFFI.h
 cp "$GEN_DIR/dbx_ffiFFI.modulemap" "$ROOT_DIR/macos/Sources/CdbxFFI/include/module.modulemap"
 cp "$GEN_DIR/dbx_ffi.swift" "$ROOT_DIR/macos/Sources/DBXFFI/dbx_ffi.swift"
 
+if command -v xcodebuild >/dev/null 2>&1; then
+  "$ROOT_DIR/scripts/build-xcframework.sh" "$PROFILE" --skip-cargo
+fi
+
 echo "==> Done! Ready to build macos/ with SwiftPM or Xcode."
