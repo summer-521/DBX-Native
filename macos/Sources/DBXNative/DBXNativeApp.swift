@@ -82,6 +82,7 @@ private struct MainWindowCloseHider: NSViewRepresentable {
 struct DBXNativeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState = AppState()
+    @State private var updater = AppUpdater.shared
 
     var body: some Scene {
         Window("DBX Native", id: "main") {
@@ -99,6 +100,12 @@ struct DBXNativeApp: App {
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新建连接…") {
                     appState.beginCreateConnection()

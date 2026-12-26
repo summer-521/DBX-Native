@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AppSettingsView: View {
     @Bindable var appState: AppState
+    @Bindable private var updater = AppUpdater.shared
     @State private var newTrigger: String = ""
     @State private var newTitle: String = ""
     @State private var newBody: String = ""
@@ -66,6 +67,30 @@ struct AppSettingsView: View {
                     Text("双击编辑").tag(false)
                 }
                 .pickerStyle(.segmented)
+            }
+
+            Section("软件更新") {
+                LabeledContent("当前版本") {
+                    Text(updater.currentVersionDescription)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                if updater.isSupported {
+                    Toggle("自动检查更新", isOn: $updater.automaticallyChecksForUpdates)
+                    Toggle("自动下载新版本", isOn: $updater.automaticallyDownloadsUpdates)
+                        .disabled(!updater.automaticallyChecksForUpdates)
+                    HStack {
+                        Spacer()
+                        Button("立即检查更新…") {
+                            updater.checkForUpdates()
+                        }
+                        .disabled(!updater.canCheckForUpdates)
+                    }
+                } else {
+                    Text("当前构建方式未集成 Sparkle 自动更新框架。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)

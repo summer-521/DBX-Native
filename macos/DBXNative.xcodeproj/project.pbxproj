@@ -32,6 +32,8 @@
 		7F8385494DB1994581B9AB63 /* DatabaseModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0507438BF0B9B78E652B9A5 /* DatabaseModels.swift */; };
 		80E1AAAEA371AB77D02DCF62 /* SQLResultPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 668C37A04D14A1DBB592332F /* SQLResultPanelView.swift */; };
 		856721DF6B2F1D9C6A55E18C /* GeneratedSQLSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295F1E6DA2B1FB913F9C0775 /* GeneratedSQLSheet.swift */; };
+		864D53EFC3CED68797E5A281 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = E2707AAF2756B45A2A6E2008 /* Sparkle */; };
+		91CD7A91533C209C23D75F15 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45671A0561A291ED2738F0AF /* AppUpdater.swift */; };
 		9242088E62C921413EC46434 /* RedisOpsToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 525006CC56068E5FC3FDEC3F /* RedisOpsToolsView.swift */; };
 		949CC7C09006C372723E09CC /* DatabaseDocExportSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B71D5B013A256E9029FBDA /* DatabaseDocExportSheet.swift */; };
 		A0DC910B00A50E0EEEB03BCA /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */; };
@@ -71,7 +73,7 @@
 		04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		0AF6725B0720AB5AECC77E0C /* SQLEditorController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLEditorController.swift; sourceTree = "<group>"; };
 		0E8954A0C28FEE72779551DA /* DBXNativeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DBXNativeApp.swift; sourceTree = "<group>"; };
-		157506F2425D5DD5429E68C0 /* DBX Native.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "DBX Native.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		157506F2425D5DD5429E68C0 /* DBXNative.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DBXNative.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		19E6AA2821BDAD1EDA1FDCD8 /* XLSXCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XLSXCodec.swift; sourceTree = "<group>"; };
 		1A23D8B09BE9758F3C62A3CB /* ProcessMonitorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessMonitorSheet.swift; sourceTree = "<group>"; };
 		23B1C965D66A1D8DD91C3755 /* InsertRowSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertRowSheet.swift; sourceTree = "<group>"; };
@@ -82,6 +84,7 @@
 		33B71D5B013A256E9029FBDA /* DatabaseDocExportSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseDocExportSheet.swift; sourceTree = "<group>"; };
 		3DC46BA648B555D53171262B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		428D98EC2EC9766C1938B6F6 /* InfoPlist.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; path = InfoPlist.strings; sourceTree = "<group>"; };
+		45671A0561A291ED2738F0AF /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		475D6292CF3C150CAEE4A042 /* SidebarPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarPanelView.swift; sourceTree = "<group>"; };
 		4E071F8DFF2ED5B642369D12 /* dbx_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = dbx_ffi.swift; sourceTree = "<group>"; };
 		4EF6BCC34EBB9AA5F4AE2A97 /* CreateSchemaSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateSchemaSheets.swift; sourceTree = "<group>"; };
@@ -126,6 +129,7 @@
 			files = (
 				51DAC9A7DF9C4E965E670662 /* libDBXFFI.a in Frameworks */,
 				A942D12AFEDD32671E01A37D /* dbx_ffi.xcframework in Frameworks */,
+				864D53EFC3CED68797E5A281 /* Sparkle in Frameworks */,
 				C4A7AC26DCDC48C1E6A42614 /* Security.framework in Frameworks */,
 				46794316985D00B41C7CB126 /* CoreFoundation.framework in Frameworks */,
 				09F1653AA70173EEC781307F /* SystemConfiguration.framework in Frameworks */,
@@ -147,7 +151,7 @@
 		1C5A1A9B0060E29FFB99D25B /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				157506F2425D5DD5429E68C0 /* DBX Native.app */,
+				157506F2425D5DD5429E68C0 /* DBXNative.app */,
 				876020BE94961F5F5A67E0B2 /* libDBXFFI.a */,
 			);
 			name = Products;
@@ -268,6 +272,7 @@
 			isa = PBXGroup;
 			children = (
 				808E9E17129A6B20AE102872 /* AppStorageFiles.swift */,
+				45671A0561A291ED2738F0AF /* AppUpdater.swift */,
 				FFBEB7F3E5E3601FDC36D6D6 /* DBXBackend.swift */,
 				DAC384AED8A3DDC40DB28A60 /* RedisValueDecoder.swift */,
 				E6F48154A08B285AF948D84A /* RustFFIBackend.swift */,
@@ -296,9 +301,10 @@
 			);
 			name = DBXNative;
 			packageProductDependencies = (
+				E2707AAF2756B45A2A6E2008 /* Sparkle */,
 			);
 			productName = DBXNative;
-			productReference = 157506F2425D5DD5429E68C0 /* DBX Native.app */;
+			productReference = 157506F2425D5DD5429E68C0 /* DBXNative.app */;
 			productType = "com.apple.product-type.application";
 		};
 		FDA5AF1D99D0BE7D21513223 /* DBXFFI */ = {
@@ -342,6 +348,9 @@
 			);
 			mainGroup = BD10F14CCC8E9E8C9D952668;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				50B067A468A84A8A1AF7ED61 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1C5A1A9B0060E29FFB99D25B /* Products */;
 			projectDirPath = "";
@@ -395,6 +404,7 @@
 				7D8A84497303454EB4F6C4C9 /* AppState+Schema.swift in Sources */,
 				A0DC910B00A50E0EEEB03BCA /* AppState.swift in Sources */,
 				DF5F6468112B288CE7D8E203 /* AppStorageFiles.swift in Sources */,
+				91CD7A91533C209C23D75F15 /* AppUpdater.swift in Sources */,
 				0B1E8D0DBA4A96C812195C9F /* CellDetailEditorSheet.swift in Sources */,
 				AE20C5B778B0E02264B491FE /* ConnectionEditorSheet.swift in Sources */,
 				56FBE46D0D244553C1A517CC /* ContentView.swift in Sources */,
@@ -565,7 +575,6 @@
 				CODE_SIGN_ENTITLEMENTS = Resources/DBXNative.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
 				ENABLE_HARDENED_RUNTIME = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -576,7 +585,6 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-liconv",
@@ -671,7 +679,6 @@
 				CODE_SIGN_ENTITLEMENTS = Resources/DBXNative.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
 				ENABLE_HARDENED_RUNTIME = YES;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -682,7 +689,6 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-liconv",
@@ -733,6 +739,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		50B067A468A84A8A1AF7ED61 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.7.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		E2707AAF2756B45A2A6E2008 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50B067A468A84A8A1AF7ED61 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 2A912906D22E70AC0F559BBC /* Project object */;
 }

@@ -87,11 +87,11 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
     "macos/DBX Native.app" "dist/DBX-Native-0.2.0-$(uname -m).zip"
   ```
 
-#### 2. 有开发者证书（Developer ID 签名 + Apple 公证，适合公开分发）
+#### 2. 有开发者证书（Developer ID 签名 + Apple 公证 + Sparkle 自动更新，适合公开分发）
 
-前提：本机登录钥匙串已导入 `Developer ID Application` 证书。
+前提：本机登录钥匙串已导入 `Developer ID Application` 证书与 Sparkle EdDSA 私钥（用于签名 `appcast.xml` 更新包）。
 
-- **命令行一键签名、公证与发布**（需先用 `xcrun notarytool store-credentials "DBX-Notary" ...` 存入公证凭证）：
+- **命令行一键签名、公证、生成 `appcast.xml` 与发布**（需先用 `xcrun notarytool store-credentials "DBX-Notary" ...` 存入公证凭证）：
 
   ```bash
   ./scripts/release-macos.sh \
@@ -102,7 +102,7 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
     --publish
   ```
 
-  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE`、`DBX_NOTES_FILE` 省略参数；不传 `--notes-file`（或 `--changelog`）时自动生成 Release Notes；不加 `--publish` 时仅本地打包验收并输出到 `dist/`。
+  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE`、`DBX_NOTES_FILE` 省略参数；未传 `--build-number` 时按 `major*10000 + minor*100 + patch` 自动计算递增构建号；不传 `--notes-file`（或 `--changelog`）时自动生成 Release Notes；不加 `--publish` 时仅本地打包验收并输出到 `dist/`（含 `.zip`、`.dmg`、`.sha256` 与 `appcast.xml`）。
   - 传入 `--universal` 可同时编译 `arm64 + x86_64` 双架构通用包（需先执行 `rustup target add x86_64-apple-darwin`）。
 
 - **Xcode 界面方式**：先执行 `./scripts/build-xcframework.sh release`，打开 `macos/DBXNative.xcodeproj` 并在 `DBXNative` Target 的 **Signing & Capabilities** 选择自己的 Team，再执行 **Product → Archive → Distribute App → Direct Distribution**，等待公证完成后点击 **Export** 导出成品。

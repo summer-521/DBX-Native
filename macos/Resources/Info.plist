@@ -32,5 +32,9 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/summer-521/DBX-Native/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>0PsRRzF3iIUzXiAMPVPOTIRHUSmICLcuy0kWJmBkfr4=</string>
 </dict>
 </plist>
