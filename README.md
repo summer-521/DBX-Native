@@ -98,10 +98,11 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
     --version 0.2.0 \
     --team-id "<你的TeamID>" \
     --notary-profile "DBX-Notary" \
+    --notes-file ./CHANGELOG.md \
     --publish
   ```
 
-  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE` 省略参数；不加 `--publish` 时仅本地打包验收并输出到 `dist/`。
+  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE`、`DBX_NOTES_FILE` 省略参数；不传 `--notes-file`（或 `--changelog`）时自动生成 Release Notes；不加 `--publish` 时仅本地打包验收并输出到 `dist/`。
   - 传入 `--universal` 可同时编译 `arm64 + x86_64` 双架构通用包（需先执行 `rustup target add x86_64-apple-darwin`）。
 
 - **Xcode 界面方式**：先执行 `./scripts/build-xcframework.sh release`，打开 `macos/DBXNative.xcodeproj` 并在 `DBXNative` Target 的 **Signing & Capabilities** 选择自己的 Team，再执行 **Product → Archive → Distribute App → Direct Distribution**，等待公证完成后点击 **Export** 导出成品。

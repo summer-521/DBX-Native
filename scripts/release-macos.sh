@@ -16,6 +16,7 @@ usage() {
   --sign-identity <name>    签名证书名（默认 "Developer ID Application"，也可用 $DBX_SIGN_IDENTITY）
   --notary-profile <name>   xcrun notarytool 的 keychain profile 名（也可用 $DBX_NOTARY_PROFILE；提供后自动公证+装订）
   --publish                 通过 gh CLI 自动创建/上传 GitHub Release（tag 为 v<version>）
+  --notes-file <path>       指定更新日志 Markdown 文件作为 GitHub Release 正文（别名 --changelog，也可用 $DBX_NOTES_FILE；不传则自动生成）
   --draft                   与 --publish 联用，创建为 Draft Release
   --prerelease              与 --publish 联用，标记为 Pre-release
   -h, --help                显示此帮助
@@ -30,11 +31,12 @@ usage() {
     --team-id ABCDE12345 \
     --notary-profile DBX-Notary
 
-  # 3. 正式签名 + 公证 + 自动发布 GitHub Release
+  # 3. 正式签名 + 公证 + 附带更新日志自动发布 GitHub Release
   ./scripts/release-macos.sh \
     --version 0.1.5 \
     --team-id ABCDE12345 \
     --notary-profile DBX-Notary \
+    --notes-file ./CHANGELOG-0.1.5.md \
     --publish
 EOF
 }
@@ -46,6 +48,7 @@ SKIP_RUST=0
 TEAM_ID="${DBX_TEAM_ID:-}"
 SIGN_IDENTITY="${DBX_SIGN_IDENTITY:-Developer ID Application}"
 NOTARY_PROFILE="${DBX_NOTARY_PROFILE:-}"
+NOTES_FILE="${DBX_NOTES_FILE:-}"
 PUBLISH=0
 IS_DRAFT=0
 IS_PRERELEASE=0
@@ -84,6 +87,10 @@ while [ "$#" -gt 0 ]; do
       PUBLISH=1
       shift
       ;;
+    --notes-file|--changelog)
+      NOTES_FILE="$2"
+      shift 2
+      ;;
     --draft)
       IS_DRAFT=1
       shift
@@ -116,6 +123,11 @@ fi
 
 if [ -n "$NOTARY_PROFILE" ] && [ -z "$TEAM_ID" ]; then
   echo "Error: 启用公证 (--notary-profile) 时必须同时提供 --team-id（或设置 DBX_TEAM_ID）。" >&2
+  exit 1
+fi
+
+if [ -n "$NOTES_FILE" ] && [ ! -f "$NOTES_FILE" ]; then
+  echo "Error: 指定的更新日志文件不存在: $NOTES_FILE" >&2
   exit 1
 fi
 
@@ -268,8 +280,12 @@ if [ "$PUBLISH" -eq 1 ]; then
     release create "$TAG_NAME"
     "$ZIP_PATH" "$SHA_PATH"
     --title "DBX Native ${TAG_NAME}"
-    --generate-notes
   )
+  if [ -n "$NOTES_FILE" ]; then
+    GH_ARGS+=(--notes-file "$NOTES_FILE")
+  else
+    GH_ARGS+=(--generate-notes)
+  fi
   if [ "$IS_DRAFT" -eq 1 ]; then
     GH_ARGS+=(--draft)
   fi
