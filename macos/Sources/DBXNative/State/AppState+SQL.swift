@@ -600,7 +600,7 @@ extension AppState {
         pattern: #"(?is)^SELECT\b.*?\bFROM\s+(?:(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?(?:\s+(?:WHERE|ORDER|LIMIT|OFFSET|FOR|FETCH|LOCK)\b|\s*;?\s*$)"#
     )
     private static let nonEditableSelectClauseRegex = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:JOIN|UNION|INTERSECT|EXCEPT|GROUP\s+BY|HAVING|DISTINCT)\b"#
+        pattern: #"(?i)(?:\b(?:JOIN|UNION|INTERSECT|EXCEPT|GROUP\s+BY|HAVING|DISTINCT)\b|\b(?:COUNT|SUM|AVG|MIN|MAX|GROUP_CONCAT|STRING_AGG|ARRAY_AGG|JSON_AGG|JSONB_AGG|BOOL_AND|BOOL_OR|BIT_AND|BIT_OR)\s*\(|\bOVER\s*\()"#
     )
     private static let stringLiteralMaskRegex = try? NSRegularExpression(
         pattern: #"'(?:''|[^'])*'"#
@@ -935,7 +935,8 @@ extension AppState {
 
     func formatCurrentSQL() {
         guard !sqlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        sqlText = SQLFormatter.format(sqlText)
+        let isPG = activeTab.map { isPostgreSQL(connectionID: $0.connectionID) } ?? false
+        sqlText = SQLFormatter.format(sqlText, isPostgreSQL: isPG)
         statusMessage = "已格式化 SQL"
     }
 

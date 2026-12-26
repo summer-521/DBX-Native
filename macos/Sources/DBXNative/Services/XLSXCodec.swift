@@ -41,6 +41,15 @@ enum XLSXCodec {
             sharedStrings = []
         }
 
+        let stylesURL = xlDir.appendingPathComponent("styles.xml")
+        let cellDateStyles: [XLSXDateStyle]
+        if fm.fileExists(atPath: stylesURL.path),
+           let data = try? Data(contentsOf: stylesURL) {
+            cellDateStyles = StylesParser.parse(data: data)
+        } else {
+            cellDateStyles = []
+        }
+
         let relsURL = xlDir.appendingPathComponent("_rels/workbook.xml.rels")
         let relMap: [String: String]
         if fm.fileExists(atPath: relsURL.path),
@@ -52,10 +61,12 @@ enum XLSXCodec {
 
         let workbookURL = xlDir.appendingPathComponent("workbook.xml")
         var sheetDescriptors: [(name: String, relativePath: String)] = []
+        var use1904DateSystem = false
         if fm.fileExists(atPath: workbookURL.path),
            let data = try? Data(contentsOf: workbookURL) {
-            let sheets = WorkbookParser.parse(data: data)
-            for sheet in sheets {
+            let parsedWB = WorkbookParser.parse(data: data)
+            use1904DateSystem = parsedWB.use1904DateSystem
+            for sheet in parsedWB.sheets {
                 if let target = relMap[sheet.rId] {
                     let cleanTarget = target
                         .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -85,7 +96,12 @@ enum XLSXCodec {
             guard fm.fileExists(atPath: sheetURL.path),
                   let data = try? Data(contentsOf: sheetURL)
             else { continue }
-            let rows = WorksheetParser.parse(data: data, sharedStrings: sharedStrings)
+            let rows = WorksheetParser.parse(
+                data: data,
+                sharedStrings: sharedStrings,
+                cellDateStyles: cellDateStyles,
+                use1904DateSystem: use1904DateSystem
+            )
             result.append(XLSXSheetData(name: desc.name, rows: rows))
         }
 
@@ -375,28 +391,207 @@ private final class WorkbookRelsParser: NSObject, XMLParserDelegate {
     }
 }
 
+private enum XLSXDateStyle: Sendable {
+    case none
+    case dateOnly
+    case timeOnly
+    case dateTime
+}
+
+private final class StylesParser: NSObject, XMLParserDelegate {
+    private var inNumFmts = false
+    private var inCellXfs = false
+    private var customNumFmts: [Int: String] = [:]
+    private var cellXfNumFmtIDs: [Int] = []
+
+    static func parse(data: Data) -> [XLSXDateStyle] {
+        let delegate = StylesParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.cellXfNumFmtIDs.map { id in
+            delegate.classify(numFmtId: id)
+        }
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        let name = stripNS(elementName)
+        if name == "numFmts" {
+            inNumFmts = true
+        } else if name == "cellXfs" {
+            inCellXfs = true
+        } else if inNumFmts && name == "numFmt",
+                  let idStr = attributeDict["numFmtId"],
+                  let id = Int(idStr),
+                  let code = attributeDict["formatCode"] {
+            customNumFmts[id] = code
+        } else if inCellXfs && name == "xf" {
+            let numFmtId = attributeDict["numFmtId"].flatMap(Int.init) ?? 0
+            cellXfNumFmtIDs.append(numFmtId)
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let name = stripNS(elementName)
+        if name == "numFmts" {
+            inNumFmts = false
+        } else if name == "cellXfs" {
+            inCellXfs = false
+        }
+    }
+
+    private func classify(numFmtId: Int) -> XLSXDateStyle {
+        if let customCode = customNumFmts[numFmtId] {
+            return Self.classifyFormatCode(customCode)
+        }
+        switch numFmtId {
+        case 14, 15, 16, 17, 27...31, 36, 50...58:
+            return .dateOnly
+        case 18, 19, 20, 21, 32, 33, 45, 46, 47:
+            return .timeOnly
+        case 22:
+            return .dateTime
+        default:
+            return .none
+        }
+    }
+
+    private static func classifyFormatCode(_ rawCode: String) -> XLSXDateStyle {
+        // 仅取首个正数区段（分号分隔正/负/零/文本格式）
+        let section = rawCode.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawCode
+        var cleaned = ""
+        cleaned.reserveCapacity(section.count)
+        var inQuotes = false
+        var inBrackets = false
+        var escaped = false
+        var bracketContent = ""
+        var hasElapsedTimeBracket = false
+
+        for ch in section {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\" && !inQuotes {
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                continue
+            }
+            if inQuotes { continue }
+            if ch == "[" {
+                inBrackets = true
+                bracketContent = ""
+                continue
+            }
+            if ch == "]" && inBrackets {
+                inBrackets = false
+                let lowerBracket = bracketContent.lowercased()
+                if lowerBracket == "h" || lowerBracket == "hh" || lowerBracket == "m" || lowerBracket == "mm" || lowerBracket == "s" || lowerBracket == "ss" {
+                    hasElapsedTimeBracket = true
+                }
+                continue
+            }
+            if inBrackets {
+                bracketContent.append(ch)
+                continue
+            }
+            cleaned.append(ch)
+        }
+
+        let lower = cleaned.lowercased()
+        let hasDate = lower.contains("y") || lower.contains("d") || lower.contains("年") || lower.contains("日")
+        let hasTime = hasElapsedTimeBracket || lower.contains("h") || lower.contains("s") || lower.contains("am/pm") || lower.contains("a/p")
+
+        if hasDate && hasTime { return .dateTime }
+        if hasDate { return .dateOnly }
+        if hasTime { return .timeOnly }
+        return .none
+    }
+}
+
+private enum XLSXDateFormatter {
+    private static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
+    // 1899-12-30 00:00:00 UTC (1900 date system epoch accounting for Excel's 1900 leap-year bug)
+    private static let epoch1900Seconds: TimeInterval = -2_209_161_600
+    // 1904-01-01 00:00:00 UTC (macOS legacy 1904 date system)
+    private static let epoch1904Seconds: TimeInterval = -2_082_844_800
+
+    static func format(serial: Double, style: XLSXDateStyle, use1904DateSystem: Bool) -> String? {
+        guard serial.isFinite else { return nil }
+        switch style {
+        case .none:
+            return nil
+        case .timeOnly:
+            guard serial >= 0 else { return nil }
+            let totalSeconds = Int((serial * 86_400.0).rounded())
+            let daySeconds = ((totalSeconds % 86_400) + 86_400) % 86_400
+            let h = daySeconds / 3600
+            let m = (daySeconds % 3600) / 60
+            let s = daySeconds % 60
+            return String(format: "%02d:%02d:%02d", h, m, s)
+        case .dateOnly, .dateTime:
+            // Excel 支持的最大日期为 9999-12-31（serial ≈ 2,958,465）
+            guard serial >= 0, serial < 2_958_466 else { return nil }
+            let adjustedSerial: Double
+            if !use1904DateSystem && serial >= 1 && serial < 60 {
+                // 1900-01-01 到 1900-02-28 之间无 2 月 29 日偏移
+                adjustedSerial = serial + 1
+            } else {
+                adjustedSerial = serial
+            }
+            let baseEpoch = use1904DateSystem ? epoch1904Seconds : epoch1900Seconds
+            let roundedSeconds = (adjustedSerial * 86_400.0).rounded()
+            let date = Date(timeIntervalSince1970: baseEpoch + roundedSeconds)
+            let comps = utcCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            guard let y = comps.year, let mo = comps.month, let d = comps.day else { return nil }
+            if style == .dateOnly {
+                return String(format: "%04d-%02d-%02d", y, mo, d)
+            }
+            let h = comps.hour ?? 0
+            let mi = comps.minute ?? 0
+            let s = comps.second ?? 0
+            return String(format: "%04d-%02d-%02d %02d:%02d:%02d", y, mo, d, h, mi, s)
+        }
+    }
+}
+
 private final class WorkbookParser: NSObject, XMLParserDelegate {
     private var sheets: [(name: String, rId: String)] = []
+    private var use1904DateSystem = false
 
-    static func parse(data: Data) -> [(name: String, rId: String)] {
+    static func parse(data: Data) -> (sheets: [(name: String, rId: String)], use1904DateSystem: Bool) {
         let delegate = WorkbookParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
-        return delegate.sheets
+        return (delegate.sheets, delegate.use1904DateSystem)
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        if stripNS(elementName) == "sheet",
-           let name = attributeDict["name"],
+        let name = stripNS(elementName)
+        if name == "sheet",
+           let sheetName = attributeDict["name"],
            let rId = attributeDict["r:id"] ?? attributeDict["id"] {
-            sheets.append((name, rId))
+            sheets.append((sheetName, rId))
+        } else if name == "workbookPr" {
+            let v = (attributeDict["date1904"] ?? "").lowercased()
+            use1904DateSystem = (v == "1" || v == "true")
         }
     }
 }
 
 private final class WorksheetParser: NSObject, XMLParserDelegate {
     private let sharedStrings: [String]
+    private let cellDateStyles: [XLSXDateStyle]
+    private let use1904DateSystem: Bool
     private var rows: [[String?]] = []
     private var maxColumns = 0
 
@@ -407,17 +602,29 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
     private var currentCellCol = 0
     private var nextFallbackCol = 0
     private var currentCellType = ""
+    private var currentCellStyleIndex: Int? = nil
     private var capturingValue = false
     private var phoneticDepth = 0
     private var buffer = ""
     private var inlineStringBuffer = ""
 
-    init(sharedStrings: [String]) {
+    init(sharedStrings: [String], cellDateStyles: [XLSXDateStyle], use1904DateSystem: Bool) {
         self.sharedStrings = sharedStrings
+        self.cellDateStyles = cellDateStyles
+        self.use1904DateSystem = use1904DateSystem
     }
 
-    static func parse(data: Data, sharedStrings: [String]) -> [[String?]] {
-        let delegate = WorksheetParser(sharedStrings: sharedStrings)
+    static func parse(
+        data: Data,
+        sharedStrings: [String],
+        cellDateStyles: [XLSXDateStyle] = [],
+        use1904DateSystem: Bool = false
+    ) -> [[String?]] {
+        let delegate = WorksheetParser(
+            sharedStrings: sharedStrings,
+            cellDateStyles: cellDateStyles,
+            use1904DateSystem: use1904DateSystem
+        )
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
@@ -451,6 +658,7 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
             phoneticDepth = 0
             inlineStringBuffer = ""
             currentCellType = attributeDict["t"] ?? ""
+            currentCellStyleIndex = attributeDict["s"].flatMap(Int.init)
             if let ref = attributeDict["r"], let colIdx = columnIndex(fromRef: ref) {
                 currentCellCol = colIdx
                 nextFallbackCol = colIdx + 1
@@ -500,6 +708,20 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
                         }
                     case "b":
                         decoded = buffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "true" : "false"
+                    case "", "n":
+                        if let sIdx = currentCellStyleIndex,
+                           sIdx >= 0, sIdx < cellDateStyles.count,
+                           cellDateStyles[sIdx] != .none,
+                           let serial = Double(buffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           let formattedDate = XLSXDateFormatter.format(
+                               serial: serial,
+                               style: cellDateStyles[sIdx],
+                               use1904DateSystem: use1904DateSystem
+                           ) {
+                            decoded = formattedDate
+                        } else {
+                            decoded = buffer
+                        }
                     default:
                         decoded = buffer
                     }
@@ -518,6 +740,7 @@ private final class WorksheetParser: NSObject, XMLParserDelegate {
                 }
             }
             inCell = false
+            currentCellStyleIndex = nil
             capturingValue = false
             phoneticDepth = 0
             inlineStringBuffer = ""

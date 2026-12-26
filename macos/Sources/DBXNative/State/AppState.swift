@@ -1359,6 +1359,11 @@ final class AppState {
                 schema: effectiveSchema
             )
             guard connectedIDs.contains(connectionID) else { return }
+            if forceRefresh {
+                let scopePrefix = "\(key)::"
+                columnsByTable = columnsByTable.filter { !$0.key.hasPrefix(scopePrefix) }
+                columnsCacheOrder.removeAll { $0.hasPrefix(scopePrefix) }
+            }
             objectsByDatabase[key] = items
             tablesByDatabase[key] = items
                 .filter { $0.kind == .table || $0.kind == .view }

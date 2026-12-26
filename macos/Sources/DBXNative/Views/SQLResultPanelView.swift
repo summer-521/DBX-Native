@@ -409,6 +409,11 @@ struct SQLResultPanelView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let displayResult = activeDisplayResult {
                     let isFilteringRows = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let editableColSet: Set<String>? = tab.columns.isEmpty ? nil : Set(
+                        tab.columns
+                            .filter { !($0.extra?.uppercased().contains("GENERATED") ?? false) }
+                            .map { $0.name.lowercased() }
+                    )
                     VStack(spacing: 0) {
                         resultHeaderBar(tab: tab, currentResult: displayResult)
                         Divider()
@@ -418,6 +423,7 @@ struct SQLResultPanelView: View {
                             pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
                             pendingInserts: isFilteringRows ? [] : appState.pendingInserts,
                             isEditable: appState.canEditCurrentGrid && !isFilteringRows,
+                            editableColumnNames: editableColSet,
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             tableName: tab.tableName,
@@ -468,13 +474,14 @@ struct SQLResultPanelView: View {
                             } : nil,
                             onInspectCell: { row, col, colName, colType, value in
                                 let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
+                                let colIsEditable = editableColSet?.contains(colName.lowercased()) ?? true
                                 cellDetailRequest = CellDetailRequest(
                                     rowIndex: mappedRow,
                                     colIndex: col,
                                     columnName: colName,
                                     columnType: colType,
                                     initialValue: value,
-                                    isEditable: appState.canEditCurrentGrid && !isFilteringRows
+                                    isEditable: appState.canEditCurrentGrid && !isFilteringRows && colIsEditable
                                 )
                             },
                             onSelectionChanged: { rows, col in

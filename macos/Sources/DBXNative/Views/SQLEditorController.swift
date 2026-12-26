@@ -431,13 +431,13 @@ final class SQLEditorController {
         return trimmedAll
     }
 
-    func formatSelectionOrAll() {
+    func formatSelectionOrAll(isPostgreSQL: Bool = false) {
         guard let tv = textView else { return }
         let nsText = tv.string as NSString
         let sel = tv.selectedRange()
         if sel.length > 0 && NSMaxRange(sel) <= nsText.length {
             let raw = nsText.substring(with: sel)
-            let formatted = SQLFormatter.format(raw)
+            let formatted = SQLFormatter.format(raw, isPostgreSQL: isPostgreSQL)
             if tv.shouldChangeText(in: sel, replacementString: formatted) {
                 tv.replaceCharacters(in: sel, with: formatted)
                 tv.didChangeText()
@@ -446,7 +446,7 @@ final class SQLEditorController {
         } else {
             let full = NSRange(location: 0, length: nsText.length)
             guard full.length > 0 else { return }
-            let formatted = SQLFormatter.format(tv.string)
+            let formatted = SQLFormatter.format(tv.string, isPostgreSQL: isPostgreSQL)
             if tv.shouldChangeText(in: full, replacementString: formatted) {
                 tv.replaceCharacters(in: full, with: formatted)
                 tv.didChangeText()

@@ -72,7 +72,7 @@ enum DatabaseDocRenderer {
         lines.append("| # | 表名 | 引擎 | 预估行数 | 排序规则 | 注释 |")
         lines.append("| ---: | --- | --- | ---: | --- | --- |")
         for (idx, t) in tables.enumerated() {
-            let anchor = markdownAnchor("\(idx + 1)-\(t.name)")
+            let anchor = markdownAnchor("\(idx + 1). \(t.name)")
             let eng = escMD(t.engine ?? "—")
             let rows = t.rowCount.map { "\($0)" } ?? "—"
             let coll = escMD(t.collation ?? "—")
@@ -380,8 +380,17 @@ enum DatabaseDocRenderer {
             .replacingOccurrences(of: "\r", with: " ")
     }
 
-    private static func markdownAnchor(_ name: String) -> String {
-        name.lowercased().replacingOccurrences(of: " ", with: "-")
+    private static func markdownAnchor(_ heading: String) -> String {
+        var out = ""
+        out.reserveCapacity(heading.count)
+        for ch in heading.lowercased() {
+            if ch == " " {
+                out.append("-")
+            } else if ch == "-" || ch == "_" || ch.isLetter || ch.isNumber {
+                out.append(ch)
+            }
+        }
+        return out
     }
 
     private static func escHTML(_ text: String) -> String {
@@ -666,52 +675,79 @@ struct DatabaseDocExportSheet: View {
         exportTask = Task { @MainActor in
             defer { isExporting = false }
             do {
-                var snapshots: [DatabaseDocTableSnapshot] = []
-                snapshots.reserveCapacity(chosen.count)
+                let backend = appState.backend
+                let connID = target.connectionID
+                let dbName = target.database
+                let schemaName = target.schema
+                let totalCount = chosen.count
+                let maxConcurrency = min(4, max(1, totalCount))
 
-                for (idx, item) in chosen.enumerated() {
-                    try Task.checkCancellation()
-                    progressCurrent = idx
-                    progressLabel = "正在读取表结构 (\(idx + 1)/\(chosen.count))：\(item.name)…"
+                var orderedSnapshots = Array<DatabaseDocTableSnapshot?>(repeating: nil, count: totalCount)
+                var completedCount = 0
 
-                    let cols = try await appState.backend.getColumns(
-                        connectionId: target.connectionID,
-                        database: target.database,
-                        schema: target.schema,
-                        table: item.name
-                    )
-                    let indexes: [IndexMetadata] = withIndexes
-                        ? ((try? await appState.backend.listTableIndexes(
-                            connectionId: target.connectionID,
-                            database: target.database,
-                            schema: target.schema,
-                            table: item.name
-                        )) ?? [])
-                        : []
-                    let ddl: String? = withDDL
-                        ? (try? await appState.backend.getTableDDL(
-                            connectionId: target.connectionID,
-                            database: target.database,
-                            schema: target.schema,
-                            table: item.name
-                        ))
-                        : nil
+                try await withThrowingTaskGroup(of: (Int, DatabaseDocTableSnapshot).self) { group in
+                    var nextIndex = 0
 
-                    snapshots.append(DatabaseDocTableSnapshot(
-                        name: item.name,
-                        engine: item.engine,
-                        rowCount: item.rowCount,
-                        collation: item.collation,
-                        comment: item.comment,
-                        columns: cols,
-                        indexes: indexes,
-                        ddl: ddl
-                    ))
-                    progressCurrent = idx + 1
+                    func enqueueNext() {
+                        guard nextIndex < totalCount else { return }
+                        let idx = nextIndex
+                        let item = chosen[idx]
+                        nextIndex += 1
+                        group.addTask {
+                            try Task.checkCancellation()
+                            async let colsTask = backend.getColumns(
+                                connectionId: connID,
+                                database: dbName,
+                                schema: schemaName,
+                                table: item.name
+                            )
+                            async let indexesTask: [IndexMetadata] = withIndexes
+                                ? ((try? await backend.listTableIndexes(
+                                    connectionId: connID,
+                                    database: dbName,
+                                    schema: schemaName,
+                                    table: item.name
+                                )) ?? [])
+                                : []
+                            async let ddlTask: String? = withDDL
+                                ? (try? await backend.getTableDDL(
+                                    connectionId: connID,
+                                    database: dbName,
+                                    schema: schemaName,
+                                    table: item.name
+                                ))
+                                : nil
+
+                            let (cols, indexes, ddl) = try await (colsTask, indexesTask, ddlTask)
+                            let snapshot = DatabaseDocTableSnapshot(
+                                name: item.name,
+                                engine: item.engine,
+                                rowCount: item.rowCount,
+                                collation: item.collation,
+                                comment: item.comment,
+                                columns: cols,
+                                indexes: indexes,
+                                ddl: ddl
+                            )
+                            return (idx, snapshot)
+                        }
+                    }
+
+                    for _ in 0..<maxConcurrency {
+                        enqueueNext()
+                    }
+
+                    while let (idx, snapshot) = try await group.next() {
+                        orderedSnapshots[idx] = snapshot
+                        completedCount += 1
+                        progressCurrent = completedCount
+                        progressLabel = "正在读取表结构 (\(completedCount)/\(totalCount))：\(snapshot.name)…"
+                        enqueueNext()
+                    }
                 }
 
+                let finalSnapshots = orderedSnapshots.compactMap { $0 }
                 progressLabel = "正在渲染并写入 \(url.lastPathComponent)…"
-                let finalSnapshots = snapshots
                 let content: String = await Task.detached(priority: .userInitiated) {
                     switch chosenFormat {
                     case .markdown:

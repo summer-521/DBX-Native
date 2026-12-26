@@ -405,7 +405,7 @@ struct SQLWorkspacePanelView: View {
                 .help("查找 / 替换 (⌘F / ⌥⌘F)")
 
                 Button {
-                    editorController.formatSelectionOrAll()
+                    editorController.formatSelectionOrAll(isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID))
                 } label: {
                     Label("格式化", systemImage: "text.alignleft")
                 }

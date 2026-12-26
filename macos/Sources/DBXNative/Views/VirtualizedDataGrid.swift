@@ -8,6 +8,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     let pendingEdits: [CellCoordinate: String?]
     var pendingInserts: [[String?]] = []
     let isEditable: Bool
+    var editableColumnNames: Set<String>? = nil
     var singleClickToEdit: Bool = true
     var isPostgreSQL: Bool = false
     let tableName: String?
@@ -920,8 +921,21 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
         }
 
-        private func beginEditing(row: Int, dataCol: Int) {
+        private func isColumnEditable(_ dataCol: Int) -> Bool {
             guard parent.isEditable,
+                  dataCol >= 0,
+                  dataCol < parent.result.columns.count
+            else { return false }
+            let colName = parent.result.columns[dataCol]
+            if colName == "__dbx_ctid" { return false }
+            if let allowed = parent.editableColumnNames {
+                return allowed.contains(colName.lowercased())
+            }
+            return true
+        }
+
+        private func beginEditing(row: Int, dataCol: Int) {
+            guard isColumnEditable(dataCol),
                   let tableView,
                   row >= 0, dataCol >= 0,
                   row < totalRowCount,
@@ -1241,13 +1255,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             } else if let dataCol = dataColIndex(for: clickedColumn) {
                 // 单元格右键菜单（点击数据列单元格）
-                let inspectTitle = parent.isEditable ? "查看 / 编辑单元格详情…" : "查看单元格详情 (JSON/文本)…"
+                let colEditable = isColumnEditable(dataCol)
+                let inspectTitle = colEditable ? "查看 / 编辑单元格详情…" : "查看单元格详情 (JSON/文本)…"
                 let inspectItem = NSMenuItem(title: inspectTitle, action: #selector(inspectClickedCell(_:)), keyEquivalent: "")
                 inspectItem.target = self
                 inspectItem.representedObject = (clickedRow, dataCol)
                 menu.addItem(inspectItem)
 
-                if parent.isEditable {
+                if colEditable {
                     let editCell = NSMenuItem(title: "行内编辑单元格", action: #selector(editClickedCell(_:)), keyEquivalent: "")
                     editCell.target = self
                     editCell.representedObject = (clickedRow, dataCol)

@@ -2123,6 +2123,14 @@ where
     F: FnOnce(String, u16) -> Fut + Send + 'static,
     Fut: Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'static,
 {
+    if let Some(ip) = mysql_hostaddr_from_url(url) {
+        return Ok(Some(ResolvedMySqlHost {
+            host: ip.to_string(),
+            port: 0,
+            ips: vec![ip],
+            from_cache: false,
+        }));
+    }
     let Some((host, port)) = mysql_url_tcp_endpoint(url)? else {
         return Ok(None);
     };
@@ -3098,8 +3106,13 @@ fn create_pool_with_reset_mode_and_resolved_ips(
         .tcp_keepalive(tcp_keepalive_mode.duration())
         .deprecate_eof(eof_mode.deprecate_eof())
         .setup(setup_queries);
-    if let Some(ips) = resolved_ips.filter(|ips| !ips.is_empty()) {
-        builder = builder.resolved_ips(Some(ips.to_vec()));
+    let effective_ips: Option<Vec<IpAddr>> = if let Some(ip) = mysql_hostaddr_from_url(url) {
+        Some(vec![ip])
+    } else {
+        resolved_ips.filter(|ips| !ips.is_empty()).map(|ips| ips.to_vec())
+    };
+    if let Some(ips) = effective_ips {
+        builder = builder.resolved_ips(Some(ips));
     }
     if let Some(ssl_opts) = mysql_ssl_opts(base_ssl_opts, url, ca_cert_path, &tls_url.files)? {
         builder = builder.ssl_opts(ssl_opts);
@@ -4378,7 +4391,28 @@ fn is_dbx_handled_mysql_url_param(key: &str) -> bool {
             | "proxysql"
             | "setupmode"
             | "setup_mode"
+            | "hostaddr"
     )
+}
+
+fn mysql_hostaddr_from_url(url: &str) -> Option<IpAddr> {
+    let (_, query) = url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for segment in query.split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        let (k, v) = segment.split_once('=').unwrap_or((segment, ""));
+        if k.eq_ignore_ascii_case("hostaddr") {
+            let replaced = v.replace('+', " ");
+            let decoded = percent_decode_str(&replaced).decode_utf8_lossy();
+            let trimmed = decoded.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 fn is_mysql_cleartext_password_param(key: &str) -> bool {

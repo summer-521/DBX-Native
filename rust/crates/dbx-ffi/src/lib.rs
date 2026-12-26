@@ -468,10 +468,28 @@ fn build_connection_url(
         .map(|s| s.to_ascii_lowercase());
     let tls_insecure = config.tls_insecure.unwrap_or(false);
 
+    let raw_target_host = config.host.trim();
+    let effective_ip = effective_host.parse::<std::net::IpAddr>().ok();
+    let preserve_tls_sni = config.ssh_tunnel.is_some()
+        && config.use_tls
+        && !raw_target_host.is_empty()
+        && !raw_target_host.eq_ignore_ascii_case(effective_host)
+        && effective_ip.is_some();
+    let sql_host = if preserve_tls_sni {
+        format_url_host(raw_target_host)
+    } else {
+        host.clone()
+    };
+    let hostaddr_param = if let (true, Some(ip)) = (preserve_tls_sni, effective_ip) {
+        format!("&hostaddr={ip}")
+    } else {
+        String::new()
+    };
+
     match config.engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
             let tls_query = if config.use_tls {
-                if tls_insecure {
+                let base = if tls_insecure {
                     "?ssl-mode=required&verify_ca=false&verify_identity=false"
                 } else {
                     match normalized_tls_mode.as_deref() {
@@ -483,19 +501,20 @@ fn build_connection_url(
                         }
                         _ => "?ssl-mode=required",
                     }
-                }
+                };
+                format!("{base}{hostaddr_param}")
             } else {
-                ""
+                String::new()
             };
             if db.is_empty() {
-                format!("mysql://{user}:{pass}@{host}:{effective_port}{tls_query}")
+                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}{tls_query}")
             } else {
-                format!("mysql://{user}:{pass}@{host}:{effective_port}/{db}{tls_query}")
+                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}/{db}{tls_query}")
             }
         }
         NativeEngineKind::PostgreSql => {
             let target_db = if db.is_empty() { "postgres".to_string() } else { db };
-            let ssl = if config.use_tls {
+            let ssl_base = if config.use_tls {
                 if tls_insecure {
                     "?sslmode=require"
                 } else {
@@ -508,7 +527,12 @@ fn build_connection_url(
             } else {
                 "?sslmode=prefer"
             };
-            format!("postgres://{user}:{pass}@{host}:{effective_port}/{target_db}{ssl}")
+            let ssl = if config.use_tls {
+                format!("{ssl_base}{hostaddr_param}")
+            } else {
+                ssl_base.to_string()
+            };
+            format!("postgres://{user}:{pass}@{sql_host}:{effective_port}/{target_db}{ssl}")
         }
         NativeEngineKind::Redis => {
             let scheme = if config.use_tls { "rediss" } else { "redis" };
@@ -4579,5 +4603,36 @@ mod tests {
         assert!(build_connection_url(&redis_cfg, "redis.example.com", 6379, None).ends_with("/2#insecure"));
         let driver_cfg = to_redis_driver_config(&redis_cfg, "redis.example.com", 6379);
         assert!(driver_cfg.redis_tls_insecure());
+    }
+
+    #[test]
+    fn ssh_tunnel_tls_preserves_remote_hostname_with_hostaddr() {
+        let ssh = NativeSshTunnelConfig {
+            host: "bastion.example.com".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            password: None,
+            private_key_path: None,
+            passphrase: None,
+        };
+        let mut pg_cfg = sample_config(NativeEngineKind::PostgreSql, true, Some("prod"));
+        pg_cfg.ssh_tunnel = Some(ssh.clone());
+        pg_cfg.host = "prod-pg.internal.example.com".to_string();
+        pg_cfg.tls_mode = Some("verify-full".to_string());
+        let pg_url = build_connection_url(&pg_cfg, "127.0.0.1", 54321, None);
+        assert_eq!(
+            pg_url,
+            "postgres://admin:p%40ss@prod-pg.internal.example.com:54321/prod?sslmode=verify-full&hostaddr=127.0.0.1"
+        );
+
+        let mut mysql_cfg = sample_config(NativeEngineKind::MySql, true, Some("app"));
+        mysql_cfg.ssh_tunnel = Some(ssh);
+        mysql_cfg.host = "prod-mysql.internal.example.com".to_string();
+        mysql_cfg.tls_mode = Some("verify-full".to_string());
+        let mysql_url = build_connection_url(&mysql_cfg, "127.0.0.1", 33061, None);
+        assert_eq!(
+            mysql_url,
+            "mysql://admin:p%40ss@prod-mysql.internal.example.com:33061/app?ssl-mode=verify_identity&verify_ca=true&verify_identity=true&hostaddr=127.0.0.1"
+        );
     }
 }

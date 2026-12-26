@@ -2342,9 +2342,9 @@ enum SQLFormatter {
         case code(String)
     }
 
-    static func format(_ raw: String) -> String {
+    static func format(_ raw: String, isPostgreSQL: Bool = false) -> String {
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return raw }
-        let tokens = tokenize(raw)
+        let tokens = tokenize(raw, isPostgreSQL: isPostgreSQL)
         var out = ""
         out.reserveCapacity(raw.count + 32)
 
@@ -2401,7 +2401,22 @@ enum SQLFormatter {
         return collapsed
     }
 
-    private static func tokenize(_ raw: String) -> [Token] {
+    private static func matchDollarTag(in chars: [Character], at index: Int) -> [Character]? {
+        guard index < chars.count, chars[index] == "$" else { return nil }
+        var j = index + 1
+        if j < chars.count && chars[j] == "$" {
+            return ["$", "$"]
+        }
+        guard j < chars.count, (chars[j].isLetter || chars[j] == "_") else { return nil }
+        j += 1
+        while j < chars.count && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_") {
+            j += 1
+        }
+        guard j < chars.count, chars[j] == "$" else { return nil }
+        return Array(chars[index...j])
+    }
+
+    private static func tokenize(_ raw: String, isPostgreSQL: Bool) -> [Token] {
         var tokens: [Token] = []
         let chars = Array(raw)
         var i = 0
@@ -2426,8 +2441,8 @@ enum SQLFormatter {
                 codeStart = i
                 continue
             }
-            // MySQL single-line comment # ...
-            if ch == "#" {
+            // MySQL single-line comment # ... (PostgreSQL uses #>, #>>, #- for JSONB)
+            if !isPostgreSQL && ch == "#" {
                 flushCode(upTo: i)
                 let start = i
                 i += 1
@@ -2437,16 +2452,77 @@ enum SQLFormatter {
                 codeStart = i
                 continue
             }
-            // Block comment /* ... */
+            // Block comment /* ... */ (supports nesting in PostgreSQL)
             if ch == "/", i + 1 < chars.count, chars[i + 1] == "*" {
                 flushCode(upTo: i)
                 let start = i
                 i += 2
-                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
-                i = (i + 1 < chars.count) ? (i + 2) : chars.count
+                var depth = 1
+                while i < chars.count && depth > 0 {
+                    if isPostgreSQL && i + 1 < chars.count && chars[i] == "/" && chars[i + 1] == "*" {
+                        depth += 1
+                        i += 2
+                    } else if i + 1 < chars.count && chars[i] == "*" && chars[i + 1] == "/" {
+                        depth -= 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
                 tokens.append(.comment(String(chars[start..<i])))
                 codeStart = i
                 continue
+            }
+            // PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+            if isPostgreSQL && ch == "$", let tag = matchDollarTag(in: chars, at: i) {
+                flushCode(upTo: i)
+                let start = i
+                i += tag.count
+                let tagLen = tag.count
+                while i + tagLen <= chars.count {
+                    var matched = true
+                    for k in 0..<tagLen where chars[i + k] != tag[k] {
+                        matched = false
+                        break
+                    }
+                    if matched {
+                        i += tagLen
+                        break
+                    }
+                    i += 1
+                }
+                if i > chars.count { i = chars.count }
+                tokens.append(.literal(String(chars[start..<i])))
+                codeStart = i
+                continue
+            }
+            // PostgreSQL escape string E'...' / e'...'
+            if isPostgreSQL && (ch == "E" || ch == "e"), i + 1 < chars.count, chars[i + 1] == "'" {
+                let prevIsIdent = i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber || chars[i - 1] == "_")
+                if !prevIsIdent {
+                    flushCode(upTo: i)
+                    let start = i
+                    i += 2
+                    while i < chars.count {
+                        let cur = chars[i]
+                        if cur == "\\" && i + 1 < chars.count {
+                            i += 2
+                            continue
+                        }
+                        if cur == "'" {
+                            if i + 1 < chars.count && chars[i + 1] == "'" {
+                                i += 2
+                                continue
+                            }
+                            i += 1
+                            break
+                        }
+                        i += 1
+                    }
+                    tokens.append(.literal(String(chars[start..<i])))
+                    codeStart = i
+                    continue
+                }
             }
             // Quoted string / identifier: '...', "...", `...`
             if ch == "'" || ch == "\"" || ch == "`" {
@@ -2454,9 +2530,10 @@ enum SQLFormatter {
                 flushCode(upTo: i)
                 let start = i
                 i += 1
+                let allowBackslashEscape = !isPostgreSQL && quote != "`"
                 while i < chars.count {
                     let cur = chars[i]
-                    if cur == "\\" && quote != "`" && i + 1 < chars.count {
+                    if allowBackslashEscape && cur == "\\" && i + 1 < chars.count {
                         i += 2
                         continue
                     }
