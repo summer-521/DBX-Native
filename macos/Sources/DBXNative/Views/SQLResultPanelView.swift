@@ -233,9 +233,13 @@ struct SQLResultPanelView: View {
         }
     }
 
+    private var currentTab: SQLWorkspaceTab? {
+        appState.sqlTabs.first(where: { $0.id == tabID })
+    }
+
     var body: some View {
         Group {
-            if let tab = appState.sqlTabs.first(where: { $0.id == tabID }) {
+            if let tab = currentTab {
                 switch mode {
                 case .table:
                     VStack(spacing: 0) {

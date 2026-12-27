@@ -433,6 +433,7 @@ struct DatabaseBackupSheet: View {
                 let handle = try FileHandle(forWritingTo: url)
                 defer { try? handle.close() }
 
+                @MainActor
                 func writeChunk(_ text: String) throws {
                     guard let data = text.data(using: .utf8) else { return }
                     try handle.write(contentsOf: data)

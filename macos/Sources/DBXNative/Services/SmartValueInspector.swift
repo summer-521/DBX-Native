@@ -404,7 +404,6 @@ enum SmartValueInspector {
         var offset = 0
         while offset < bytes.count {
             let end = min(offset + 16, bytes.count)
-            let chunk = bytes[offset..<end]
 
             var hexPart = ""
             var asciiPart = ""

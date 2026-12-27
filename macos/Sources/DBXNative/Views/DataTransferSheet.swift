@@ -93,7 +93,7 @@ struct DataTransferSheet: View {
             Form {
                 Section("源数据表") {
                     LabeledContent("源连接 / 库") {
-                        Text("\(sourceProfile?.name ?? target.sourceConnectionID) · \(target.database)\(target.schema.map { ".\($0)" } ?? "")")
+                        Text("\(sourceProfile?.name ?? target.sourceConnectionID) · \(target.sourceDatabase)\(target.sourceSchema.map { ".\($0)" } ?? "")")
                             .foregroundStyle(.secondary)
                     }
                     Picker("源表", selection: $selectedSourceTable) {
@@ -126,7 +126,7 @@ struct DataTransferSheet: View {
                             Button("立即连接") {
                                 Task {
                                     isLoadingTargetMeta = true
-                                    await appState.connect(profile: tp)
+                                    await appState.selectAndConnect(profile: tp)
                                     await refreshTargetMetadata()
                                     isLoadingTargetMeta = false
                                 }
@@ -496,7 +496,7 @@ struct DataTransferSheet: View {
         for col in columns {
             let quoted = SQLBuilder.quoteIdent(col.name, isPG: targetIsPG)
             let mappedType = mapColumnType(col.dataType, sourceIsPG: sourceIsPG, targetIsPG: targetIsPG)
-            let nullClause = col.nullable ? "" : " NOT NULL"
+            let nullClause = col.isNullable ? "" : " NOT NULL"
             defs.append("    \(quoted) \(mappedType)\(nullClause)")
             if col.isPrimaryKey {
                 pkCols.append(quoted)
