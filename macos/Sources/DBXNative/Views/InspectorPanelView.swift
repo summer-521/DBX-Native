@@ -85,9 +85,75 @@ struct InspectorPanelView: View {
                                 .help("复制字段值")
                             }
                             if let val = rawVal {
+                                let colType = idx < result.columnTypes.count ? result.columnTypes[idx] : ""
                                 Text(val)
                                     .font(.callout.monospaced())
+                                    .lineLimit(6)
                                     .textSelection(.enabled)
+
+                                if let ts = SmartValueInspector.detectUnixTimestamp(val, columnType: colType, columnName: colName) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "clock")
+                                            .font(.caption2)
+                                            .foregroundStyle(.blue)
+                                        Text("\(ts.localFormatted) (\(ts.timeZoneLabel)) · \(ts.relativeText)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.blue)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                                } else if let jsonNodes = SmartValueInspector.parseJSONTree(val) {
+                                    DisclosureGroup {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            ForEach(jsonNodes) { node in
+                                                JSONTreeRowView(node: node, depth: 0) { copiedText, label in
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString(copiedText, forType: .string)
+                                                    appState.statusMessage = "已复制\(label)"
+                                                }
+                                            }
+                                        }
+                                        .padding(.top, 4)
+                                    } label: {
+                                        Label("JSON 树形预览 (\(jsonNodes.count) 项)", systemImage: "curlybraces")
+                                            .font(.caption)
+                                            .foregroundStyle(.purple)
+                                    }
+                                } else if let bin = SmartValueInspector.decodeBinaryPayload(val, columnType: colType) {
+                                    if bin.isImage, let nsImage = NSImage(data: bin.data) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Image(nsImage: nsImage)
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fit)
+                                                .frame(maxWidth: 240, maxHeight: 120, alignment: .leading)
+                                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 6)
+                                                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.7)
+                                                )
+                                            Text("\(bin.detectedFormat) · \(Int(nsImage.size.width))×\(Int(nsImage.size.height)) · \(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.top, 2)
+                                    } else {
+                                        DisclosureGroup {
+                                            Text(SmartValueInspector.formatHexDump(bin.data, maxBytes: 512))
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .textSelection(.enabled)
+                                                .padding(.top, 4)
+                                        } label: {
+                                            Label(
+                                                "Hex 预览 · \(bin.detectedFormat) (\(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file)))",
+                                                systemImage: "memorychip"
+                                            )
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
                             } else {
                                 Text("NULL")
                                     .font(.callout.monospaced().italic())

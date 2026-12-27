@@ -66,7 +66,9 @@ struct SQLResultPanelView: View {
     @State private var showColumnManagerPopover: Bool = false
     @State private var selectedGridRows: [Int] = []
     @State private var selectedGridCol: Int? = nil
-    @State private var cachedSelectionStatsText: String? = nil
+    @State private var cachedSelectionStats: SelectionStatsSummary? = nil
+    @State private var showSelectionStatsPopover: Bool = false
+    @State private var showChartSheet: Bool = false
 
     private var filteredGridCache: FilteredGridCache? {
         get { resultDisplayBridge.filteredCache }
@@ -297,14 +299,14 @@ struct SQLResultPanelView: View {
             resultSearchText = ""
             selectedGridRows = []
             selectedGridCol = nil
-            cachedSelectionStatsText = nil
+            cachedSelectionStats = nil
             filteredGridCache = nil
             refreshFilteredGridCache()
         }
         .onChange(of: resultSearchText) { _, newValue in
             selectedGridRows = []
             selectedGridCol = nil
-            cachedSelectionStatsText = nil
+            cachedSelectionStats = nil
             resultSearchMatchIndex = 0
             resultSearchDebounceTask?.cancel()
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -324,7 +326,7 @@ struct SQLResultPanelView: View {
         .onChange(of: resultSearchFilterRowsOnly) { _, _ in
             selectedGridRows = []
             selectedGridCol = nil
-            cachedSelectionStatsText = nil
+            cachedSelectionStats = nil
             resultSearchMatchIndex = 0
             refreshFilteredGridCache()
         }
@@ -337,7 +339,7 @@ struct SQLResultPanelView: View {
         .onChange(of: appState.queryResult?.id) { _, _ in
             selectedGridRows = []
             selectedGridCol = nil
-            cachedSelectionStatsText = nil
+            cachedSelectionStats = nil
             resultSearchMatchIndex = 0
             refreshFilteredGridCache()
         }
@@ -347,6 +349,11 @@ struct SQLResultPanelView: View {
         .sheet(item: $cellDetailRequest) { req in
             CellDetailEditorSheet(request: req) { newValue in
                 appState.recordCellEdit(row: req.rowIndex, col: req.colIndex, newValue: newValue)
+            }
+        }
+        .sheet(isPresented: $showChartSheet) {
+            if let res = activeDisplayResult, let tab = currentTab {
+                ResultChartSheet(title: tab.title, result: res)
             }
         }
         .sheet(item: $explainPlanRequest) { req in
@@ -418,6 +425,10 @@ struct SQLResultPanelView: View {
                         resultHeaderBar(tab: tab, currentResult: displayResult)
                         Divider()
 
+                        let colTypeMap = Dictionary(
+                            tab.columns.map { ($0.name.lowercased(), $0.dataType) },
+                            uniquingKeysWith: { first, _ in first }
+                        )
                         VirtualizedDataGrid(
                             result: displayResult,
                             pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
@@ -426,6 +437,7 @@ struct SQLResultPanelView: View {
                             editableColumnNames: editableColSet,
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
+                            columnTypeOverrides: colTypeMap,
                             tableName: tab.tableName,
                             sortColumn: tab.sortColumn,
                             sortAscending: tab.sortAscending,
@@ -475,11 +487,13 @@ struct SQLResultPanelView: View {
                             onInspectCell: { row, col, colName, colType, value in
                                 let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
                                 let colIsEditable = editableColSet?.contains(colName.lowercased()) ?? true
+                                let resolvedType = colTypeMap[colName.lowercased()] ?? colType
                                 cellDetailRequest = CellDetailRequest(
                                     rowIndex: mappedRow,
                                     colIndex: col,
                                     columnName: colName,
-                                    columnType: colType,
+                                    columnType: resolvedType,
+                                    isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                                     initialValue: value,
                                     isEditable: appState.canEditCurrentGrid && !isFilteringRows && colIsEditable
                                 )
@@ -487,7 +501,7 @@ struct SQLResultPanelView: View {
                             onSelectionChanged: { rows, col in
                                 selectedGridRows = rows
                                 selectedGridCol = col
-                                cachedSelectionStatsText = selectionStatsText(result: displayResult, rows: rows, col: col)
+                                cachedSelectionStats = computeSelectionStats(result: displayResult, rows: rows, col: col)
                             },
                             onTogglePinColumn: { colName in
                                 appState.togglePinColumn(colName)
@@ -615,21 +629,18 @@ struct SQLResultPanelView: View {
         }
     }
 
-    private func selectionStatsText(result: QueryResultSet, rows: [Int], col selectedCol: Int?) -> String? {
-        guard rows.count > 1 else { return nil }
+    private func computeSelectionStats(result: QueryResultSet, rows: [Int], col selectedCol: Int?) -> SelectionStatsSummary? {
+        guard !rows.isEmpty else { return nil }
         let validRows = rows.filter { $0 >= 0 && $0 < result.rows.count }
-        guard validRows.count > 1 else { return nil }
+        guard !validRows.isEmpty else { return nil }
 
-        // 优先统计用户点击的数值列，否则自动寻找第一个数值列
+        // 优先统计用户点击的列；若只有 1 行且未点到列则不干扰显示
         let candidateCol: Int? = {
-            if let col = selectedCol, col >= 0, col < result.columns.count {
-                let nums = validRows.compactMap { row -> Double? in
-                    guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
-                    return Double(s)
-                }
-                if !nums.isEmpty { return col }
+            if let col = selectedCol, col >= 0, col < result.columns.count, result.columns[col] != "__dbx_ctid" {
+                return col
             }
-            for col in 0..<result.columns.count {
+            guard validRows.count > 1 else { return nil }
+            for col in 0..<result.columns.count where result.columns[col] != "__dbx_ctid" {
                 let colType = col < result.columnTypes.count ? result.columnTypes[col].lowercased() : ""
                 let looksNumeric = colType.contains("int") || colType.contains("decimal")
                     || colType.contains("numeric") || colType.contains("float") || colType.contains("double")
@@ -644,21 +655,79 @@ struct SQLResultPanelView: View {
         }()
 
         guard let col = candidateCol else {
-            return "已选 \(validRows.count) 行"
+            return validRows.count > 1
+                ? SelectionStatsSummary(
+                    rowCount: validRows.count,
+                    columnIndex: nil,
+                    columnName: nil,
+                    nonNullCount: 0,
+                    nullCount: 0,
+                    distinctCount: 0,
+                    numericCount: 0,
+                    sum: nil,
+                    avg: nil,
+                    median: nil,
+                    min: nil,
+                    max: nil
+                )
+                : nil
         }
-        let values = validRows.compactMap { row -> Double? in
-            guard col < result.rows[row].count, let s = result.rows[row][col] else { return nil }
-            return Double(s)
+
+        // Only show stats bar for multi-row selection, OR single row when popover is already open
+        guard validRows.count > 1 else { return nil }
+
+        var nonNullCount = 0
+        var nullCount = 0
+        var distinctValues = Set<String>()
+        var numericValues: [Double] = []
+
+        for row in validRows {
+            let val = col < result.rows[row].count ? result.rows[row][col] : nil
+            if let val {
+                nonNullCount += 1
+                distinctValues.insert(val)
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, let num = Double(trimmed) {
+                    numericValues.append(num)
+                }
+            } else {
+                nullCount += 1
+            }
         }
-        guard !values.isEmpty else { return "已选 \(validRows.count) 行" }
-        let sum = values.reduce(0, +)
-        let avg = sum / Double(values.count)
-        let minVal = values.min() ?? 0
-        let maxVal = values.max() ?? 0
-        let fmt: (Double) -> String = { v in
-            v.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", v) : String(format: "%.2f", v)
+
+        var sum: Double? = nil
+        var avg: Double? = nil
+        var median: Double? = nil
+        var minVal: Double? = nil
+        var maxVal: Double? = nil
+
+        if !numericValues.isEmpty {
+            let s = numericValues.reduce(0, +)
+            sum = s
+            avg = s / Double(numericValues.count)
+            let sorted = numericValues.sorted()
+            minVal = sorted.first
+            maxVal = sorted.last
+            let mid = sorted.count / 2
+            median = sorted.count.isMultiple(of: 2)
+                ? (sorted[mid - 1] + sorted[mid]) / 2.0
+                : sorted[mid]
         }
-        return "已选 \(validRows.count) 行 · \(result.columns[col]): 合计 \(fmt(sum)) · 均值 \(fmt(avg)) · [\(fmt(minVal)), \(fmt(maxVal))]"
+
+        return SelectionStatsSummary(
+            rowCount: validRows.count,
+            columnIndex: col,
+            columnName: result.columns[col],
+            nonNullCount: nonNullCount,
+            nullCount: nullCount,
+            distinctCount: distinctValues.count,
+            numericCount: numericValues.count,
+            sum: sum,
+            avg: avg,
+            median: median,
+            min: minVal,
+            max: maxVal
+        )
     }
 
     @ViewBuilder
@@ -789,14 +858,41 @@ struct SQLResultPanelView: View {
                     .help("查询结果超过单次显示上限，已被截断。如需完整数据请缩小查询范围或使用导出功能。")
             }
 
-            if !tab.showingMessages, currentResult != nil, let stats = cachedSelectionStatsText {
-                Text(stats)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            if !tab.showingMessages, let currentResult, let stats = cachedSelectionStats {
+                Button {
+                    showSelectionStatsPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sum")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.accentColor)
+                        Text(stats.compactText)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击查看完整选中统计或切换统计列")
+                .popover(isPresented: $showSelectionStatsPopover, arrowEdge: .bottom) {
+                    SelectionStatsDetailPopover(
+                        stats: stats,
+                        result: currentResult,
+                        selectedRows: selectedGridRows,
+                        onSelectColumn: { newColIdx in
+                            selectedGridCol = newColIdx
+                            cachedSelectionStats = computeSelectionStats(result: currentResult, rows: selectedGridRows, col: newColIdx)
+                        },
+                        onCopy: { text, label in
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            appState.statusMessage = "已复制\(label)：\(text)"
+                        }
+                    )
+                }
             }
 
             if !tab.showingMessages, appState.isCurrentGridKeyless {
@@ -817,6 +913,29 @@ struct SQLResultPanelView: View {
 
             if !tab.showingMessages, let currentResult {
                 let allUserColumns = currentResult.columns.filter { $0 != "__dbx_ctid" }
+                if !currentResult.rows.isEmpty && !allUserColumns.isEmpty {
+                    Button {
+                        showChartSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.system(size: 10.5))
+                            Text("图表")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("使用 Swift Charts 将查询结果可视化并导出图片")
+                }
+
                 let hiddenCount = tab.hiddenColumns.intersection(Set(allUserColumns)).count
                 let pinnedCount = tab.pinnedColumns.filter { allUserColumns.contains($0) && !tab.hiddenColumns.contains($0) }.count
 
@@ -1284,6 +1403,131 @@ private struct SQLResultStatusLabel: View {
                 .foregroundStyle(hasError ? Color.red : Color.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+        }
+    }
+}
+
+struct SelectionStatsSummary: Equatable {
+    let rowCount: Int
+    let columnIndex: Int?
+    let columnName: String?
+    let nonNullCount: Int
+    let nullCount: Int
+    let distinctCount: Int
+    let numericCount: Int
+    let sum: Double?
+    let avg: Double?
+    let median: Double?
+    let min: Double?
+    let max: Double?
+
+    static func format(_ v: Double) -> String {
+        if v.truncatingRemainder(dividingBy: 1) == 0 && abs(v) < 1e12 {
+            return String(format: "%.0f", v)
+        }
+        return String(format: "%.2f", v)
+    }
+
+    var compactText: String {
+        guard let columnName else {
+            return "已选 \(rowCount) 行"
+        }
+        if let sum, let avg, let min, let max {
+            return "已选 \(rowCount) 行 · \(columnName): 非空 \(nonNullCount) · 合计 \(Self.format(sum)) · 均值 \(Self.format(avg)) · [\(Self.format(min)), \(Self.format(max))]"
+        }
+        return "已选 \(rowCount) 行 · \(columnName): 非空 \(nonNullCount) · 去重 \(distinctCount) · NULL \(nullCount)"
+    }
+}
+
+private struct SelectionStatsDetailPopover: View {
+    let stats: SelectionStatsSummary
+    let result: QueryResultSet
+    let selectedRows: [Int]
+    let onSelectColumn: (Int) -> Void
+    let onCopy: (String, String) -> Void
+
+    private var userColumns: [(index: Int, name: String)] {
+        result.columns.enumerated().compactMap { idx, name in
+            name == "__dbx_ctid" ? nil : (idx, name)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("选中统计", systemImage: "sum")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                if !userColumns.isEmpty {
+                    Picker("", selection: Binding(
+                        get: { stats.columnIndex ?? userColumns[0].index },
+                        set: { onSelectColumn($0) }
+                    )) {
+                        ForEach(userColumns, id: \.index) { col in
+                            Text(col.name).tag(col.index)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 140)
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 6) {
+                statRow("选中行数 (Count)", value: "\(stats.rowCount)")
+                if stats.columnName != nil {
+                    statRow("非空数 (Non-Null)", value: "\(stats.nonNullCount)")
+                    statRow("空值数 (NULL)", value: "\(stats.nullCount)")
+                    statRow("唯一值 (Distinct)", value: "\(stats.distinctCount)")
+                }
+                if let sum = stats.sum, let avg = stats.avg, let min = stats.min, let max = stats.max {
+                    Divider()
+                    statRow("合计 (Sum)", value: SelectionStatsSummary.format(sum))
+                    statRow("均值 (Avg)", value: SelectionStatsSummary.format(avg))
+                    if let median = stats.median {
+                        statRow("中位数 (Median)", value: SelectionStatsSummary.format(median))
+                    }
+                    statRow("最小值 (Min)", value: SelectionStatsSummary.format(min))
+                    statRow("最大值 (Max)", value: SelectionStatsSummary.format(max))
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button {
+                    onCopy(stats.compactText, "统计摘要")
+                } label: {
+                    Label("复制全部摘要", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+    }
+
+    private func statRow(_ label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospacedDigit().weight(.medium))
+            Button {
+                onCopy(value, label)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("复制 \(label)")
         }
     }
 }

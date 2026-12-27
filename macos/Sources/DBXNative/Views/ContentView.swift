@@ -155,6 +155,15 @@ struct ContentView: View {
         .sheet(item: $appState.databaseDocTarget) { target in
             DatabaseDocExportSheet(appState: appState, target: target)
         }
+        .sheet(item: $appState.erDiagramTarget) { target in
+            ERDiagramSheet(appState: appState, target: target)
+        }
+        .sheet(item: $appState.databaseBackupTarget) { target in
+            DatabaseBackupSheet(appState: appState, target: target)
+        }
+        .sheet(item: $appState.dataTransferTarget) { target in
+            DataTransferSheet(appState: appState, target: target)
+        }
         .sheet(item: $appState.pendingSQLParameterRequest) { req in
             SQLParameterPromptSheet(
                 request: req,

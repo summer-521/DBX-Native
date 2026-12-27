@@ -78,6 +78,7 @@ struct ConnectionEditorSheet: View {
     @State private var sshPassword: String = ""
     @State private var sshPrivateKeyPath: String = ""
     @State private var sshPassphrase: String = ""
+    @State private var sshConfigHosts: [SSHConfigHost] = []
 
     @State private var testResult: String?
     @State private var testFailed: Bool = false
@@ -235,6 +236,31 @@ struct ConnectionEditorSheet: View {
                 Section("SSH 跳板机隧道") {
                     Toggle("启用 SSH 隧道", isOn: $sshEnabled)
                     if sshEnabled {
+                        if !sshConfigHosts.isEmpty {
+                            HStack {
+                                Text("从 ~/.ssh/config 快速填入")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Menu("选择 SSH 主机 (\(sshConfigHosts.count))") {
+                                    ForEach(sshConfigHosts) { item in
+                                        Button {
+                                            sshHost = item.hostName
+                                            sshPortText = String(item.port)
+                                            if let user = item.user, !user.isEmpty {
+                                                sshUsername = user
+                                            }
+                                            if let keyPath = item.identityFile, !keyPath.isEmpty {
+                                                sshPrivateKeyPath = keyPath
+                                            }
+                                        } label: {
+                                            Text("\(item.alias)  (\(item.user.map { "\($0)@" } ?? "")\(item.hostName):\(item.port))")
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
                         HStack {
                             TextField("SSH 主机", text: $sshHost, prompt: Text("例如：bastion.example.com"))
                             TextField("端口", text: $sshPortText)
@@ -242,7 +268,7 @@ struct ConnectionEditorSheet: View {
                         }
                         TextField("SSH 用户名", text: $sshUsername)
                         LabeledContent("SSH 密码") {
-                            PlainSecureField(placeholder: "可选（使用私钥时可留空）", text: $sshPassword)
+                            PlainSecureField(placeholder: "可选（使用私钥或 SSH Agent 时留空）", text: $sshPassword)
                                 .frame(minWidth: 180)
                         }
                         HStack {
@@ -253,10 +279,13 @@ struct ConnectionEditorSheet: View {
                         }
                         if !sshPrivateKeyPath.isEmpty {
                             LabeledContent("私钥口令") {
-                                PlainSecureField(placeholder: "无口令可留空", text: $sshPassphrase)
+                                PlainSecureField(placeholder: "无口令或已加入 SSH Agent 可留空", text: $sshPassphrase)
                                     .frame(minWidth: 180)
                             }
                         }
+                        Text("提示：未填写私钥口令或密码时，将自动尝试系统 SSH Agent（SSH_AUTH_SOCK）免密认证。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -315,6 +344,7 @@ struct ConnectionEditorSheet: View {
         }
         .frame(width: 540, height: sshEnabled ? 680 : 580)
         .onAppear {
+            sshConfigHosts = SSHConfigParser.loadDefaultHosts()
             if let existing = appState.editingProfile {
                 name = existing.name
                 engine = existing.engine

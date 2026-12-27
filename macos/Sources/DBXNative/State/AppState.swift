@@ -39,6 +39,7 @@ final class AppState {
     private static let queryHistoryFile = "query_history.json"
     private static let savedQueriesFile = "saved_queries.json"
     private static let savedSessionTabsFile = "session_tabs.json"
+    private static let pinnedTablesFile = "pinned_tables.json"
     private static let preferencesKey = "com.dbx.native.preferences.v1"
     private static let sqlSnippetsKey = "com.dbx.native.sqlSnippets.v1"
 
@@ -75,6 +76,8 @@ final class AppState {
     var expandedDatabaseKeys: Set<String> = []
     var expandedSchemaKeys: Set<String> = []
     var expandedCategoryKeys: Set<String> = []
+    var pinnedTables: [PinnedTableEntry] = []
+    var collapsedPinnedScopeKeys: Set<String> = []
 
     // 对象浏览器视图状态（单击库/Schema 或分类时展示）
     var showingObjectBrowser: Bool = false
@@ -98,6 +101,9 @@ final class AppState {
     var importTarget: ImportTarget?
     var runSQLFileTarget: RunSQLFileTarget?
     var databaseDocTarget: DatabaseDocTarget?
+    var erDiagramTarget: ERDiagramTarget?
+    var databaseBackupTarget: DatabaseBackupTarget?
+    var dataTransferTarget: DataTransferTarget?
     var pendingSQLParameterRequest: SQLParameterPromptRequest?
     var lastSQLParameterValues: [String: String] = [:]
 
@@ -169,6 +175,7 @@ final class AppState {
         self.profiles = Self.loadSavedProfiles()
         self.queryHistory = Self.loadQueryHistory()
         self.savedQueries = Self.loadSavedQueries()
+        self.pinnedTables = Self.loadPinnedTables()
         self.preferences = Self.loadPreferences()
         self.sqlSnippets = Self.loadSQLSnippets()
         self.applyAppearance()
@@ -516,6 +523,140 @@ final class AppState {
         }
     }
 
+    func exportEncryptedBackup(passphrase: String) throws -> String {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "dbx-native-backup.dbxbackup"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return ""
+        }
+
+        var credentials: [String: ConnectionSecretBundle] = [:]
+        for p in profiles {
+            let bundle = ConnectionSecretBundle(
+                password: KeychainService.loadPassword(account: p.id),
+                sshPassword: KeychainService.loadPassword(account: "\(p.id)::ssh"),
+                sshPassphrase: KeychainService.loadPassword(account: "\(p.id)::ssh_passphrase"),
+                redisSentinelPassword: KeychainService.loadPassword(account: "\(p.id)::redis_sentinel")
+            )
+            if !bundle.password.isEmpty || !bundle.sshPassword.isEmpty || !bundle.sshPassphrase.isEmpty || !bundle.redisSentinelPassword.isEmpty {
+                credentials[p.id] = bundle
+            }
+        }
+
+        let payload = EncryptedConnectionBackupPayload(
+            exportedAt: Date(),
+            groups: connectionGroups,
+            profiles: profiles,
+            credentials: credentials,
+            savedQueries: savedQueries,
+            sqlSnippets: sqlSnippets,
+            pinnedTables: pinnedTables
+        )
+        let encryptedData = try EncryptedBackupCrypto.encrypt(payload: payload, passphrase: passphrase)
+        try encryptedData.write(to: url, options: .atomic)
+        let msg = "已加密导出 \(profiles.count) 个连接（含钥匙串凭据）、\(savedQueries.count) 条已保存查询至 \(url.lastPathComponent)"
+        statusMessage = msg
+        return msg
+    }
+
+    func importEncryptedBackup(from url: URL, passphrase: String) throws -> String {
+        let data = try Data(contentsOf: url)
+        let payload = try EncryptedBackupCrypto.decrypt(data: data, passphrase: passphrase)
+
+        let existingGroupIDs = Set(connectionGroups.map(\.id))
+        var addedGroups = 0
+        for g in payload.groups where !existingGroupIDs.contains(g.id) {
+            connectionGroups.append(g)
+            expandedGroupIDs.insert(g.id)
+            addedGroups += 1
+        }
+
+        let existingProfileIDs = Set(profiles.map(\.id))
+        var addedProfiles = 0
+        for p in payload.profiles {
+            if !existingProfileIDs.contains(p.id) {
+                profiles.append(p)
+                addedProfiles += 1
+            }
+            if let secrets = payload.credentials[p.id] {
+                if !secrets.password.isEmpty {
+                    _ = KeychainService.savePassword(secrets.password, account: p.id)
+                }
+                if !secrets.sshPassword.isEmpty {
+                    _ = KeychainService.savePassword(secrets.sshPassword, account: "\(p.id)::ssh")
+                }
+                if !secrets.sshPassphrase.isEmpty {
+                    _ = KeychainService.savePassword(secrets.sshPassphrase, account: "\(p.id)::ssh_passphrase")
+                }
+                if !secrets.redisSentinelPassword.isEmpty {
+                    _ = KeychainService.savePassword(secrets.redisSentinelPassword, account: "\(p.id)::redis_sentinel")
+                }
+            }
+        }
+
+        let existingQueryIDs = Set(savedQueries.map(\.id))
+        var addedQueries = 0
+        for q in payload.savedQueries where !existingQueryIDs.contains(q.id) {
+            savedQueries.append(q)
+            addedQueries += 1
+        }
+
+        let existingTriggers = Set(sqlSnippets.map(\.trigger))
+        for s in payload.sqlSnippets where !existingTriggers.contains(s.trigger) {
+            sqlSnippets.append(s)
+        }
+
+        let existingPinnedIDs = Set(pinnedTables.map(\.id))
+        for pin in payload.pinnedTables where !existingPinnedIDs.contains(pin.id) {
+            pinnedTables.append(pin)
+        }
+
+        persistConnectionGroups()
+        persistProfiles()
+        persistSavedQueries()
+        persistSQLSnippets()
+        persistPinnedTables()
+
+        let msg = "已解密导入 \(addedProfiles) 个连接（含凭据）、\(addedGroups) 个分组、\(addedQueries) 条已保存查询"
+        statusMessage = msg
+        return msg
+    }
+
+    @discardableResult
+    func importThirdPartyCandidates(_ candidates: [ImportedConnectionCandidate]) -> Int {
+        let selected = candidates.filter(\.isSelected)
+        guard !selected.isEmpty else { return 0 }
+
+        var groupIDByName: [String: String] = [:]
+        for g in connectionGroups {
+            groupIDByName[g.name] = g.id
+        }
+
+        var addedCount = 0
+        for item in selected {
+            var profile = item.profile
+            if let gName = item.groupName, !gName.isEmpty {
+                if let existingID = groupIDByName[gName] {
+                    profile.groupID = existingID
+                } else {
+                    let newGroup = ConnectionGroup(name: gName)
+                    connectionGroups.append(newGroup)
+                    expandedGroupIDs.insert(newGroup.id)
+                    groupIDByName[gName] = newGroup.id
+                    profile.groupID = newGroup.id
+                }
+            }
+            profiles.append(profile)
+            addedCount += 1
+        }
+
+        persistConnectionGroups()
+        persistProfiles()
+        statusMessage = "已从第三方配置导入 \(addedCount) 个连接（请在连接编辑中补充密码）"
+        return addedCount
+    }
+
     // MARK: - 会话与未保存 SQL 草稿恢复
 
     func schedulePersistSessionTabs() {
@@ -548,7 +689,8 @@ final class AppState {
                     connectionID: tab.connectionID,
                     database: tab.database,
                     schema: tab.schema,
-                    sqlText: tab.sqlText
+                    sqlText: tab.sqlText,
+                    isPinned: tab.isPinned ? true : nil
                 )
             }
         if sync {
@@ -576,18 +718,79 @@ final class AppState {
                 schema: item.schema,
                 tableName: nil,
                 sqlText: item.sqlText,
-                statusMessage: "已自动恢复草稿"
+                statusMessage: "已自动恢复草稿",
+                isPinned: item.isPinned ?? false
             )
         }
         if !restored.isEmpty {
-            sqlTabs = restored
-            if let first = restored.first {
+            let pinned = restored.filter(\.isPinned)
+            let unpinned = restored.filter { !$0.isPinned }
+            sqlTabs = pinned + unpinned
+            if let first = sqlTabs.first {
                 selectedProfileID = first.connectionID
                 selectedDatabase = first.database
                 selectedSchema = first.schema
                 activeTabID = first.id
             }
         }
+    }
+
+    // MARK: - 收藏表（Pin）管理
+
+    func isTablePinned(connectionID: String, database: String, schema: String?, tableName: String) -> Bool {
+        let targetID = PinnedTableEntry(
+            connectionID: connectionID,
+            database: database,
+            schema: schema,
+            tableName: tableName
+        ).id
+        return pinnedTables.contains { $0.id == targetID }
+    }
+
+    func togglePinTable(
+        connectionID: String,
+        database: String,
+        schema: String?,
+        tableName: String,
+        kind: DatabaseObjectKind = .table
+    ) {
+        let entry = PinnedTableEntry(
+            connectionID: connectionID,
+            database: database,
+            schema: schema,
+            tableName: tableName,
+            kind: kind
+        )
+        if let idx = pinnedTables.firstIndex(where: { $0.id == entry.id }) {
+            pinnedTables.remove(at: idx)
+            statusMessage = "已取消收藏「\(tableName)」"
+        } else {
+            pinnedTables.append(entry)
+            let scopeKey = objectCacheKey(connectionID: connectionID, database: database, schema: schema)
+            collapsedPinnedScopeKeys.remove(scopeKey)
+            statusMessage = "已收藏「\(tableName)」"
+        }
+        persistPinnedTables()
+    }
+
+    func pinnedTables(for connectionID: String, database: String, schema: String?) -> [PinnedTableEntry] {
+        let keyword = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return pinnedTables.filter { entry in
+            guard entry.connectionID == connectionID,
+                  entry.database == database,
+                  entry.schema == schema
+            else { return false }
+            if keyword.isEmpty { return true }
+            return entry.tableName.lowercased().contains(keyword)
+        }
+    }
+
+    func persistPinnedTables() {
+        AppStorageFiles.saveJSONAsync(pinnedTables, filename: Self.pinnedTablesFile)
+    }
+
+    private static func loadPinnedTables() -> [PinnedTableEntry] {
+        AppStorageFiles.loadJSON([PinnedTableEntry].self, filename: pinnedTablesFile) ?? []
     }
 
     // MARK: - 引擎与作用域辅助
@@ -1236,6 +1439,10 @@ final class AppState {
         KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
         KeychainService.deletePassword(account: "\(profile.id)::redis_sentinel")
         profiles.removeAll { $0.id == profile.id }
+        if pinnedTables.contains(where: { $0.connectionID == profile.id }) {
+            pinnedTables.removeAll { $0.connectionID == profile.id }
+            persistPinnedTables()
+        }
         if selectedProfileID == profile.id {
             selectedProfileID = nil
         }

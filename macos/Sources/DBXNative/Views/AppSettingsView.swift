@@ -150,46 +150,7 @@ struct AppSettingsView: View {
     }
 
     private var backupTab: some View {
-        Form {
-            Section("连接与分组配置备份") {
-                Text("导出所有数据库连接与分组配置为 JSON 文件，方便迁移或备份。出于安全考虑，钥匙串中保存的数据库密码与 SSH 密码不会被写入导出的明文 JSON 文件。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 12) {
-                    Button {
-                        appState.exportConnectionsBackup()
-                    } label: {
-                        Label("导出连接配置 (JSON)…", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button {
-                        appState.importConnectionsBackup()
-                    } label: {
-                        Label("导入连接配置 (JSON)…", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .padding(.vertical, 4)
-            }
-
-            Section("当前统计") {
-                LabeledContent("已保存连接数") {
-                    Text("\(appState.profiles.count)")
-                        .monospacedDigit()
-                }
-                LabeledContent("连接分组数") {
-                    Text("\(appState.connectionGroups.count)")
-                        .monospacedDigit()
-                }
-                LabeledContent("已保存查询数") {
-                    Text("\(appState.savedQueries.count)")
-                        .monospacedDigit()
-                }
-            }
-        }
-        .formStyle(.grouped)
+        BackupAndMigrationSettingsTab(appState: appState)
     }
 
     private var aboutTab: some View {
@@ -244,5 +205,336 @@ struct AppSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct BackupAndMigrationSettingsTab: View {
+    @Bindable var appState: AppState
+
+    @State private var showEncryptExportSheet: Bool = false
+    @State private var pendingDecryptURL: URL? = nil
+    @State private var selectedThirdPartyClient: ThirdPartyClientKind = .tablePlus
+    @State private var previewCandidates: [ImportedConnectionCandidate] = []
+    @State private var showThirdPartyPreviewSheet: Bool = false
+    @State private var feedbackMessage: String? = nil
+    @State private var feedbackIsError: Bool = false
+
+    var body: some View {
+        Form {
+            if let feedbackMessage {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(feedbackIsError ? .red : .green)
+                        Text(feedbackMessage)
+                            .font(.callout)
+                            .foregroundStyle(feedbackIsError ? .red : .primary)
+                    }
+                }
+            }
+
+            Section("加密完整备份（含密码与查询）") {
+                Text("使用 AES-256-GCM + PBKDF2 主口令加密导出所有连接、分组、钥匙串密码、SSH 凭据、已保存查询、代码片段与收藏表，适合安全换机迁移。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Button {
+                        showEncryptExportSheet = true
+                    } label: {
+                        Label("加密导出 (.dbxbackup)…", systemImage: "lock.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        pickEncryptedBackupToImport()
+                    } label: {
+                        Label("解密导入 (.dbxbackup)…", systemImage: "lock.open")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("从第三方客户端导入连接") {
+                Picker("来源客户端", selection: $selectedThirdPartyClient) {
+                    ForEach(ThirdPartyClientKind.allCases) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                Text(selectedThirdPartyClient.fileHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    pickThirdPartyConfigFile()
+                } label: {
+                    Label("选择 \(selectedThirdPartyClient.rawValue) 配置文件并预览导入…", systemImage: "square.and.arrow.down.on.square")
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Section("明文 JSON 配置备份（不含密码）") {
+                HStack(spacing: 10) {
+                    Button {
+                        appState.exportConnectionsBackup()
+                    } label: {
+                        Label("导出 JSON…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        appState.importConnectionsBackup()
+                    } label: {
+                        Label("导入 JSON…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("当前统计") {
+                LabeledContent("已保存连接 / 分组") {
+                    Text("\(appState.profiles.count) 个连接 · \(appState.connectionGroups.count) 个分组")
+                        .monospacedDigit()
+                }
+                LabeledContent("已保存查询 / 收藏表") {
+                    Text("\(appState.savedQueries.count) 条查询 · \(appState.pinnedTables.count) 张表")
+                        .monospacedDigit()
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $showEncryptExportSheet) {
+            EncryptedBackupPassphraseSheet(mode: .export) { passphrase in
+                do {
+                    let msg = try appState.exportEncryptedBackup(passphrase: passphrase)
+                    if !msg.isEmpty {
+                        feedbackIsError = false
+                        feedbackMessage = msg
+                    }
+                } catch {
+                    feedbackIsError = true
+                    feedbackMessage = error.localizedDescription
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { pendingDecryptURL != nil },
+            set: { if !$0 { pendingDecryptURL = nil } }
+        )) {
+            if let url = pendingDecryptURL {
+                EncryptedBackupPassphraseSheet(mode: .importFile(url.lastPathComponent)) { passphrase in
+                    do {
+                        let msg = try appState.importEncryptedBackup(from: url, passphrase: passphrase)
+                        feedbackIsError = false
+                        feedbackMessage = msg
+                    } catch {
+                        feedbackIsError = true
+                        feedbackMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showThirdPartyPreviewSheet) {
+            ThirdPartyImportPreviewSheet(candidates: $previewCandidates) {
+                let count = appState.importThirdPartyCandidates(previewCandidates)
+                feedbackIsError = false
+                feedbackMessage = "已成功导入 \(count) 个第三方连接配置。"
+            }
+        }
+    }
+
+    private func pickEncryptedBackupToImport() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        pendingDecryptURL = url
+    }
+
+    private func pickThirdPartyConfigFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        if let dir = selectedThirdPartyClient.defaultDirectory {
+            panel.directoryURL = dir
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let parsed = try ThirdPartyConnectionImporter.parse(client: selectedThirdPartyClient, fileURL: url)
+            previewCandidates = parsed
+            showThirdPartyPreviewSheet = true
+        } catch {
+            feedbackIsError = true
+            feedbackMessage = "解析 \(selectedThirdPartyClient.rawValue) 配置失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct EncryptedBackupPassphraseSheet: View {
+    enum Mode {
+        case export
+        case importFile(String)
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let mode: Mode
+    let onConfirm: (String) -> Void
+
+    @State private var passphrase: String = ""
+    @State private var confirmPassphrase: String = ""
+
+    private var isExport: Bool {
+        if case .export = mode { return true }
+        return false
+    }
+
+    private var canSubmit: Bool {
+        guard !passphrase.isEmpty else { return false }
+        if isExport {
+            return passphrase.count >= 4 && passphrase == confirmPassphrase
+        }
+        return true
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label(
+                    isExport ? "设置加密备份主口令" : "输入主口令解密备份",
+                    systemImage: isExport ? "lock.shield" : "lock.open"
+                )
+                .font(.title3.weight(.semibold))
+                Spacer()
+            }
+            .padding(18)
+
+            Form {
+                if case .importFile(let filename) = mode {
+                    LabeledContent("备份文件") {
+                        Text(filename)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                SecureField("主口令", text: $passphrase, prompt: Text(isExport ? "至少 4 位字符，请牢记该口令" : "请输入导出时设置的主口令"))
+                if isExport {
+                    SecureField("确认主口令", text: $confirmPassphrase, prompt: Text("再次输入主口令"))
+                    if !confirmPassphrase.isEmpty && passphrase != confirmPassphrase {
+                        Text("两次输入的主口令不一致")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(isExport ? "选择位置并加密导出…" : "解密并导入") {
+                    let secret = passphrase
+                    dismiss()
+                    onConfirm(secret)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
+            }
+            .padding(14)
+        }
+        .frame(width: 420, height: isExport ? 250 : 210)
+    }
+}
+
+private struct ThirdPartyImportPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var candidates: [ImportedConnectionCandidate]
+    let onImport: () -> Void
+
+    private var selectedCount: Int {
+        candidates.filter(\.isSelected).count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("预览并选择要导入的连接（共 \(candidates.count) 项）", systemImage: "square.and.arrow.down.on.square")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button(selectedCount == candidates.count ? "全不选" : "全选") {
+                    let target = selectedCount != candidates.count
+                    for idx in candidates.indices {
+                        candidates[idx].isSelected = target
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(16)
+
+            Divider()
+
+            List {
+                ForEach($candidates) { $item in
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: $item.isSelected)
+                            .labelsHidden()
+                        Image(systemName: item.profile.engine.systemImage)
+                            .foregroundStyle(item.profile.engine.accentColor)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.profile.name)
+                                    .font(.callout.weight(.medium))
+                                Text(item.profile.engine.displayName)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(item.profile.engine.accentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(item.profile.engine.accentColor)
+                                if item.profile.sshTunnel?.enabled == true {
+                                    Text("SSH")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            Text("\(item.profile.host):\(item.profile.port) · 用户 \(item.profile.username.isEmpty ? "(空)" : item.profile.username)\(item.profile.database.isEmpty ? "" : " · 库 \(item.profile.database)")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text("出于安全限制，第三方客户端钥匙串密码需在导入后手动补充。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("导入所选 (\(selectedCount))") {
+                    onImport()
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedCount == 0)
+            }
+            .padding(14)
+        }
+        .frame(width: 560, height: 420)
     }
 }

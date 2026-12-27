@@ -154,6 +154,121 @@ extension AppState {
         }
     }
 
+    func togglePinTab(_ tabID: UUID) {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        sqlTabs[idx].isPinned.toggle()
+        let isNowPinned = sqlTabs[idx].isPinned
+        let pinned = sqlTabs.filter(\.isPinned)
+        let unpinned = sqlTabs.filter { !$0.isPinned }
+        sqlTabs = pinned + unpinned
+        statusMessage = isNowPinned ? "已固定标签页「\(sqlTabs.first(where: { $0.id == tabID })?.title ?? "")」" : "已取消固定标签页"
+        persistSessionTabs()
+    }
+
+    func moveTab(fromID sourceID: UUID, toID targetID: UUID) {
+        guard sourceID != targetID,
+              let fromIdx = sqlTabs.firstIndex(where: { $0.id == sourceID }),
+              let toIdx = sqlTabs.firstIndex(where: { $0.id == targetID })
+        else { return }
+        // Only reorder within the same pinned/unpinned group so pinned tabs always stay on the left
+        guard sqlTabs[fromIdx].isPinned == sqlTabs[toIdx].isPinned else { return }
+        let moved = sqlTabs.remove(at: fromIdx)
+        sqlTabs.insert(moved, at: toIdx)
+        persistSessionTabs()
+    }
+
+    func duplicateTab(_ tabID: UUID) {
+        guard let source = sqlTabs.first(where: { $0.id == tabID }) else { return }
+        let newTab = SQLWorkspaceTab(
+            title: "\(source.title) 副本",
+            connectionID: source.connectionID,
+            database: source.database,
+            schema: source.schema,
+            tableName: nil,
+            sqlText: source.sqlText,
+            statusMessage: "已复制标签页"
+        )
+        if let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) {
+            let insertAt = min(idx + 1, sqlTabs.count)
+            // Keep unpinned duplicate after all pinned tabs
+            let firstUnpinned = sqlTabs.firstIndex(where: { !$0.isPinned }) ?? sqlTabs.count
+            sqlTabs.insert(newTab, at: max(insertAt, firstUnpinned))
+        } else {
+            sqlTabs.append(newTab)
+        }
+        activeTabID = newTab.id
+        activeDesignerID = nil
+        showingObjectBrowser = false
+        persistSessionTabs()
+    }
+
+    func closeOtherTabs(keeping tabID: UUID) {
+        let targets = sqlTabs.filter { $0.id != tabID && !$0.isPinned }
+        closeTabsBatch(targets, preferredActiveID: tabID)
+    }
+
+    func closeTabsToRight(of tabID: UUID) {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let targets = Array(sqlTabs.suffix(from: idx + 1)).filter { !$0.isPinned }
+        closeTabsBatch(targets, preferredActiveID: tabID)
+    }
+
+    func closeAllUnpinnedTabs() {
+        let targets = sqlTabs.filter { !$0.isPinned }
+        closeTabsBatch(targets, preferredActiveID: nil)
+    }
+
+    private func closeTabsBatch(_ targets: [SQLWorkspaceTab], preferredActiveID: UUID?) {
+        guard !targets.isEmpty else { return }
+        let dirtyTargets = targets.filter { !$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty }
+        let performClose: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let targetIDs = Set(targets.map(\.id))
+            for tab in targets {
+                if self.runningQueriesByTab[tab.id] != nil {
+                    self.cancelActiveQuery(tabID: tab.id)
+                }
+                if tab.hasOpenTransaction || tab.manualTransactionMode {
+                    let sid = tab.id.uuidString
+                    Task { await self.backend.closeTransactionSession(sessionId: sid) }
+                }
+            }
+            self.sqlTabs.removeAll { targetIDs.contains($0.id) }
+            self.persistSessionTabs()
+            if let activeID = self.activeTabID, !self.sqlTabs.contains(where: { $0.id == activeID }) {
+                if let preferred = preferredActiveID, self.sqlTabs.contains(where: { $0.id == preferred }) {
+                    self.activeTabID = preferred
+                } else {
+                    self.activeTabID = self.sqlTabs.first?.id
+                }
+                if let tab = self.activeTab {
+                    self.selectedProfileID = tab.connectionID
+                    self.selectedDatabase = tab.database
+                    self.selectedSchema = tab.schema
+                    self.selectedTable = tab.tableName
+                    self.errorMessage = tab.errorMessage
+                    self.statusMessage = tab.statusMessage
+                } else {
+                    self.selectedTable = nil
+                }
+            }
+        }
+
+        if dirtyTargets.isEmpty {
+            performClose()
+        } else {
+            let names = dirtyTargets.prefix(3).map(\.title).joined(separator: "、")
+            let suffix = dirtyTargets.count > 3 ? " 等 \(dirtyTargets.count) 个标签页" : ""
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "批量关闭标签页",
+                message: "「\(names)」\(suffix)存在未提交的表格修改。放弃这些修改并继续关闭吗？",
+                onDiscard: {
+                    performClose()
+                }
+            )
+        }
+    }
+
     func selectTable(connectionID: String, database: String, schema: String? = nil, tableName: String) async {
         let effectiveSchema = isPostgreSQL(connectionID: connectionID)
             ? ((schema?.isEmpty == false) ? schema : (selectedSchema ?? "public"))

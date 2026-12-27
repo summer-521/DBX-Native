@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 多标签页 SQL 工作区（标签栏、编辑器工具栏、SQLTextEditor，以及嵌入式 SQLResultPanelView）
 struct SQLWorkspacePanelView: View {
@@ -7,6 +8,7 @@ struct SQLWorkspacePanelView: View {
     let editorController: SQLEditorController
     let resultDisplayBridge: ResultDisplayBridge
     @State private var saveQueryNameInput: String = ""
+    @State private var draggingTabID: UUID? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -538,7 +540,18 @@ struct SQLWorkspacePanelView: View {
 
                 ForEach(appState.sqlTabs) { tab in
                     let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == nil && appState.activeTabID == tab.id
+                    let tabIndex = appState.sqlTabs.firstIndex(where: { $0.id == tab.id }) ?? 0
+                    let hasOtherUnpinned = appState.sqlTabs.contains { $0.id != tab.id && !$0.isPinned }
+                    let hasRightUnpinned = tabIndex + 1 < appState.sqlTabs.count
+                        && appState.sqlTabs.suffix(from: tabIndex + 1).contains { !$0.isPinned }
+                    let hasAnyUnpinned = appState.sqlTabs.contains { !$0.isPinned }
+
                     HStack(spacing: 6) {
+                        if tab.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.orange)
+                        }
                         Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
                             .font(.system(size: 11.5))
                             .foregroundStyle(isActive ? Color.accentColor : .secondary)
@@ -550,14 +563,16 @@ struct SQLWorkspacePanelView: View {
                                 .fill(tab.pendingEdits.isEmpty ? .green : .orange)
                                 .frame(width: 6, height: 6)
                         }
-                        Button {
-                            appState.closeTab(tab.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                        if !tab.isPinned {
+                            Button {
+                                appState.closeTab(tab.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 26)
@@ -565,9 +580,57 @@ struct SQLWorkspacePanelView: View {
                         isActive ? Color.accentColor.opacity(0.14) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6)
                     )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(
+                                draggingTabID == tab.id ? Color.accentColor.opacity(0.55) : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+                    .opacity(draggingTabID == tab.id ? 0.55 : 1.0)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         Task { await appState.selectTab(tab.id) }
+                    }
+                    .onDrag {
+                        draggingTabID = tab.id
+                        return NSItemProvider(object: tab.id.uuidString as NSString)
+                    }
+                    .onDrop(
+                        of: [UTType.plainText],
+                        delegate: SQLTabDropDelegate(
+                            targetTabID: tab.id,
+                            draggingTabID: $draggingTabID,
+                            appState: appState
+                        )
+                    )
+                    .contextMenu {
+                        Button(tab.isPinned ? "取消固定标签页" : "固定标签页") {
+                            appState.togglePinTab(tab.id)
+                        }
+                        if tab.tableName == nil {
+                            Button("复制查询标签页") {
+                                appState.duplicateTab(tab.id)
+                            }
+                        }
+                        Divider()
+                        Button("关闭标签页") {
+                            appState.closeTab(tab.id)
+                        }
+                        .disabled(tab.isPinned)
+                        Button("关闭其他标签页") {
+                            appState.closeOtherTabs(keeping: tab.id)
+                        }
+                        .disabled(!hasOtherUnpinned)
+                        Button("关闭右侧标签页") {
+                            appState.closeTabsToRight(of: tab.id)
+                        }
+                        .disabled(!hasRightUnpinned)
+                        Divider()
+                        Button("关闭所有未固定标签页") {
+                            appState.closeAllUnpinnedTabs()
+                        }
+                        .disabled(!hasAnyUnpinned)
                     }
                 }
 
@@ -590,4 +653,27 @@ struct SQLWorkspacePanelView: View {
         .background(.bar)
     }
 
+}
+
+@MainActor
+private struct SQLTabDropDelegate: DropDelegate {
+    let targetTabID: UUID
+    @Binding var draggingTabID: UUID?
+    let appState: AppState
+
+    func dropEntered(info: DropInfo) {
+        guard let sourceID = draggingTabID, sourceID != targetTabID else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            appState.moveTab(fromID: sourceID, toID: targetTabID)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingTabID = nil
+        return true
+    }
 }

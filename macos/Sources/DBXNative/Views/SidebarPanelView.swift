@@ -581,6 +581,28 @@ struct SidebarPanelView: View {
                             schema: targetSchema
                         )
                     }
+                    Button("查看 ER 关系图 (ERD)…") {
+                        appState.erDiagramTarget = ERDiagramTarget(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: targetSchema
+                        )
+                    }
+                    Button("整库 / 多表逻辑备份…") {
+                        appState.databaseBackupTarget = DatabaseBackupTarget(
+                            connectionID: profile.id,
+                            database: db.name,
+                            schema: targetSchema
+                        )
+                    }
+                    Button("跨连接表数据传输…") {
+                        appState.dataTransferTarget = DataTransferTarget(
+                            sourceConnectionID: profile.id,
+                            sourceDatabase: db.name,
+                            sourceSchema: targetSchema,
+                            sourceTableName: nil
+                        )
+                    }
                     Divider()
                     Button("刷新对象列表") {
                         Task {
@@ -753,6 +775,28 @@ struct SidebarPanelView: View {
                         schema: schema
                     )
                 }
+                Button("查看 ER 关系图 (ERD)…") {
+                    appState.erDiagramTarget = ERDiagramTarget(
+                        connectionID: profile.id,
+                        database: db.name,
+                        schema: schema
+                    )
+                }
+                Button("整库 / 多表逻辑备份…") {
+                    appState.databaseBackupTarget = DatabaseBackupTarget(
+                        connectionID: profile.id,
+                        database: db.name,
+                        schema: schema
+                    )
+                }
+                Button("跨连接表数据传输…") {
+                    appState.dataTransferTarget = DataTransferTarget(
+                        sourceConnectionID: profile.id,
+                        sourceDatabase: db.name,
+                        sourceSchema: schema,
+                        sourceTableName: nil
+                    )
+                }
                 Divider()
                 Button("刷新 Schema 对象") {
                     Task { await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: schema, forceRefresh: true) }
@@ -768,6 +812,7 @@ struct SidebarPanelView: View {
     @ViewBuilder
     private func objectCategoriesTree(profile: ConnectionProfile, db: DatabaseNode, schema: String?, depth: Int) -> some View {
         let scopePrefix = appState.objectCacheKey(connectionID: profile.id, database: db.name, schema: schema)
+        let pinnedList = appState.pinnedTables(for: profile.id, database: db.name, schema: schema)
         let tableItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .table)
         let viewItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .view)
         let procItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .procedure)
@@ -776,6 +821,104 @@ struct SidebarPanelView: View {
         let triggerItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .trigger)
         let eventItems = appState.objects(for: profile.id, database: db.name, schema: schema, kind: .event)
         let savedList = appState.savedQueries(for: profile.id, database: db.name, schema: schema)
+
+        if !pinnedList.isEmpty {
+            let isPinnedExpanded = !appState.collapsedPinnedScopeKeys.contains(scopePrefix)
+            let togglePinnedExpand = {
+                if appState.collapsedPinnedScopeKeys.contains(scopePrefix) {
+                    appState.collapsedPinnedScopeKeys.remove(scopePrefix)
+                } else {
+                    appState.collapsedPinnedScopeKeys.insert(scopePrefix)
+                }
+            }
+
+            LazyVStack(alignment: .leading, spacing: 1) {
+                SidebarRowView(
+                    depth: depth,
+                    hasChevron: true,
+                    isExpanded: isPinnedExpanded,
+                    isSelected: false,
+                    onToggleExpand: togglePinnedExpand,
+                    onSingleClick: togglePinnedExpand,
+                    onDoubleClick: togglePinnedExpand
+                ) { _ in
+                    HStack(spacing: 6) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .frame(width: 14)
+                        Text("已收藏")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("\(pinnedList.count)")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+
+                if isPinnedExpanded {
+                    ForEach(pinnedList) { entry in
+                        let isSelected = !appState.showingObjectBrowser
+                            && appState.selectedProfileID == profile.id
+                            && appState.selectedDatabase == db.name
+                            && appState.selectedSchema == schema
+                            && appState.selectedTable == entry.tableName
+
+                        SidebarRowView(
+                            depth: depth + 1,
+                            hasChevron: false,
+                            isSelected: isSelected,
+                            onSingleClick: {
+                                Task {
+                                    await appState.selectTable(
+                                        connectionID: profile.id,
+                                        database: db.name,
+                                        schema: schema,
+                                        tableName: entry.tableName
+                                    )
+                                }
+                            }
+                        ) { selected in
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.kind.systemImage)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(selected ? .white : entry.kind.tintColor)
+                                    .frame(width: 14)
+                                Text(entry.tableName)
+                                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(selected ? .white.opacity(0.8) : .orange.opacity(0.85))
+                            }
+                        }
+                        .contextMenu {
+                            Button("打开数据") {
+                                Task { await appState.selectTable(connectionID: profile.id, database: db.name, schema: schema, tableName: entry.tableName) }
+                            }
+                            if entry.kind == .table {
+                                Button("设计表（编辑表结构）") {
+                                    Task { await appState.openEditTableDesigner(connection: profile, database: db.name, schema: schema, tableName: entry.tableName) }
+                                }
+                            }
+                            Divider()
+                            Button("取消收藏") {
+                                appState.togglePinTable(
+                                    connectionID: profile.id,
+                                    database: db.name,
+                                    schema: schema,
+                                    tableName: entry.tableName,
+                                    kind: entry.kind
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         objectCategoryNode(
             key: "\(scopePrefix)::tables",
@@ -1085,6 +1228,13 @@ struct SidebarPanelView: View {
                             schema: schema
                         )
                     }
+                    Button("查看 ER 关系图 (ERD)…") {
+                        appState.erDiagramTarget = ERDiagramTarget(
+                            connectionID: connectionID,
+                            database: database,
+                            schema: schema
+                        )
+                    }
                 }
             }
 
@@ -1108,6 +1258,13 @@ struct SidebarPanelView: View {
             && appState.selectedDatabase == db.name
             && appState.selectedSchema == schema
             && appState.selectedTable == item.name
+        let canPin = item.kind == .table || item.kind == .view
+        let isPinned = canPin && appState.isTablePinned(
+            connectionID: profile.id,
+            database: db.name,
+            schema: schema,
+            tableName: item.name
+        )
 
         return SidebarRowView(
             depth: depth,
@@ -1143,12 +1300,26 @@ struct SidebarPanelView: View {
                     .foregroundStyle(selected ? .white : .primary)
                     .lineLimit(1)
                 Spacer()
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(selected ? .white.opacity(0.8) : .orange.opacity(0.85))
+                }
             }
         }
         .contextMenu {
             if item.kind == .table || item.kind == .view {
                 Button("打开数据") {
                     Task { await appState.selectTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name) }
+                }
+                Button(isPinned ? "取消收藏" : "收藏（置顶）") {
+                    appState.togglePinTable(
+                        connectionID: profile.id,
+                        database: db.name,
+                        schema: schema,
+                        tableName: item.name,
+                        kind: item.kind
+                    )
                 }
             }
             if item.kind == .table {
@@ -1171,6 +1342,14 @@ struct SidebarPanelView: View {
                     Button("结构和数据") {
                         Task { await appState.duplicateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name, includeData: true) }
                     }
+                }
+                Button("跨连接数据传输到其他库…") {
+                    appState.dataTransferTarget = DataTransferTarget(
+                        sourceConnectionID: profile.id,
+                        sourceDatabase: db.name,
+                        sourceSchema: schema,
+                        sourceTableName: item.name
+                    )
                 }
                 Divider()
                 Button("导入向导 (CSV / Excel / JSON / TXT)…") {

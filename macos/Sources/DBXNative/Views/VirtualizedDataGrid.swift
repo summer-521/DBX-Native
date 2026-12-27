@@ -11,6 +11,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var editableColumnNames: Set<String>? = nil
     var singleClickToEdit: Bool = true
     var isPostgreSQL: Bool = false
+    var columnTypeOverrides: [String: String] = [:]
     let tableName: String?
     let sortColumn: String?
     let sortAscending: Bool
@@ -841,17 +842,35 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 textField.font = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
                 cell.normalTextColor = isDirty ? .systemOrange : (draft ? .systemGreen : .labelColor)
                 cell.isPlaceholderText = false
+
+                let colName = parent.result.columns[colIndex]
+                let colType = effectiveColumnType(forDataCol: colIndex)
+                if let tsInfo = SmartValueInspector.detectUnixTimestamp(value, columnType: colType, columnName: colName) {
+                    cell.toolTip = tsInfo.tooltipText
+                } else {
+                    cell.toolTip = nil
+                }
             } else {
                 textField.stringValue = draft ? "DEFAULT / NULL" : "NULL"
                 textField.font = Self.nullFont
                 cell.normalTextColor = .tertiaryLabelColor
                 cell.isPlaceholderText = true
+                cell.toolTip = nil
             }
             if cell !== activeAccessoryCell {
                 cell.setAccessoryVisible(false)
             }
             cell.applySelectionAppearance()
             return cell
+        }
+
+        private func effectiveColumnType(forDataCol dataCol: Int) -> String {
+            guard dataCol >= 0, dataCol < parent.result.columns.count else { return "" }
+            let colName = parent.result.columns[dataCol].lowercased()
+            if let override = parent.columnTypeOverrides[colName], !override.isEmpty {
+                return override
+            }
+            return dataCol < parent.result.columnTypes.count ? parent.result.columnTypes[dataCol] : ""
         }
 
         // MARK: - 双击稳定进入单元格内联编辑
@@ -921,6 +940,50 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
         }
 
+        private final class DropdownChoicePayload: NSObject {
+            let row: Int
+            let dataCol: Int
+            let value: String?
+            init(row: Int, dataCol: Int, value: String?) {
+                self.row = row
+                self.dataCol = dataCol
+                self.value = value
+            }
+        }
+
+        private func showDropdownMenu(
+            row: Int,
+            dataCol: Int,
+            options: [String],
+            currentValue: String?,
+            anchorCell: NSView
+        ) {
+            let menu = NSMenu()
+            for opt in options {
+                let item = NSMenuItem(title: opt, action: #selector(handleDropdownChoice(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = DropdownChoicePayload(row: row, dataCol: dataCol, value: opt)
+                if let cur = currentValue, cur.caseInsensitiveCompare(opt) == .orderedSame {
+                    item.state = .on
+                }
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let nullItem = NSMenuItem(title: "设为 NULL", action: #selector(handleDropdownChoice(_:)), keyEquivalent: "")
+            nullItem.target = self
+            nullItem.representedObject = DropdownChoicePayload(row: row, dataCol: dataCol, value: nil)
+            if currentValue == nil {
+                nullItem.state = .on
+            }
+            menu.addItem(nullItem)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorCell.bounds.height), in: anchorCell)
+        }
+
+        @objc private func handleDropdownChoice(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? DropdownChoicePayload else { return }
+            parent.onCellEdited(payload.row, payload.dataCol, payload.value)
+        }
+
         private func isColumnEditable(_ dataCol: Int) -> Bool {
             guard parent.isEditable,
                   dataCol >= 0,
@@ -953,11 +1016,27 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             let currentVal = effectiveValue(row: row, col: dataCol)
-            // 超长或多行内容双击直接打开详情编辑器，避免窄单元格截断误改
-            if let val = currentVal, (val.count > 200 || val.contains("\n") || val.contains("\r")),
-               let inspect = parent.onInspectCell {
-                let colName = parent.result.columns[dataCol]
-                let colType = dataCol < parent.result.columnTypes.count ? parent.result.columnTypes[dataCol] : ""
+            let colName = parent.result.columns[dataCol]
+            let colType = effectiveColumnType(forDataCol: dataCol)
+
+            // ENUM / BOOLEAN 列直接弹出原生下拉菜单选择，避免手打出错
+            if let options = SmartValueInspector.dropdownOptions(forColumnType: colType, isPostgreSQL: parent.isPostgreSQL) {
+                showDropdownMenu(
+                    row: row,
+                    dataCol: dataCol,
+                    options: options,
+                    currentValue: currentVal,
+                    anchorCell: cell
+                )
+                return
+            }
+
+            // 超长、多行、JSON 或二进制内容点击/双击直接打开智能详情编辑器
+            if let val = currentVal,
+               (val.count > 200 || val.contains("\n") || val.contains("\r")
+                   || SmartValueInspector.isBinaryColumnType(colType)),
+               let inspect = parent.onInspectCell
+            {
                 inspect(row, dataCol, colName, colType, val)
                 return
             }

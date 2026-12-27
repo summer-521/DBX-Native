@@ -226,6 +226,46 @@ struct DBXNativeApp: App {
                 }
                 .disabled(appState.activeProfile?.engine.isSQL != true || appState.selectedDatabase == nil)
 
+                Button("查看 ER 关系图 (ERD)…") {
+                    if let connID = appState.selectedProfileID,
+                       let db = appState.selectedDatabase, !db.isEmpty
+                    {
+                        appState.erDiagramTarget = ERDiagramTarget(
+                            connectionID: connID,
+                            database: db,
+                            schema: appState.selectedSchema
+                        )
+                    }
+                }
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.selectedDatabase == nil)
+
+                Button("整库 / 多表逻辑备份…") {
+                    if let connID = appState.selectedProfileID,
+                       let db = appState.selectedDatabase, !db.isEmpty
+                    {
+                        appState.databaseBackupTarget = DatabaseBackupTarget(
+                            connectionID: connID,
+                            database: db,
+                            schema: appState.selectedSchema
+                        )
+                    }
+                }
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.selectedDatabase == nil)
+
+                Button("跨连接表数据传输…") {
+                    if let connID = appState.selectedProfileID,
+                       let db = appState.selectedDatabase, !db.isEmpty
+                    {
+                        appState.dataTransferTarget = DataTransferTarget(
+                            sourceConnectionID: connID,
+                            sourceDatabase: db,
+                            sourceSchema: appState.selectedSchema,
+                            sourceTableName: appState.selectedTable
+                        )
+                    }
+                }
+                .disabled(appState.activeProfile?.engine.isSQL != true || appState.selectedDatabase == nil)
+
                 Button("活动进程与慢查询监控…") {
                     if let active = appState.activeProfile {
                         appState.processMonitorConnection = active

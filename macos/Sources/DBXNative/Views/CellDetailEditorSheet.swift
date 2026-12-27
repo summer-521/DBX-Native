@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct CellDetailRequest: Identifiable {
     let id = UUID()
@@ -7,8 +8,18 @@ struct CellDetailRequest: Identifiable {
     let colIndex: Int
     let columnName: String
     let columnType: String
+    var isPostgreSQL: Bool = false
     let initialValue: String?
     let isEditable: Bool
+}
+
+private enum CellViewMode: String, CaseIterable, Identifiable {
+    case text = "文本"
+    case jsonTree = "JSON 树"
+    case hex = "Hex 视图"
+    case image = "图片预览"
+
+    var id: String { rawValue }
 }
 
 struct CellDetailEditorSheet: View {
@@ -19,15 +30,58 @@ struct CellDetailEditorSheet: View {
     @State private var text: String = ""
     @State private var isNull: Bool = false
     @State private var formatNotice: String? = nil
+    @State private var viewMode: CellViewMode = .text
+    @State private var jsonTreeFilter: String = ""
+    @State private var showTimestampPicker: Bool = false
+    @State private var timestampPickerDate: Date = Date()
 
     private var looksLikeJSON: Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
-            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+        SmartValueInspector.looksLikeJSON(text)
+    }
+
+    private var parsedJSONNodes: [JSONTreeNode]? {
+        guard !isNull else { return nil }
+        return SmartValueInspector.parseJSONTree(text)
+    }
+
+    private var timestampInfo: UnixTimestampInfo? {
+        guard !isNull else { return nil }
+        return SmartValueInspector.detectUnixTimestamp(
+            text,
+            columnType: request.columnType,
+            columnName: request.columnName
+        )
+    }
+
+    private var dropdownOptions: [String]? {
+        SmartValueInspector.dropdownOptions(
+            forColumnType: request.columnType,
+            isPostgreSQL: request.isPostgreSQL
+        )
+    }
+
+    private var binaryPayload: BinaryPayloadInfo? {
+        guard !isNull else { return nil }
+        return SmartValueInspector.decodeBinaryPayload(text, columnType: request.columnType)
+    }
+
+    private var availableModes: [CellViewMode] {
+        var modes: [CellViewMode] = [.text]
+        if parsedJSONNodes != nil {
+            modes.append(.jsonTree)
+        }
+        if let bin = binaryPayload {
+            modes.append(.hex)
+            if bin.isImage {
+                modes.append(.image)
+            }
+        }
+        return modes
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            // 顶部标题栏
             HStack(spacing: 10) {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.title3)
@@ -43,6 +97,9 @@ struct CellDetailEditorSheet: View {
                         if isNull {
                             Text("· NULL")
                                 .foregroundStyle(.orange)
+                        } else if let bin = binaryPayload {
+                            Text("· \(bin.detectedFormat) · \(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file))")
+                                .foregroundStyle(.blue)
                         } else {
                             Text("· \(text.count) 字符 (\(text.utf8.count) B)")
                         }
@@ -52,15 +109,26 @@ struct CellDetailEditorSheet: View {
                 }
                 Spacer()
 
-                if !isNull {
+                if !isNull && availableModes.count > 1 {
+                    Picker("", selection: $viewMode) {
+                        ForEach(availableModes) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(maxWidth: CGFloat(availableModes.count * 76))
+                }
+
+                if !isNull && viewMode == .text && looksLikeJSON {
                     Button {
                         formatJSON(pretty: true)
                     } label: {
-                        Label("JSON 格式化", systemImage: "curlybraces")
+                        Label("格式化", systemImage: "curlybraces")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!looksLikeJSON)
 
                     Button {
                         formatJSON(pretty: false)
@@ -69,7 +137,6 @@ struct CellDetailEditorSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!looksLikeJSON)
                 }
 
                 Button {
@@ -86,26 +153,130 @@ struct CellDetailEditorSheet: View {
             .padding(.vertical, 12)
             .background(.bar)
 
-            Divider()
+            // Unix 时间戳智能提示条
+            if let ts = timestampInfo {
+                Divider()
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.badge.checkmark")
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本地时间：\(ts.localFormatted) (\(ts.timeZoneLabel)) · \(ts.relativeText)")
+                            .font(.callout.weight(.medium).monospacedDigit())
+                        Text("UTC：\(ts.utcFormatted) · \(ts.isMilliseconds ? "13位毫秒级" : "10位秒级") Unix 时间戳")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if request.isEditable {
+                        Button("选择时间…") {
+                            timestampPickerDate = ts.date
+                            showTimestampPicker.toggle()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .popover(isPresented: $showTimestampPicker, arrowEdge: .bottom) {
+                            VStack(spacing: 10) {
+                                DatePicker(
+                                    "选择本地时间",
+                                    selection: $timestampPickerDate,
+                                    displayedComponents: [.date, .hourAndMinute]
+                                )
+                                .datePickerStyle(.graphical)
+                                .labelsHidden()
+                                HStack {
+                                    Button("当前时间") {
+                                        timestampPickerDate = Date()
+                                    }
+                                    .controlSize(.small)
+                                    Spacer()
+                                    Button("填入时间戳") {
+                                        let sec = timestampPickerDate.timeIntervalSince1970
+                                        let newVal = ts.isMilliseconds ? Int64(sec * 1000.0) : Int64(sec)
+                                        text = String(newVal)
+                                        showTimestampPicker = false
+                                        formatNotice = "已更新为 \(ts.isMilliseconds ? "13位毫秒" : "10位秒")时间戳"
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(12)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.blue.opacity(0.07))
+            }
 
-            if isNull {
-                ContentUnavailableView(
-                    "NULL 值",
-                    systemImage: "circle.slash",
-                    description: Text(request.isEditable ? "点击下方“输入文本值”可修改为非空内容。" : "当前单元格值为 NULL。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                TextEditor(text: $text)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .scrollContentBackground(.hidden)
-                    .padding(10)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .disabled(!request.isEditable)
+            // ENUM / BOOLEAN 快捷选择器
+            if let options = dropdownOptions, !isNull {
+                Divider()
+                HStack(spacing: 10) {
+                    Label("枚举 / 布尔快捷选择", systemImage: "checklist")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    if options.count <= 4 {
+                        Picker("", selection: $text) {
+                            ForEach(options, id: \.self) { opt in
+                                Text(opt).tag(opt)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 320)
+                        .disabled(!request.isEditable)
+                    } else {
+                        Picker("", selection: $text) {
+                            ForEach(options, id: \.self) { opt in
+                                Text(opt).tag(opt)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 260)
+                        .disabled(!request.isEditable)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.bar.opacity(0.5))
             }
 
             Divider()
 
+            // 主内容区
+            if isNull {
+                ContentUnavailableView(
+                    "NULL 值",
+                    systemImage: "circle.slash",
+                    description: Text(request.isEditable ? "取消勾选下方“设为 NULL”即可编辑非空内容。" : "当前单元格值为 NULL。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                switch viewMode {
+                case .text:
+                    TextEditor(text: $text)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .scrollContentBackground(.hidden)
+                        .padding(10)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .disabled(!request.isEditable)
+
+                case .jsonTree:
+                    jsonTreeContentView
+
+                case .hex:
+                    hexContentView
+
+                case .image:
+                    imagePreviewContentView
+                }
+            }
+
+            Divider()
+
+            // 底部操作栏
             HStack(spacing: 10) {
                 if request.isEditable {
                     Toggle("设为 NULL", isOn: $isNull)
@@ -142,15 +313,219 @@ struct CellDetailEditorSheet: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .frame(minWidth: 560, idealWidth: 640, minHeight: 380, idealHeight: 460)
+        .frame(minWidth: 600, idealWidth: 700, minHeight: 420, idealHeight: 520)
         .onAppear {
             if let val = request.initialValue {
                 isNull = false
                 text = prettyJSONIfValid(val) ?? val
+                if let bin = SmartValueInspector.decodeBinaryPayload(val, columnType: request.columnType) {
+                    viewMode = bin.isImage ? .image : .hex
+                } else if SmartValueInspector.parseJSONTree(val) != nil {
+                    viewMode = .jsonTree
+                } else {
+                    viewMode = .text
+                }
             } else {
                 isNull = true
                 text = ""
+                viewMode = .text
             }
+        }
+    }
+
+    // MARK: - JSON 树形视图
+
+    @ViewBuilder
+    private var jsonTreeContentView: some View {
+        if let nodes = parsedJSONNodes {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索键名或值…", text: $jsonTreeFilter)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                    if !jsonTreeFilter.isEmpty {
+                        Button {
+                            jsonTreeFilter = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                    Text("右键或点击右侧按钮可复制 JSONPath / 值")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.bar.opacity(0.5))
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredJSONNodes(nodes)) { node in
+                            JSONTreeRowView(node: node, depth: 0) { copiedText, label in
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(copiedText, forType: .string)
+                                formatNotice = "已复制\(label)"
+                            }
+                        }
+                    }
+                    .padding(10)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+        } else {
+            ContentUnavailableView(
+                "JSON 解析失败",
+                systemImage: "exclamationmark.triangle",
+                description: Text("请切换回「文本」模式修正 JSON 语法。")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func filteredJSONNodes(_ nodes: [JSONTreeNode]) -> [JSONTreeNode] {
+        let kw = jsonTreeFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !kw.isEmpty else { return nodes }
+        func matches(_ node: JSONTreeNode) -> Bool {
+            if node.key.lowercased().contains(kw) || node.rawJSONValue.lowercased().contains(kw) {
+                return true
+            }
+            return node.children?.contains(where: matches) ?? false
+        }
+        return nodes.filter(matches)
+    }
+
+    // MARK: - Hex 视图
+
+    @ViewBuilder
+    private var hexContentView: some View {
+        if let bin = binaryPayload {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("格式：\(bin.detectedFormat)")
+                        .font(.caption.weight(.semibold))
+                    Text("总大小：\(bin.data.count) 字节 (\(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file)))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        saveBinaryData(bin.data, suggestedExtension: extensionForFormat(bin.detectedFormat))
+                    } label: {
+                        Label("导出二进制文件…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.bar.opacity(0.5))
+
+                Divider()
+
+                ScrollView([.vertical, .horizontal]) {
+                    Text(bin.hexDumpPreview)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
+    }
+
+    // MARK: - 图片预览视图
+
+    @ViewBuilder
+    private var imagePreviewContentView: some View {
+        if let bin = binaryPayload, let nsImage = NSImage(data: bin.data) {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("\(bin.detectedFormat) 图片")
+                        .font(.caption.weight(.semibold))
+                    Text("\(Int(nsImage.size.width)) × \(Int(nsImage.size.height)) px")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text("· \(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.writeObjects([nsImage])
+                        formatNotice = "图片已复制到剪贴板"
+                    } label: {
+                        Label("复制图片", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        saveBinaryData(bin.data, suggestedExtension: extensionForFormat(bin.detectedFormat))
+                    } label: {
+                        Label("保存图片…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.bar.opacity(0.5))
+
+                Divider()
+
+                ScrollView([.vertical, .horizontal]) {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 620, maxHeight: 360)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .background(Color(nsColor: .underPageBackgroundColor))
+            }
+        } else {
+            ContentUnavailableView(
+                "无法解码为图片",
+                systemImage: "photo.badge.exclamationmark",
+                description: Text("请切换到「Hex 视图」查看原始字节。")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func saveBinaryData(_ data: Data, suggestedExtension: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(request.columnName)-row\(request.rowIndex + 1).\(suggestedExtension)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            formatNotice = "已保存到 \(url.lastPathComponent)"
+        } catch {
+            formatNotice = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func extensionForFormat(_ fmt: String) -> String {
+        switch fmt.uppercased() {
+        case "PNG": "png"
+        case "JPEG": "jpg"
+        case "GIF": "gif"
+        case "WEBP": "webp"
+        case "BMP": "bmp"
+        case "TIFF": "tiff"
+        case "PDF": "pdf"
+        case "GZIP": "gz"
+        case "ZIP": "zip"
+        default: "bin"
         }
     }
 
@@ -178,6 +553,116 @@ struct CellDetailEditorSheet: View {
            let str = String(data: encoded, encoding: .utf8) {
             text = str
             formatNotice = pretty ? "已格式化 JSON" : "已压缩 JSON"
+        }
+    }
+}
+
+// MARK: - 可复用 JSON 折叠树行组件
+
+struct JSONTreeRowView: View {
+    let node: JSONTreeNode
+    let depth: Int
+    var onCopy: (String, String) -> Void
+
+    @State private var isExpanded: Bool = true
+
+    init(node: JSONTreeNode, depth: Int, onCopy: @escaping (String, String) -> Void) {
+        self.node = node
+        self.depth = depth
+        self.onCopy = onCopy
+        _isExpanded = State(initialValue: depth < 2)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                if node.isContainer {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Spacer().frame(width: 12)
+                }
+
+                Text(node.key)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.purple)
+
+                Text(":")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                valueView
+
+                Spacer(minLength: 8)
+
+                Button {
+                    onCopy(node.rawJSONValue, "节点值")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("复制值")
+            }
+            .padding(.leading, CGFloat(depth) * 14)
+            .padding(.vertical, 1.5)
+            .contextMenu {
+                Button("复制值") {
+                    onCopy(node.rawJSONValue, "节点值")
+                }
+                Button("复制 JSONPath (\(node.path))") {
+                    onCopy(node.path, "JSONPath")
+                }
+            }
+
+            if isExpanded, let children = node.children {
+                ForEach(children) { child in
+                    JSONTreeRowView(node: child, depth: depth + 1, onCopy: onCopy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var valueView: some View {
+        switch node.kind {
+        case .object(let count):
+            Text("{ \(count) 个键 }")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .array(let count):
+            Text("[ \(count) 项 ]")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .string(let s):
+            Text("\"\(s)\"")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.green)
+                .lineLimit(2)
+                .textSelection(.enabled)
+        case .number(let n):
+            Text(n)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.blue)
+                .textSelection(.enabled)
+        case .bool(let b):
+            Text(b ? "true" : "false")
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.orange)
+        case .null:
+            Text("null")
+                .font(.system(size: 11.5, design: .monospaced).italic())
+                .foregroundStyle(.tertiary)
         }
     }
 }

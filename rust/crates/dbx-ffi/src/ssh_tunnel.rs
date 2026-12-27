@@ -269,39 +269,61 @@ async fn connect_ssh_session(
     };
 
     let mut authenticated = false;
+    let mut key_file_error: Option<SshTunnelError> = None;
 
     if let Some(key_path) = cfg.private_key_path.as_deref().filter(|s| !s.trim().is_empty()) {
         let expanded = expand_tilde(key_path.trim());
-        let key_pem = tokio::fs::read_to_string(&expanded).await.map_err(|e| {
-            SshTunnelError::Connection(format!(
-                "无法读取 SSH 私钥文件 {}：{e}",
-                expanded.display()
-            ))
-        })?;
-        let passphrase_owned = cfg
-            .passphrase
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let key_pair = tokio::task::spawn_blocking(move || {
-            decode_secret_key(&key_pem, passphrase_owned.as_deref())
-                .map_err(|e| format!("SSH 私钥解析失败：{e}"))
-        })
-        .await
-        .map_err(|e| SshTunnelError::Connection(format!("SSH 私钥解析任务异常：{e}")))?
-        .map_err(SshTunnelError::Connection)?;
+        match tokio::fs::read_to_string(&expanded).await {
+            Ok(key_pem) => {
+                let passphrase_owned = cfg
+                    .passphrase
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let decode_res = tokio::task::spawn_blocking(move || {
+                    decode_secret_key(&key_pem, passphrase_owned.as_deref())
+                        .map_err(|e| format!("SSH 私钥解析失败：{e}"))
+                })
+                .await;
 
-        let best_hash = session
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|e| SshTunnelError::Connection(format!("SSH 算法协商失败：{e}")))?
-            .flatten();
-        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash);
-        let auth_res = session
-            .authenticate_publickey(&cfg.ssh_username, key_with_alg)
-            .await
-            .map_err(|e| SshTunnelError::Connection(format!("SSH 公钥认证失败：{e}")))?;
-        authenticated = auth_res.success();
+                match decode_res {
+                    Ok(Ok(key_pair)) => {
+                        let best_hash = session
+                            .best_supported_rsa_hash()
+                            .await
+                            .map_err(|e| SshTunnelError::Connection(format!("SSH 算法协商失败：{e}")))?
+                            .flatten();
+                        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash);
+                        let auth_res = session
+                            .authenticate_publickey(&cfg.ssh_username, key_with_alg)
+                            .await
+                            .map_err(|e| SshTunnelError::Connection(format!("SSH 公钥认证失败：{e}")))?;
+                        authenticated = auth_res.success();
+                    }
+                    Ok(Err(msg)) => {
+                        key_file_error = Some(SshTunnelError::Connection(msg));
+                    }
+                    Err(e) => {
+                        key_file_error = Some(SshTunnelError::Connection(format!(
+                            "SSH 私钥解析任务异常：{e}"
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                key_file_error = Some(SshTunnelError::Connection(format!(
+                    "无法读取 SSH 私钥文件 {}：{e}",
+                    expanded.display()
+                )));
+            }
+        }
+    }
+
+    if !authenticated {
+        if try_authenticate_ssh_agent(&mut session, &cfg.ssh_username).await {
+            authenticated = true;
+            key_file_error = None;
+        }
     }
 
     if !authenticated {
@@ -311,6 +333,9 @@ async fn connect_ssh_session(
                 .await
                 .map_err(|e| SshTunnelError::Connection(format!("SSH 密码认证失败：{e}")))?;
             authenticated = auth_res.success();
+            if authenticated {
+                key_file_error = None;
+            }
         }
     }
 
@@ -320,12 +345,59 @@ async fn connect_ssh_session(
             session.disconnect(russh::Disconnect::ByApplication, "auth failed", ""),
         )
         .await;
+        if let Some(err) = key_file_error {
+            return Err(err);
+        }
         return Err(SshTunnelError::Connection(
-            "SSH 认证失败：请检查用户名、密码或私钥配置。".to_string(),
+            "SSH 认证失败：请检查用户名、密码、私钥或 SSH Agent 配置。".to_string(),
         ));
     }
 
     Ok(session)
+}
+
+#[cfg(unix)]
+async fn try_authenticate_ssh_agent(
+    session: &mut Handle<VerifyingSshHandler>,
+    username: &str,
+) -> bool {
+    let mut agent = match russh::keys::agent::client::AgentClient::connect_env().await {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    let identities = match agent.request_identities().await {
+        Ok(ids) => ids,
+        Err(_) => return false,
+    };
+    if identities.is_empty() {
+        return false;
+    }
+    let best_hash = session
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for identity in identities {
+        let key = identity.public_key().into_owned();
+        if let Ok(res) = session
+            .authenticate_publickey_with(username, key, best_hash, &mut agent)
+            .await
+        {
+            if res.success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+async fn try_authenticate_ssh_agent(
+    _session: &mut Handle<VerifyingSshHandler>,
+    _username: &str,
+) -> bool {
+    false
 }
 
 pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel, SshTunnelError> {

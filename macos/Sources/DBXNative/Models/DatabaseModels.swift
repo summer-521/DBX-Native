@@ -221,7 +221,7 @@ struct TableNode: Identifiable, Hashable, Sendable {
     let comment: String?
 }
 
-enum DatabaseObjectKind: String, CaseIterable, Identifiable, Hashable, Sendable {
+enum DatabaseObjectKind: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case table = "TABLE"
     case view = "VIEW"
     case procedure = "PROCEDURE"
@@ -459,6 +459,19 @@ struct SavedSessionTab: Codable, Sendable {
     let database: String?
     let schema: String?
     let sqlText: String
+    var isPinned: Bool? = nil
+}
+
+struct PinnedTableEntry: Identifiable, Codable, Hashable, Sendable {
+    var connectionID: String
+    var database: String
+    var schema: String?
+    var tableName: String
+    var kind: DatabaseObjectKind = .table
+
+    var id: String {
+        "\(connectionID)::\(database)::\(schema ?? "")::\(tableName)"
+    }
 }
 
 struct CellCoordinate: Hashable, Sendable {
@@ -568,6 +581,7 @@ final class SQLWorkspaceTab: Identifiable {
     var totalRowCount: Int64? = nil
     var indexes: [IndexMetadata] = []
     var tableDDL: String = ""
+    var isPinned: Bool = false
 
     init(
         title: String,
@@ -596,7 +610,8 @@ final class SQLWorkspaceTab: Identifiable {
         sortAscending: Bool = true,
         totalRowCount: Int64? = nil,
         indexes: [IndexMetadata] = [],
-        tableDDL: String = ""
+        tableDDL: String = "",
+        isPinned: Bool = false
     ) {
         self.title = title
         self.connectionID = connectionID
@@ -626,6 +641,7 @@ final class SQLWorkspaceTab: Identifiable {
         self.totalRowCount = totalRowCount
         self.indexes = indexes
         self.tableDDL = tableDDL
+        self.isPinned = isPinned
     }
 }
 
