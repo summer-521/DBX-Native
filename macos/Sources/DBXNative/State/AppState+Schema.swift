@@ -285,7 +285,7 @@ extension AppState {
             let tblCollation = objMeta?.collation ?? "utf8mb4_general_ci"
             let tblCharset = tblCollation.split(separator: "_").first.map(String.init) ?? "utf8mb4"
             let origPKs = loadedCols.filter(\.isPrimaryKey).map(\.name)
-            let origPKConstraintName = loadedIndexes.first(where: \.isPrimary)?.name
+            let origPKConstraintName = loadedIdxs.first(where: \.isPrimary)?.name
             let origFieldOrder = fieldRows.map(\.name)
 
             let draft = TableDesignerDraft(
@@ -926,7 +926,7 @@ extension AppState {
             throw DBXBackendError.queryFailed("未选择任何可导入的列。")
         }
 
-        let isPG = isPostgreSQL(connectionID)
+        let isPG = isPostgreSQL(connectionID: connectionID)
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
         let colList = columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
         let colIndexMap = Dictionary(columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
