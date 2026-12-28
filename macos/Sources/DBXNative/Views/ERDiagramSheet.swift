@@ -44,30 +44,45 @@ struct ERDTableNode: Identifiable, Sendable {
     var visibleColumnCount: Int { min(columns.count, 18) }
 
     func cardWidth(showColumnComments: Bool) -> CGFloat {
-        showColumnComments ? 344 : 256
+        showColumnComments ? 292 : 264
     }
 
-    func cardHeight(showTableComments: Bool) -> CGFloat {
+    func trimmedColumnComment(_ col: ColumnMetadata) -> String? {
+        let trimmed = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func rowHeight(for col: ColumnMetadata, showColumnComments: Bool) -> CGFloat {
+        (showColumnComments && trimmedColumnComment(col) != nil) ? 35 : 22
+    }
+
+    func cardHeight(showTableComments: Bool, showColumnComments: Bool) -> CGFloat {
         let headerH: CGFloat = 34
         let commentH: CGFloat = (showTableComments && trimmedComment != nil) ? 20 : 0
-        let rowH: CGFloat = 21
+        let rowsH: CGFloat = columns.prefix(18).reduce(0) { acc, col in
+            acc + rowHeight(for: col, showColumnComments: showColumnComments)
+        }
+        let effectiveRowsH = max(22, rowsH)
         let footerH: CGFloat = columns.count > 18 ? 22 : 8
-        return headerH + commentH + CGFloat(max(1, visibleColumnCount)) * rowH + footerH
+        return headerH + commentH + effectiveRowsH + footerH
     }
 
-    /// 返回指定列在卡片内的相对 Y 中心偏移，用于精确锚定连线端点
-    func columnAnchorY(columnName: String?, showTableComments: Bool) -> CGFloat {
+    /// 返回指定列在卡片内的相对 Y 中心偏移（对准字段名所在行），用于精确锚定连线端点
+    func columnAnchorY(columnName: String?, showTableComments: Bool, showColumnComments: Bool) -> CGFloat {
         let headerH: CGFloat = 34
         let commentH: CGFloat = (showTableComments && trimmedComment != nil) ? 20 : 0
-        let rowH: CGFloat = 21
-        let totalH = cardHeight(showTableComments: showTableComments)
+        let totalH = cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
         guard let target = columnName?.lowercased(), !target.isEmpty,
               let idx = columns.firstIndex(where: { $0.name.lowercased() == target })
         else {
             return totalH / 2
         }
         if idx < 18 {
-            return headerH + commentH + (CGFloat(idx) + 0.5) * rowH
+            var y = headerH + commentH
+            for i in 0..<idx {
+                y += rowHeight(for: columns[i], showColumnComments: showColumnComments)
+            }
+            return y + 11
         }
         return totalH - 11
     }
@@ -100,6 +115,7 @@ struct ERDiagramSheet: View {
     @State private var tablePickerSearch: String = ""
     @State private var selectedTableName: String? = nil
     @State private var showRelationManagerPopover: Bool = false
+    @State private var editingRelationEdge: ERDRelationEdge? = nil
     @State private var draftFromTable: String = ""
     @State private var draftFromColumn: String = ""
     @State private var draftToTable: String = ""
@@ -122,6 +138,17 @@ struct ERDiagramSheet: View {
 
     private var connectionProfile: ConnectionProfile? {
         appState.profile(for: target.connectionID)
+    }
+
+    /// 弹窗自适应主窗口/屏幕比例（约占 94% × 90%），参考 DBX 宽敞视野
+    private var preferredSheetSize: CGSize {
+        let refFrame = NSApp.mainWindow?.frame
+            ?? NSApp.keyWindow?.frame
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetW = max(1080, min(refFrame.width * 0.94, 1840))
+        let targetH = max(700, min(refFrame.height * 0.90, 1140))
+        return CGSize(width: floor(targetW), height: floor(targetH))
     }
 
     private var manualEdges: [ERDRelationEdge] {
@@ -231,8 +258,10 @@ struct ERDiagramSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             headerToolbar
+                .zIndex(20)
             Divider()
             filterAndZoomBar
+                .zIndex(20)
             Divider()
 
             ZStack {
@@ -265,11 +294,20 @@ struct ERDiagramSheet: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .contentShape(Rectangle())
+            .zIndex(0)
 
             Divider()
             footerBar
+                .zIndex(20)
         }
-        .frame(minWidth: 1020, minHeight: 680)
+        .frame(
+            minWidth: preferredSheetSize.width,
+            idealWidth: preferredSheetSize.width,
+            minHeight: preferredSheetSize.height,
+            idealHeight: preferredSheetSize.height
+        )
         .task(id: target.id) {
             await initializeDiagram()
         }
@@ -525,7 +563,11 @@ struct ERDiagramSheet: View {
     // MARK: - 交互式画布
 
     private var erdCanvas: some View {
-        GeometryReader { _ in
+        let canvasBounds = diagramBounds(for: filteredNodes)
+        let virtualW = max(1600, canvasBounds.maxX + 420)
+        let virtualH = max(1100, canvasBounds.maxY + 420)
+
+        return GeometryReader { _ in
             ZStack(alignment: .topLeading) {
                 // 空白背景点击取消选中 & 拖拽平移
                 Color.clear
@@ -551,9 +593,14 @@ struct ERDiagramSheet: View {
                             }
                     )
 
-                // 缩放与平移容器
+                // 缩放与平移容器（显式声明完整虚拟画布尺寸，防止 Canvas 连线被视口边界裁切）
                 ZStack(alignment: .topLeading) {
-                    erdEdgesLayer(nodes: filteredNodes, edges: filteredEdges, positions: positions)
+                    erdEdgesLayer(
+                        nodes: filteredNodes,
+                        edges: filteredEdges,
+                        positions: positions,
+                        canvasSize: CGSize(width: virtualW, height: virtualH)
+                    )
 
                     ForEach(filteredNodes) { node in
                         let pos = positions[node.name] ?? CGPoint(x: 60, y: 60)
@@ -561,7 +608,7 @@ struct ERDiagramSheet: View {
                         let isSelected = selectedTableName == node.name
 
                         let cardW = node.cardWidth(showColumnComments: showColumnComments)
-                        let cardH = node.cardHeight(showTableComments: showTableComments)
+                        let cardH = node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
 
                         ERDTableCardView(
                             node: node,
@@ -601,10 +648,12 @@ struct ERDiagramSheet: View {
                         )
                     }
                 }
+                .frame(width: virtualW, height: virtualH, alignment: .topLeading)
                 .scaleEffect(zoomScale, anchor: .topLeading)
                 .offset(canvasOffset)
             }
             .clipped()
+            .contentShape(Rectangle())
             .overlay {
                 ERDScrollWheelMonitor(
                     onPan: { dx, dy in
@@ -631,7 +680,8 @@ struct ERDiagramSheet: View {
     private func erdEdgesLayer(
         nodes: [ERDTableNode],
         edges: [ERDRelationEdge],
-        positions: [String: CGPoint]
+        positions: [String: CGPoint],
+        canvasSize: CGSize? = nil
     ) -> some View {
         let nodeByName = Dictionary(uniqueKeysWithValues: nodes.map { ($0.name, $0) })
         let activeHighlight = highlightedTables
@@ -651,24 +701,26 @@ struct ERDiagramSheet: View {
 
                 let fromAnchorY = fromNode.columnAnchorY(
                     columnName: edge.fromColumns.first,
-                    showTableComments: showTableComments
+                    showTableComments: showTableComments,
+                    showColumnComments: showColumnComments
                 )
                 let toAnchorY = toNode.columnAnchorY(
                     columnName: edge.toColumns.first,
-                    showTableComments: showTableComments
+                    showTableComments: showTableComments,
+                    showColumnComments: showColumnComments
                 )
 
                 let (startPt, endPt, ctrl1, ctrl2) = Self.edgeControlPoints(
                     fromPos: fromPos,
                     fromSize: CGSize(
                         width: fromNode.cardWidth(showColumnComments: showColumnComments),
-                        height: fromNode.cardHeight(showTableComments: showTableComments)
+                        height: fromNode.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
                     ),
                     fromAnchorY: fromAnchorY,
                     toPos: toPos,
                     toSize: CGSize(
                         width: toNode.cardWidth(showColumnComments: showColumnComments),
-                        height: toNode.cardHeight(showTableComments: showTableComments)
+                        height: toNode.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
                     ),
                     toAnchorY: toAnchorY
                 )
@@ -732,6 +784,7 @@ struct ERDiagramSheet: View {
                 }
             }
         }
+        .frame(width: canvasSize?.width, height: canvasSize?.height, alignment: .topLeading)
         .allowsHitTesting(false)
     }
 
@@ -793,28 +846,46 @@ struct ERDiagramSheet: View {
                 }
             }
 
-            // 手动添加关联
+            // 添加 / 编辑手动关联
             VStack(alignment: .leading, spacing: 8) {
-                Text("添加手动逻辑关联（本地持久化，不修改数据库结构）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    if let editing = editingRelationEdge {
+                        Label("正在修正\(editing.kind.displayName)：\(editing.fromTable).\(editing.fromColumns.joined(separator: ",")) → \(editing.toTable).\(editing.toColumns.joined(separator: ","))", systemImage: "pencil")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("取消编辑") {
+                            editingRelationEdge = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    } else {
+                        Text("添加手动逻辑关联（本地持久化，不修改数据库结构）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 HStack(spacing: 6) {
                     Picker("源表", selection: $draftFromTable) {
                         ForEach(tableNames, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .frame(width: 170)
+                    .frame(width: 165)
                     .onChange(of: draftFromTable) { _, newVal in
                         let cols = nodes.first(where: { $0.name == newVal })?.columns.map(\.name) ?? []
-                        draftFromColumn = cols.first ?? ""
+                        if !cols.contains(draftFromColumn) {
+                            draftFromColumn = cols.first ?? ""
+                        }
                     }
 
                     Picker("源字段", selection: $draftFromColumn) {
                         ForEach(fromCols, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .frame(width: 125)
+                    .frame(width: 120)
 
                     Image(systemName: "arrow.right")
                         .font(.caption)
@@ -824,20 +895,22 @@ struct ERDiagramSheet: View {
                         ForEach(tableNames, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .frame(width: 170)
+                    .frame(width: 165)
                     .onChange(of: draftToTable) { _, newVal in
                         let cols = nodes.first(where: { $0.name == newVal })?.columns ?? []
-                        draftToColumn = cols.first(where: \.isPrimaryKey)?.name ?? cols.first?.name ?? ""
+                        if !cols.contains(where: { $0.name == draftToColumn }) {
+                            draftToColumn = cols.first(where: \.isPrimaryKey)?.name ?? cols.first?.name ?? ""
+                        }
                     }
 
                     Picker("目标字段", selection: $draftToColumn) {
                         ForEach(toCols, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .frame(width: 115)
+                    .frame(width: 110)
 
-                    Button("添加") {
-                        addManualRelation()
+                    Button(editingRelationEdge != nil ? "保存修改" : "添加") {
+                        saveDraftRelation()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -847,6 +920,10 @@ struct ERDiagramSheet: View {
             }
             .padding(10)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(editingRelationEdge != nil ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+            )
 
             Divider()
 
@@ -883,8 +960,23 @@ struct ERDiagramSheet: View {
 
                                 Spacer()
 
+                                if edge.kind == .manualLogical || edge.kind == .inferredLogical {
+                                    Button {
+                                        beginEditingRelation(edge)
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                            .font(.caption)
+                                            .foregroundStyle(editingRelationEdge?.id == edge.id ? Color.accentColor : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("修改此关联关系")
+                                }
+
                                 if edge.kind == .manualLogical {
                                     Button {
+                                        if editingRelationEdge?.id == edge.id {
+                                            editingRelationEdge = nil
+                                        }
                                         removeManualRelation(signatureKey: edge.signatureKey)
                                     } label: {
                                         Image(systemName: "trash")
@@ -895,6 +987,9 @@ struct ERDiagramSheet: View {
                                     .help("删除此手动关联")
                                 } else if edge.kind == .inferredLogical {
                                     Button {
+                                        if editingRelationEdge?.id == edge.id {
+                                            editingRelationEdge = nil
+                                        }
                                         hideInferredRelation(signatureKey: edge.signatureKey)
                                     } label: {
                                         Image(systemName: "eye.slash")
@@ -936,17 +1031,36 @@ struct ERDiagramSheet: View {
         }
     }
 
-    private func addManualRelation() {
+    private func beginEditingRelation(_ edge: ERDRelationEdge) {
+        editingRelationEdge = edge
+        draftFromTable = edge.fromTable
+        draftFromColumn = edge.fromColumns.first ?? ""
+        draftToTable = edge.toTable
+        draftToColumn = edge.toColumns.first ?? ""
+    }
+
+    private func saveDraftRelation() {
         let rel = ERDManualRelation(
             fromTable: draftFromTable,
             fromColumn: draftFromColumn,
             toTable: draftToTable,
             toColumn: draftToColumn
         )
+        if let editing = editingRelationEdge {
+            if editing.kind == .inferredLogical {
+                // 修正智能推断：隐藏原推断并用修正后的手动关联替代
+                if editing.signatureKey != rel.signatureKey {
+                    hiddenInferredSignatures.insert(editing.signatureKey)
+                }
+            } else if editing.kind == .manualLogical {
+                manualRelations.removeAll { $0.signatureKey == editing.signatureKey }
+            }
+            editingRelationEdge = nil
+        }
         if !manualRelations.contains(where: { $0.signatureKey == rel.signatureKey }) {
             manualRelations.append(rel)
-            persistCustomRelations()
         }
+        persistCustomRelations()
     }
 
     private func removeManualRelation(signatureKey: String) {
@@ -1410,7 +1524,7 @@ struct ERDiagramSheet: View {
                 for node in loadedNodes {
                     if let oldPos = previousPositions[node.name] {
                         nextPositions[node.name] = oldPos
-                        maxY = max(maxY, oldPos.y + node.cardHeight(showTableComments: showTableComments))
+                        maxY = max(maxY, oldPos.y + node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments))
                     }
                 }
                 let newlyAdded = loadedNodes.filter { nextPositions[$0.name] == nil }
@@ -1439,6 +1553,7 @@ struct ERDiagramSheet: View {
 
     // MARK: - 布局与连线几何
 
+    /// 分层有向图自动布局（类似 Dagre/Sugiyama：按连通分量分组，子表在左 → 主表在右分层，重心法减少连线交叉，层内垂直居中）
     private static func computeInitialLayout(
         nodes: [ERDTableNode],
         edges: [ERDRelationEdge],
@@ -1446,27 +1561,187 @@ struct ERDiagramSheet: View {
         showColumnComments: Bool
     ) -> [String: CGPoint] {
         guard !nodes.isEmpty else { return [:] }
-        let colsPerRow = max(2, min(5, Int(ceil(sqrt(Double(nodes.count))))))
-        let hGap: CGFloat = 76
-        let vGap: CGFloat = 56
-        let margin: CGFloat = 40
+
+        let nodeByName = Dictionary(uniqueKeysWithValues: nodes.map { ($0.name, $0) })
+        let validNames = Set(nodes.map(\.name))
+
+        // 构建有向邻接表 (from -> to) 与无向邻接表（跳过自环）
+        var outgoing: [String: [String]] = [:]
+        var incoming: [String: [String]] = [:]
+        var undirected: [String: Set<String>] = [:]
+        for edge in edges {
+            guard validNames.contains(edge.fromTable),
+                  validNames.contains(edge.toTable),
+                  edge.fromTable != edge.toTable
+            else { continue }
+            if !(outgoing[edge.fromTable]?.contains(edge.toTable) ?? false) {
+                outgoing[edge.fromTable, default: []].append(edge.toTable)
+                incoming[edge.toTable, default: []].append(edge.fromTable)
+            }
+            undirected[edge.fromTable, default: []].insert(edge.toTable)
+            undirected[edge.toTable, default: []].insert(edge.fromTable)
+        }
+
+        // 1. 拆分连通分量与孤立表
+        var visited = Set<String>()
+        var connectedComponents: [[String]] = []
+        var isolatedNodes: [ERDTableNode] = []
+
+        for node in nodes {
+            guard !visited.contains(node.name) else { continue }
+            if (undirected[node.name] ?? []).isEmpty {
+                visited.insert(node.name)
+                isolatedNodes.append(node)
+                continue
+            }
+            var comp: [String] = []
+            var queue: [String] = [node.name]
+            visited.insert(node.name)
+            var head = 0
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                comp.append(cur)
+                for nb in (undirected[cur] ?? []).sorted() where !visited.contains(nb) {
+                    visited.insert(nb)
+                    queue.append(nb)
+                }
+            }
+            connectedComponents.append(comp)
+        }
+
+        // 大的连通分量排前面
+        connectedComponents.sort { a, b in
+            if a.count != b.count { return a.count > b.count }
+            return (a.first ?? "") < (b.first ?? "")
+        }
+
+        let margin: CGFloat = 48
+        let layerHGap: CGFloat = 116
+        let nodeVGap: CGFloat = 44
+        let componentVGap: CGFloat = 76
 
         var result: [String: CGPoint] = [:]
-        var currentY = margin
-        var idx = 0
-        while idx < nodes.count {
-            let rowEnd = min(idx + colsPerRow, nodes.count)
-            let rowSlice = nodes[idx..<rowEnd]
-            var currentX = margin
-            var maxRowH: CGFloat = 0
-            for node in rowSlice {
-                result[node.name] = CGPoint(x: currentX, y: currentY)
-                currentX += node.cardWidth(showColumnComments: showColumnComments) + hGap
-                maxRowH = max(maxRowH, node.cardHeight(showTableComments: showTableComments))
+        var globalY = margin
+
+        // 2. 为每个连通分量执行 DAG 最长路径分层 + 重心法排序
+        for comp in connectedComponents {
+            let compSet = Set(comp)
+            var layerOf: [String: Int] = Dictionary(uniqueKeysWithValues: comp.map { ($0, 0) })
+
+            // 松弛迭代求最长路径层级（限制最大轮次防止环路死循环）
+            let maxIters = min(comp.count, 16)
+            for _ in 0..<maxIters {
+                var changed = false
+                for u in comp {
+                    let lu = layerOf[u] ?? 0
+                    for v in outgoing[u] ?? [] where compSet.contains(v) {
+                        let targetLayer = min(lu + 1, comp.count - 1)
+                        if (layerOf[v] ?? 0) < targetLayer {
+                            layerOf[v] = targetLayer
+                            changed = true
+                        }
+                    }
+                }
+                if !changed { break }
             }
-            currentY += maxRowH + vGap
-            idx = rowEnd
+
+            let maxLayer = layerOf.values.max() ?? 0
+            var layers: [[String]] = Array(repeating: [], count: maxLayer + 1)
+            for name in comp {
+                layers[layerOf[name] ?? 0].append(name)
+            }
+            for i in layers.indices {
+                layers[i].sort { a, b in
+                    let da = (undirected[a]?.count ?? 0)
+                    let db = (undirected[b]?.count ?? 0)
+                    if da != db { return da > db }
+                    return a.localizedStandardCompare(b) == .orderedAscending
+                }
+            }
+
+            // 双向重心法减少连线交叉（2 轮）
+            if layers.count > 1 {
+                for _ in 0..<2 {
+                    // 从左到右
+                    for l in 1..<layers.count {
+                        let prevPos = Dictionary(uniqueKeysWithValues: layers[l - 1].enumerated().map { ($0.element, Double($0.offset)) })
+                        layers[l].sort { a, b in
+                            let aNeighbors = (incoming[a] ?? []).compactMap { prevPos[$0] }
+                            let bNeighbors = (incoming[b] ?? []).compactMap { prevPos[$0] }
+                            let aAvg = aNeighbors.isEmpty ? Double.greatestFiniteMagnitude : aNeighbors.reduce(0, +) / Double(aNeighbors.count)
+                            let bAvg = bNeighbors.isEmpty ? Double.greatestFiniteMagnitude : bNeighbors.reduce(0, +) / Double(bNeighbors.count)
+                            if aAvg != bAvg { return aAvg < bAvg }
+                            return a < b
+                        }
+                    }
+                    // 从右到左
+                    for l in stride(from: layers.count - 2, through: 0, by: -1) {
+                        let nextPos = Dictionary(uniqueKeysWithValues: layers[l + 1].enumerated().map { ($0.element, Double($0.offset)) })
+                        layers[l].sort { a, b in
+                            let aNeighbors = (outgoing[a] ?? []).compactMap { nextPos[$0] }
+                            let bNeighbors = (outgoing[b] ?? []).compactMap { nextPos[$0] }
+                            let aAvg = aNeighbors.isEmpty ? Double.greatestFiniteMagnitude : aNeighbors.reduce(0, +) / Double(aNeighbors.count)
+                            let bAvg = bNeighbors.isEmpty ? Double.greatestFiniteMagnitude : bNeighbors.reduce(0, +) / Double(bNeighbors.count)
+                            if aAvg != bAvg { return aAvg < bAvg }
+                            return a < b
+                        }
+                    }
+                }
+            }
+
+            // 计算每层的总高度和最大宽度，并垂直居中对齐较矮的层
+            var layerHeights: [CGFloat] = []
+            var layerWidths: [CGFloat] = []
+            for layer in layers {
+                var h: CGFloat = 0
+                var maxW: CGFloat = 0
+                for (i, name) in layer.enumerated() {
+                    guard let node = nodeByName[name] else { continue }
+                    if i > 0 { h += nodeVGap }
+                    h += node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
+                    maxW = max(maxW, node.cardWidth(showColumnComments: showColumnComments))
+                }
+                layerHeights.append(h)
+                layerWidths.append(maxW)
+            }
+            let compMaxH = layerHeights.max() ?? 0
+
+            var currentX = margin
+            for (lIdx, layer) in layers.enumerated() {
+                let topPad = max(0, (compMaxH - layerHeights[lIdx]) / 2)
+                var currentY = globalY + topPad
+                for name in layer {
+                    guard let node = nodeByName[name] else { continue }
+                    result[name] = CGPoint(x: currentX, y: currentY)
+                    currentY += node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments) + nodeVGap
+                }
+                currentX += layerWidths[lIdx] + layerHGap
+            }
+
+            globalY += compMaxH + componentVGap
         }
+
+        // 3. 孤立表整齐排布在最下方
+        if !isolatedNodes.isEmpty {
+            let colsPerRow = max(2, min(4, Int(ceil(sqrt(Double(isolatedNodes.count))))))
+            let hGap: CGFloat = 64
+            let vGap: CGFloat = 44
+            var idx = 0
+            while idx < isolatedNodes.count {
+                let rowEnd = min(idx + colsPerRow, isolatedNodes.count)
+                var currentX = margin
+                var maxRowH: CGFloat = 0
+                for node in isolatedNodes[idx..<rowEnd] {
+                    result[node.name] = CGPoint(x: currentX, y: globalY)
+                    currentX += node.cardWidth(showColumnComments: showColumnComments) + hGap
+                    maxRowH = max(maxRowH, node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments))
+                }
+                globalY += maxRowH + vGap
+                idx = rowEnd
+            }
+        }
+
         return result
     }
 
@@ -1543,7 +1818,7 @@ struct ERDiagramSheet: View {
             minX = min(minX, p.x)
             minY = min(minY, p.y)
             maxX = max(maxX, p.x + node.cardWidth(showColumnComments: showColumnComments))
-            maxY = max(maxY, p.y + node.cardHeight(showTableComments: showTableComments))
+            maxY = max(maxY, p.y + node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments))
         }
         if minX == .greatestFiniteMagnitude {
             return CGRect(x: 0, y: 0, width: 800, height: 600)
@@ -1568,11 +1843,16 @@ struct ERDiagramSheet: View {
 
         let snapshotView = ZStack(alignment: .topLeading) {
             Color(nsColor: .windowBackgroundColor)
-            erdEdgesLayer(nodes: activeNodes, edges: activeEdges, positions: shiftedPositions)
+            erdEdgesLayer(
+                nodes: activeNodes,
+                edges: activeEdges,
+                positions: shiftedPositions,
+                canvasSize: bounds.size
+            )
             ForEach(activeNodes) { node in
                 let p = shiftedPositions[node.name] ?? .zero
                 let w = node.cardWidth(showColumnComments: showColumnComments)
-                let h = node.cardHeight(showTableComments: showTableComments)
+                let h = node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
                 ERDTableCardView(
                     node: node,
                     inferredFKColumns: inferredColumnsByTable[node.name] ?? [],
@@ -1697,15 +1977,15 @@ struct ERDiagramSheet: View {
                 fromPos: fromPos,
                 fromSize: CGSize(
                     width: fromNode.cardWidth(showColumnComments: showColumnComments),
-                    height: fromNode.cardHeight(showTableComments: showTableComments)
+                    height: fromNode.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
                 ),
-                fromAnchorY: fromNode.columnAnchorY(columnName: edge.fromColumns.first, showTableComments: showTableComments),
+                fromAnchorY: fromNode.columnAnchorY(columnName: edge.fromColumns.first, showTableComments: showTableComments, showColumnComments: showColumnComments),
                 toPos: toPos,
                 toSize: CGSize(
                     width: toNode.cardWidth(showColumnComments: showColumnComments),
-                    height: toNode.cardHeight(showTableComments: showTableComments)
+                    height: toNode.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
                 ),
-                toAnchorY: toNode.columnAnchorY(columnName: edge.toColumns.first, showTableComments: showTableComments)
+                toAnchorY: toNode.columnAnchorY(columnName: edge.toColumns.first, showTableComments: showTableComments, showColumnComments: showColumnComments)
             )
             let strokeHex: String
             let dashAttr: String
@@ -1734,7 +2014,7 @@ struct ERDiagramSheet: View {
             let x = rawPos.x - bounds.minX
             let y = rawPos.y - bounds.minY
             let w = node.cardWidth(showColumnComments: showColumnComments)
-            let h = node.cardHeight(showTableComments: showTableComments)
+            let h = node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
             let fkSet = node.fkColumnNames
             let tblComment = showTableComments ? node.trimmedComment : nil
             let headerTotalH: CGFloat = tblComment != nil ? 52 : 32
@@ -1748,7 +2028,7 @@ struct ERDiagramSheet: View {
                 svg.append("<text x=\"12\" y=\"41\" font-size=\"10\" fill=\"#6b7280\">\(escapeXML(String(tblComment.prefix(38))))</text>")
             }
 
-            var rowY: CGFloat = headerTotalH + 18
+            var rowY: CGFloat = headerTotalH + 15
             for col in node.columns.prefix(18) {
                 let badge = col.isPrimaryKey ? "PK " : (fkSet.contains(col.name.lowercased()) ? "FK " : "")
                 let badgeColor = col.isPrimaryKey ? "#d97706" : "#2563eb"
@@ -1756,10 +2036,14 @@ struct ERDiagramSheet: View {
                     svg.append(String(format: "<text x=\"10\" y=\"%.1f\" font-size=\"9.5\" font-weight=\"700\" fill=\"%@\">%@</text>", rowY, badgeColor, badge))
                 }
                 svg.append(String(format: "<text x=\"32\" y=\"%.1f\" font-size=\"11\" fill=\"#111827\">%@</text>", rowY, escapeXML(col.name)))
-                let colComment = showColumnComments ? (col.comment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-                let rightText = colComment.isEmpty ? col.dataType : "\(col.dataType) · \(String(colComment.prefix(16)))"
-                svg.append(String(format: "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10\" text-anchor=\"end\" fill=\"#6b7280\">%@</text>", w - 10, rowY, escapeXML(rightText)))
-                rowY += 21
+                svg.append(String(format: "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10\" text-anchor=\"end\" fill=\"#6b7280\">%@</text>", w - 10, rowY, escapeXML(col.dataType)))
+                let colComment = showColumnComments ? (node.trimmedColumnComment(col) ?? "") : ""
+                if !colComment.isEmpty {
+                    svg.append(String(format: "<text x=\"32\" y=\"%.1f\" font-size=\"9.5\" fill=\"#9ca3af\">%@</text>", rowY + 13, escapeXML(String(colComment.prefix(36)))))
+                    rowY += 35
+                } else {
+                    rowY += 22
+                }
             }
             if node.columns.count > 18 {
                 svg.append(String(format: "<text x=\"12\" y=\"%.1f\" font-size=\"10\" fill=\"#9ca3af\">… 另有 %d 列</text>", rowY, node.columns.count - 18))
@@ -1887,7 +2171,7 @@ private struct ERDTableCardView: View {
     var body: some View {
         let fkSet = node.fkColumnNames
         let cardW = node.cardWidth(showColumnComments: showColumnComments)
-        let cardH = node.cardHeight(showTableComments: showTableComments)
+        let cardH = node.cardHeight(showTableComments: showTableComments, showColumnComments: showColumnComments)
         let tableComment = showTableComments ? node.trimmedComment : nil
 
         VStack(alignment: .leading, spacing: 0) {
@@ -1936,55 +2220,61 @@ private struct ERDTableCardView: View {
                     let isFK = fkSet.contains(colLower)
                     let isManualFK = manualFKColumns.contains(colLower)
                     let isInferredFK = inferredFKColumns.contains(colLower)
-                    let colComment = showColumnComments ? (col.comment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-                    HStack(spacing: 5) {
-                        Group {
-                            if col.isPrimaryKey {
-                                Text("PK")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.orange)
-                            } else if isFK {
-                                Text("FK")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.blue)
-                            } else if isManualFK {
-                                Text("REL")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(.purple)
-                            } else if isInferredFK {
-                                Text("LFK")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(.teal)
-                            } else {
-                                Text("")
+                    let colComment = showColumnComments ? node.trimmedColumnComment(col) : nil
+                    let rowH = node.rowHeight(for: col, showColumnComments: showColumnComments)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Group {
+                                if col.isPrimaryKey {
+                                    Text("PK")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.orange)
+                                } else if isFK {
+                                    Text("FK")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.blue)
+                                } else if isManualFK {
+                                    Text("REL")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(.purple)
+                                } else if isInferredFK {
+                                    Text("LFK")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(.teal)
+                                } else {
+                                    Text("")
+                                }
                             }
+                            .frame(width: 22, alignment: .leading)
+
+                            Text(col.name)
+                                .font(.system(size: 11, weight: col.isPrimaryKey ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            Text(col.dataType)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .frame(width: 22, alignment: .leading)
+                        .frame(height: 20)
 
-                        Text(col.name)
-                            .font(.system(size: 11, weight: col.isPrimaryKey ? .semibold : .regular))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        Text(col.dataType)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        if !colComment.isEmpty {
+                        if let colComment {
                             Text(colComment)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                                .frame(maxWidth: 96, alignment: .trailing)
+                                .padding(.leading, 27)
+                                .frame(height: 13, alignment: .leading)
                                 .help(colComment)
                         }
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 21)
+                    .frame(height: rowH, alignment: .center)
                 }
                 if node.columns.count > 18 {
                     Text("… 另有 \(node.columns.count - 18) 列")

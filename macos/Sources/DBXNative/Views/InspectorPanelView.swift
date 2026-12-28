@@ -15,6 +15,8 @@ struct InspectorPanelView: View {
     @Bindable var appState: AppState
     let resultDisplayBridge: ResultDisplayBridge
     @State private var inspectorTab: InspectorTab = .rowDetail
+    @State private var expandedJSONKeys: Set<String> = []
+    @State private var expandedHexKeys: Set<String> = []
 
     var body: some View {
         inspectorView
@@ -105,22 +107,55 @@ struct InspectorPanelView: View {
                                     .padding(.vertical, 2)
                                     .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                                 } else if let jsonNodes = SmartValueInspector.parseJSONTree(val) {
-                                    DisclosureGroup {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            ForEach(jsonNodes) { node in
-                                                JSONTreeRowView(node: node, depth: 0) { copiedText, label in
-                                                    NSPasteboard.general.clearContents()
-                                                    NSPasteboard.general.setString(copiedText, forType: .string)
-                                                    appState.statusMessage = "已复制\(label)"
+                                    let expandKey = "\(srcRow)::\(idx)::\(colName)"
+                                    let isExpanded = expandedJSONKeys.contains(expandKey)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.15)) {
+                                                if isExpanded {
+                                                    expandedJSONKeys.remove(expandKey)
+                                                } else {
+                                                    expandedJSONKeys.insert(expandKey)
                                                 }
                                             }
-                                        }
-                                        .padding(.top, 4)
-                                    } label: {
-                                        Label("JSON 树形预览 (\(jsonNodes.count) 项)", systemImage: "curlybraces")
-                                            .font(.caption)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .frame(width: 10)
+                                                Image(systemName: "curlybraces")
+                                                    .font(.caption2)
+                                                Text("JSON 树形预览 (\(jsonNodes.count) 项)")
+                                                    .font(.caption.weight(.medium))
+                                                Spacer(minLength: 0)
+                                            }
                                             .foregroundStyle(.purple)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if isExpanded {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                ForEach(jsonNodes) { node in
+                                                    JSONTreeRowView(node: node, depth: 0) { copiedText, label in
+                                                        NSPasteboard.general.clearContents()
+                                                        NSPasteboard.general.setString(copiedText, forType: .string)
+                                                        appState.statusMessage = "已复制\(label)"
+                                                    }
+                                                }
+                                            }
+                                            .padding(6)
+                                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5)
+                                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                                            )
+                                        }
                                     }
+                                    .padding(.top, 2)
                                 } else if let bin = SmartValueInspector.decodeBinaryPayload(val, columnType: colType) {
                                     if bin.isImage, let nsImage = NSImage(data: bin.data) {
                                         VStack(alignment: .leading, spacing: 4) {
@@ -139,19 +174,45 @@ struct InspectorPanelView: View {
                                         }
                                         .padding(.top, 2)
                                     } else {
-                                        DisclosureGroup {
-                                            Text(SmartValueInspector.formatHexDump(bin.data, maxBytes: 512))
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .textSelection(.enabled)
-                                                .padding(.top, 4)
-                                        } label: {
-                                            Label(
-                                                "Hex 预览 · \(bin.detectedFormat) (\(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file)))",
-                                                systemImage: "memorychip"
-                                            )
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        let hexKey = "\(srcRow)::\(idx)::\(colName)"
+                                        let isHexExpanded = expandedHexKeys.contains(hexKey)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Button {
+                                                withAnimation(.easeInOut(duration: 0.15)) {
+                                                    if isHexExpanded {
+                                                        expandedHexKeys.remove(hexKey)
+                                                    } else {
+                                                        expandedHexKeys.insert(hexKey)
+                                                    }
+                                                }
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: isHexExpanded ? "chevron.down" : "chevron.right")
+                                                        .font(.system(size: 9, weight: .semibold))
+                                                        .frame(width: 10)
+                                                    Image(systemName: "memorychip")
+                                                        .font(.caption2)
+                                                    Text("Hex 预览 · \(bin.detectedFormat) (\(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file)))")
+                                                        .font(.caption)
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 3)
+                                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            if isHexExpanded {
+                                                Text(SmartValueInspector.formatHexDump(bin.data, maxBytes: 512))
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .textSelection(.enabled)
+                                                    .padding(6)
+                                                    .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
+                                            }
                                         }
+                                        .padding(.top, 2)
                                     }
                                 }
                             } else {
