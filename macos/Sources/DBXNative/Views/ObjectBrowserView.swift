@@ -7,6 +7,7 @@ struct ObjectBrowserView: View {
     @State private var sortOrder: [KeyPathComparator<DatabaseObjectItem>] = [
         KeyPathComparator(\.name, order: .forward)
     ]
+    @State private var selectedObjectIDs: Set<DatabaseObjectItem.ID> = []
 
     private var filteredObjects: [DatabaseObjectItem] {
         let base = appState.currentBrowserObjects
@@ -17,6 +18,14 @@ struct ObjectBrowserView: View {
                 || $0.kind.displayName.contains(query)
         }
         return matched.sorted(using: sortOrder)
+    }
+
+    private var selectedItems: [DatabaseObjectItem] {
+        filteredObjects.filter { selectedObjectIDs.contains($0.id) }
+    }
+
+    private var selectedTables: [DatabaseObjectItem] {
+        selectedItems.filter { $0.kind == .table }
     }
 
     var body: some View {
@@ -36,7 +45,7 @@ struct ObjectBrowserView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Table(filteredObjects, selection: $appState.selectedObjectID, sortOrder: $sortOrder) {
+                Table(filteredObjects, selection: $selectedObjectIDs, sortOrder: $sortOrder) {
                     TableColumn("名称", value: \.name) { item in
                         HStack(spacing: 7) {
                             Image(systemName: item.kind.systemImage)
@@ -96,8 +105,69 @@ struct ObjectBrowserView: View {
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: true))
                 .contextMenu(forSelectionType: DatabaseObjectItem.ID.self) { ids in
-                    if let id = ids.first,
-                       let item = filteredObjects.first(where: { $0.id == id }) {
+                    let targetItems = filteredObjects.filter { ids.contains($0.id) }
+                    let targetTables = targetItems.filter { $0.kind == .table }
+
+                    if targetItems.count > 1 {
+                        if !targetTables.isEmpty,
+                           let connID = appState.selectedProfileID,
+                           let db = appState.selectedDatabase {
+                            Button("生成 ER 关系图（已选 \(targetTables.count) 张表）") {
+                                appState.erDiagramTarget = ERDiagramTarget(
+                                    connectionID: connID,
+                                    database: db,
+                                    schema: appState.selectedSchema,
+                                    selectedTables: targetTables.map(\.name)
+                                )
+                            }
+                            Divider()
+                        }
+
+                        Button("复制名称（\(targetItems.count) 项）") {
+                            copyToClipboard(targetItems.map(\.name).joined(separator: "\n"))
+                        }
+
+                        if let connID = appState.selectedProfileID,
+                           let db = appState.selectedDatabase {
+                            let schema = appState.selectedSchema
+                            Divider()
+                            if targetItems.allSatisfy({ $0.kind == .table }) {
+                                Button("清空表 (DELETE)（\(targetTables.count) 张）", role: .destructive) {
+                                    appState.requestBatchClearTables(
+                                        connectionID: connID,
+                                        database: db,
+                                        schema: schema,
+                                        tableNames: targetTables.map(\.name)
+                                    )
+                                }
+                                Button("截断表 (TRUNCATE)（\(targetTables.count) 张）", role: .destructive) {
+                                    appState.requestBatchTruncateTables(
+                                        connectionID: connID,
+                                        database: db,
+                                        schema: schema,
+                                        tableNames: targetTables.map(\.name)
+                                    )
+                                }
+                                Button("删除表 (DROP)（\(targetTables.count) 张）", role: .destructive) {
+                                    appState.requestBatchDropTables(
+                                        connectionID: connID,
+                                        database: db,
+                                        schema: schema,
+                                        tableNames: targetTables.map(\.name)
+                                    )
+                                }
+                            } else {
+                                Button("删除选中对象 (DROP)（\(targetItems.count) 项）", role: .destructive) {
+                                    appState.requestBatchDropObjects(
+                                        connectionID: connID,
+                                        database: db,
+                                        schema: schema,
+                                        objects: targetItems
+                                    )
+                                }
+                            }
+                        }
+                    } else if let item = targetItems.first {
                         if item.kind == .table || item.kind == .view {
                             Button("打开数据") {
                                 openObject(item)
@@ -115,6 +185,14 @@ struct ObjectBrowserView: View {
                                         tableName: item.name
                                     )
                                 }
+                            }
+                            Button("生成 ER 关系图") {
+                                appState.erDiagramTarget = ERDiagramTarget(
+                                    connectionID: conn.id,
+                                    database: db,
+                                    schema: appState.selectedSchema,
+                                    selectedTables: [item.name]
+                                )
                             }
                         }
                         Button("查看 DDL 定义") {
@@ -188,6 +266,18 @@ struct ObjectBrowserView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: selectedObjectIDs) { _, newIDs in
+            appState.selectedObjectID = newIDs.count == 1 ? newIDs.first : nil
+        }
+        .onChange(of: appState.selectedDatabase) { _, _ in
+            selectedObjectIDs.removeAll()
+        }
+        .onChange(of: appState.selectedSchema) { _, _ in
+            selectedObjectIDs.removeAll()
+        }
+        .onChange(of: appState.objectBrowserFilter) { _, _ in
+            selectedObjectIDs.removeAll()
+        }
     }
 
     private var toolbarBar: some View {
@@ -236,11 +326,34 @@ struct ObjectBrowserView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .font(barFont)
+
+                if !selectedTables.isEmpty {
+                    Button {
+                        appState.erDiagramTarget = ERDiagramTarget(
+                            connectionID: conn.id,
+                            database: db,
+                            schema: appState.selectedSchema,
+                            selectedTables: selectedTables.map(\.name)
+                        )
+                    } label: {
+                        Label("ER 图 (\(selectedTables.count))", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .help("仅基于选中的 \(selectedTables.count) 张表生成 ER 关系图")
+                }
             }
 
-            Text("\(appState.objectBrowserFilter.title) \(filteredObjects.count)")
-                .font(.system(size: 11.5).monospacedDigit())
-                .foregroundStyle(.secondary)
+            if selectedItems.count > 1 {
+                Text("已选 \(selectedItems.count) / \(filteredObjects.count)")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(Color.accentColor)
+            } else {
+                Text("\(appState.objectBrowserFilter.title) \(filteredObjects.count)")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
 
             Button {
                 if let connID = appState.selectedProfileID, let db = appState.selectedDatabase {
@@ -262,17 +375,16 @@ struct ObjectBrowserView: View {
             .help("刷新对象列表")
 
             Button {
-                if let id = appState.selectedObjectID,
-                   let item = filteredObjects.first(where: { $0.id == id }) {
-                    copyToClipboard(item.name)
+                if !selectedItems.isEmpty {
+                    copyToClipboard(selectedItems.map(\.name).joined(separator: "\n"))
                 }
             } label: {
-                Label("复制名称", systemImage: "doc.on.doc")
+                Label(selectedItems.count > 1 ? "复制名称 (\(selectedItems.count))" : "复制名称", systemImage: "doc.on.doc")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .font(barFont)
-            .disabled(appState.selectedObjectID == nil)
+            .disabled(selectedItems.isEmpty)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

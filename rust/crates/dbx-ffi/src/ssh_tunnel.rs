@@ -378,7 +378,9 @@ async fn try_authenticate_ssh_agent(
         .ok()
         .flatten()
         .flatten();
-    for identity in identities {
+    // 限制 Agent 尝试的密钥数量，避免触发 OpenSSH 默认 MaxAuthTries=6 导致后续密码认证被服务端直接断开
+    const MAX_SSH_AGENT_IDENTITIES: usize = 4;
+    for identity in identities.into_iter().take(MAX_SSH_AGENT_IDENTITIES) {
         let key = identity.public_key().into_owned();
         if let Ok(res) = session
             .authenticate_publickey_with(username, key, best_hash, &mut agent)

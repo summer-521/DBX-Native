@@ -1225,7 +1225,11 @@ impl DbxNativeEngine {
         let entry = self.get_entry(connection_id).await?;
         let row_limit = max_rows.map(|v| v as usize);
 
-        let result = match &entry.pool {
+        // Offload driver execution onto a Tokio task (2 MB+ worker stack) instead
+        // of polling deep async state machines / sqlparser directly on Swift's
+        // cooperative thread pool (~512 KB stack) via async_compat::Compat.
+        tokio::spawn(async move {
+            let result = match &entry.pool {
             ActivePool::MySql(p) => {
                 let effective_db = database
                     .as_deref()
@@ -1411,16 +1415,21 @@ impl DbxNativeEngine {
             }
         };
 
-        let (rows_json, byte_truncated) =
-            convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
-        Ok(NativeQueryResult {
-            columns: result.columns,
-            column_types: result.column_types,
-            rows_json,
-            affected_rows: result.affected_rows,
-            execution_time_ms: result.execution_time_ms as u64,
-            truncated: result.truncated || byte_truncated,
+            let (rows_json, byte_truncated) =
+                convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
+            Ok(NativeQueryResult {
+                columns: result.columns,
+                column_types: result.column_types,
+                rows_json,
+                affected_rows: result.affected_rows,
+                execution_time_ms: result.execution_time_ms as u64,
+                truncated: result.truncated || byte_truncated,
+            })
         })
+        .await
+        .map_err(|e| DbxError::Query {
+            message: format!("SQL execution task failed: {e}"),
+        })?
     }
     async fn close_tx_sessions_for_connection(&self, connection_id: &str) {
         let removed: Vec<Arc<TxSessionEntry>> = {
@@ -2890,99 +2899,121 @@ impl DbxNativeEngine {
             });
 
         let row_limit = max_rows.map(|v| v as usize);
-        let mut conn_guard = tx_entry.conn.lock().await;
-        if let Ok(mut cancel_slot) = tx_entry.active_cancel.lock() {
-            *cancel_slot = Some(token.clone());
-        }
-        let tx_cancel_cleanup = CleanupGuard::new(Arc::clone(&tx_entry), |entry| {
-            if let Ok(mut cancel_slot) = entry.active_cancel.lock() {
-                *cancel_slot = None;
+        let spawned_tx_entry = Arc::clone(&tx_entry);
+        let spawned_token = token.clone();
+        let (exec_result, should_remove_session) = tokio::spawn(async move {
+            let mut conn_guard = spawned_tx_entry.conn.lock().await;
+            if let Ok(mut cancel_slot) = spawned_tx_entry.active_cancel.lock() {
+                *cancel_slot = Some(spawned_token.clone());
             }
-        });
-
-        let Some(pinned) = conn_guard.as_mut() else {
-            drop(tx_cancel_cleanup);
-            return Err(DbxError::Query {
-                message: "当前标签页的手动事务会话已关闭，请重新开启手动事务。".into(),
+            let tx_cancel_cleanup = CleanupGuard::new(Arc::clone(&spawned_tx_entry), |entry| {
+                if let Ok(mut cancel_slot) = entry.active_cancel.lock() {
+                    *cancel_slot = None;
+                }
             });
-        };
 
-        let exec_result = match pinned {
-            PinnedTxConn::MySql(conn) => {
-                let query_res = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => None,
-                    res = mysql_driver::execute_query_on_conn_with_limits(
-                        conn,
-                        &sql,
-                        false,
-                        row_limit,
-                        Some(DEFAULT_MAX_RESULT_BYTES),
-                        &[],
-                        mysql_driver::MySqlQueryDialect::default(),
-                        None,
-                    ) => Some(res),
-                };
+            let Some(pinned) = conn_guard.as_mut() else {
+                drop(tx_cancel_cleanup);
+                return (
+                    Err(DbxError::Query {
+                        message: "当前标签页的手动事务会话已关闭，请重新开启手动事务。".into(),
+                    }),
+                    false,
+                );
+            };
 
-                match query_res {
-                    Some(Ok(res)) => Ok(res.result),
-                    Some(Err(e)) => Err(DbxError::Query { message: e }),
-                    None => {
-                        let kill_opts = conn.opts().clone();
-                        let kill_conn_id = conn.id();
-                        let taken = conn_guard.take();
-                        drop(conn_guard);
-                        self.tx_sessions.write().await.remove(&session_id);
-                        let _ = mysql_driver::kill_query_with_opts(
-                            kill_opts,
-                            kill_conn_id,
-                            Duration::from_secs(5),
-                        )
-                        .await;
-                        if let Some(PinnedTxConn::MySql(c)) = taken {
-                            let _ = tokio::time::timeout(Duration::from_secs(3), c.disconnect()).await;
+            let outcome = match pinned {
+                PinnedTxConn::MySql(conn) => {
+                    let query_res = tokio::select! {
+                        biased;
+                        _ = spawned_token.cancelled() => None,
+                        res = mysql_driver::execute_query_on_conn_with_limits(
+                            conn,
+                            &sql,
+                            false,
+                            row_limit,
+                            Some(DEFAULT_MAX_RESULT_BYTES),
+                            &[],
+                            mysql_driver::MySqlQueryDialect::default(),
+                            None,
+                        ) => Some(res),
+                    };
+
+                    match query_res {
+                        Some(Ok(res)) => (Ok(res.result), false),
+                        Some(Err(e)) => (Err(DbxError::Query { message: e }), false),
+                        None => {
+                            let kill_opts = conn.opts().clone();
+                            let kill_conn_id = conn.id();
+                            let taken = conn_guard.take();
+                            drop(conn_guard);
+                            let _ = mysql_driver::kill_query_with_opts(
+                                kill_opts,
+                                kill_conn_id,
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                            if let Some(PinnedTxConn::MySql(c)) = taken {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(3), c.disconnect())
+                                        .await;
+                            }
+                            (
+                                Err(DbxError::Query {
+                                    message: execution::QUERY_CANCELED.to_string(),
+                                }),
+                                true,
+                            )
                         }
-                        Err(DbxError::Query {
-                            message: execution::QUERY_CANCELED.to_string(),
-                        })
                     }
                 }
-            }
-            PinnedTxConn::PostgreSql {
-                client,
-                cancel_context,
-            } => {
-                let limit = row_limit.unwrap_or(10_000);
-                let pg_cancel = client.cancel_token();
-                let cancel_ctx = cancel_context.clone();
-                let query_res = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        pg_driver::cancel_postgres_query(pg_cancel, cancel_ctx.as_ref(), Duration::from_secs(5)).await;
-                        None
-                    }
-                    res = pg_driver::execute_query_on_client_unnamed(client, &sql, limit) => Some(res),
-                };
-
-                match query_res {
-                    Some(Ok(res)) => Ok(res),
-                    Some(Err(e)) => Err(DbxError::Query { message: e }),
-                    None => {
-                        let taken = conn_guard.take();
-                        drop(conn_guard);
-                        self.tx_sessions.write().await.remove(&session_id);
-                        if let Some(PinnedTxConn::PostgreSql { client, .. }) = taken {
-                            let _ = deadpool_postgres::Object::take(client);
+                PinnedTxConn::PostgreSql {
+                    client,
+                    cancel_context,
+                } => {
+                    let limit = row_limit.unwrap_or(10_000);
+                    let pg_cancel = client.cancel_token();
+                    let cancel_ctx = cancel_context.clone();
+                    let query_res = tokio::select! {
+                        biased;
+                        _ = spawned_token.cancelled() => {
+                            pg_driver::cancel_postgres_query(pg_cancel, cancel_ctx.as_ref(), Duration::from_secs(5)).await;
+                            None
                         }
-                        Err(DbxError::Query {
-                            message: execution::QUERY_CANCELED.to_string(),
-                        })
+                        res = pg_driver::execute_query_on_client_unnamed(client, &sql, limit) => Some(res),
+                    };
+
+                    match query_res {
+                        Some(Ok(res)) => (Ok(res), false),
+                        Some(Err(e)) => (Err(DbxError::Query { message: e }), false),
+                        None => {
+                            let taken = conn_guard.take();
+                            drop(conn_guard);
+                            if let Some(PinnedTxConn::PostgreSql { client, .. }) = taken {
+                                let _ = deadpool_postgres::Object::take(client);
+                            }
+                            (
+                                Err(DbxError::Query {
+                                    message: execution::QUERY_CANCELED.to_string(),
+                                }),
+                                true,
+                            )
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        drop(tx_cancel_cleanup);
+            drop(tx_cancel_cleanup);
+            outcome
+        })
+        .await
+        .map_err(|e| DbxError::Query {
+            message: format!("Session SQL execution task failed: {e}"),
+        })?;
+
+        if should_remove_session {
+            self.tx_sessions.write().await.remove(&session_id);
+        }
         if let Some(ref mut g) = active_guard {
             g.completed = true;
         }

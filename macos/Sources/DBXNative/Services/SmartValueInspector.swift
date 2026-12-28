@@ -126,11 +126,8 @@ enum SmartValueInspector {
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
 
-        // 1. BOOLEAN / TINYINT(1) / BIT(1)
-        if lower == "bool" || lower == "boolean"
-            || lower == "tinyint(1)" || lower == "tinyint(1) unsigned"
-            || lower == "bit(1)"
-        {
+        // 1. 严格 BOOLEAN / BIT(1)（排除 MySQL TINYINT(1)，其常用于 1/2/3 等多状态码而非纯布尔）
+        if lower == "bool" || lower == "boolean" || lower == "bit(1)" {
             return isPostgreSQL ? ["true", "false"] : ["1", "0"]
         }
 

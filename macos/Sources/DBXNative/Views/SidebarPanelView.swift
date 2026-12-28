@@ -28,6 +28,7 @@ struct SidebarPanelView: View {
     @State private var renameTableTarget: RenameTableTarget? = nil
     @State private var renameTableInput: String = ""
     @State private var pendingSidebarFlushRedisTarget: SidebarFlushRedisTarget? = nil
+    @State private var pendingDeleteConnection: ConnectionProfile? = nil
 
     var body: some View {
         sidebarTreeView
@@ -123,6 +124,24 @@ struct SidebarPanelView: View {
                 }
             } message: { target in
                 Text("将清空连接「\(target.connectionName)」中 \(target.database) 的全部 Key，操作不可撤销。")
+            }
+            .alert(
+                "确认删除连接？",
+                isPresented: Binding(
+                    get: { pendingDeleteConnection != nil },
+                    set: { if !$0 { pendingDeleteConnection = nil } }
+                ),
+                presenting: pendingDeleteConnection
+            ) { profile in
+                Button("取消", role: .cancel) {
+                    pendingDeleteConnection = nil
+                }
+                Button("确认删除", role: .destructive) {
+                    pendingDeleteConnection = nil
+                    Task { await appState.deleteConnection(profile) }
+                }
+            } message: { profile in
+                Text("将移除连接配置「\(profile.name)」（\(profile.host):\(profile.port)）及其保存在钥匙串中的密码/密钥，不会影响远程数据库本身。此操作不可撤销。")
             }
     }
 
@@ -457,8 +476,8 @@ struct SidebarPanelView: View {
                     }
                 }
                 Divider()
-                Button("删除连接", role: .destructive) {
-                    Task { await appState.deleteConnection(profile) }
+                Button("删除连接…", role: .destructive) {
+                    pendingDeleteConnection = profile
                 }
             }
 
@@ -556,6 +575,16 @@ struct SidebarPanelView: View {
                         }
                     }
                     Divider()
+                    Button("新建数据库…") {
+                        appState.createDatabaseTarget = profile
+                    }
+                    Button("编辑数据库…") {
+                        appState.editDatabaseTarget = EditDatabaseTarget(connection: profile, database: db.name)
+                    }
+                    Button("删除数据库 (DROP)", role: .destructive) {
+                        appState.requestDropDatabase(connection: profile, database: db.name)
+                    }
+                    Divider()
                     Button("新建表") {
                         appState.openNewTableDesigner(connection: profile, database: db.name, schema: targetSchema)
                     }
@@ -612,10 +641,6 @@ struct SidebarPanelView: View {
                                 await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: nil, forceRefresh: true)
                             }
                         }
-                    }
-                    Divider()
-                    Button("删除数据库 (DROP)", role: .destructive) {
-                        appState.requestDropDatabase(connection: profile, database: db.name)
                     }
                 }
 

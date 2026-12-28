@@ -10242,6 +10242,21 @@ pub fn postgres_statement_returns_rows(sql: &str) -> bool {
         return false;
     }
 
+    // DDL and transaction/session control statements do not return row sets in
+    // PostgreSQL; skip invoking the full sqlparser AST builder (which also uses
+    // substantial stack space on wide CREATE TABLE definitions).
+    if starts_with_executable_sql_keyword(
+        sql,
+        &[
+            "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "GRANT", "REVOKE", "BEGIN",
+            "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "RESET", "VACUUM",
+            "ANALYZE", "CLUSTER", "REINDEX", "REFRESH", "LOCK", "LISTEN", "UNLISTEN", "NOTIFY",
+            "DO", "DISCARD", "DEALLOCATE", "PREPARE", "MOVE", "CLOSE", "DECLARE",
+        ],
+    ) {
+        return false;
+    }
+
     let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
         return leads_with_cte;
     };
@@ -14480,6 +14495,23 @@ mod tests {
             "WITH cte AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM cte)",
             "WITH cte AS (SELECT id FROM t) INSERT INTO u (id) SELECT id FROM cte",
             "  with cte as (select id from t)\n  update t set x = 1 where id in (select id from cte)  ",
+        ] {
+            assert!(!postgres_statement_returns_rows(sql), "expected command result for: {sql}");
+        }
+    }
+
+    #[test]
+    fn postgres_statement_returns_rows_for_ddl_and_session_control() {
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS \"public\".\"users\" (\"id\" BIGINT PRIMARY KEY, \"name\" VARCHAR(100))",
+            "ALTER TABLE users ADD COLUMN status SMALLINT DEFAULT 1",
+            "DROP TABLE IF EXISTS users",
+            "TRUNCATE TABLE users",
+            "COMMENT ON TABLE users IS 'user table'",
+            "SET search_path TO public",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
         ] {
             assert!(!postgres_statement_returns_rows(sql), "expected command result for: {sql}");
         }

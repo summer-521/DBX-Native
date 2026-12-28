@@ -226,79 +226,82 @@ struct ResultChartSheet: View {
 
             Divider()
 
-            // 配置工具栏
-            HStack(spacing: 12) {
-                Picker("图表", selection: $chartKind) {
-                    ForEach(ResultChartKind.allCases) { kind in
-                        Label(kind.rawValue, systemImage: kind.systemImage).tag(kind)
+            // 配置工具栏（可横向滚动兜底，确保所有选项与标签完整展示不截断、不换行）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    Picker("图表", selection: $chartKind) {
+                        ForEach(ResultChartKind.allCases) { kind in
+                            Label(kind.rawValue, systemImage: kind.systemImage).tag(kind)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 240)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
 
-                HStack(spacing: 5) {
-                    Text("X 轴")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $xColumnIndex) {
-                        ForEach(visibleColumns, id: \.index) { col in
-                            Text(col.name).tag(col.index)
+                    HStack(spacing: 4) {
+                        Text("X 轴")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Picker("", selection: $xColumnIndex) {
+                            ForEach(visibleColumns, id: \.index) { col in
+                                Text(col.name).tag(col.index)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 118)
+                    }
+
+                    HStack(spacing: 4) {
+                        Text("Y 轴")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Picker("", selection: $yColumnIndex) {
+                            ForEach(visibleColumns, id: \.index) { col in
+                                Text(col.name).tag(col.index)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 118)
+                        .disabled(aggregation == .count)
+                    }
+
+                    Picker("聚合", selection: $aggregation) {
+                        ForEach(ResultChartAggregation.allCases) { agg in
+                            Text(agg.rawValue).tag(agg)
                         }
                     }
                     .labelsHidden()
-                    .frame(minWidth: 110, maxWidth: 150)
-                }
+                    .frame(width: 108)
 
-                HStack(spacing: 5) {
-                    Text("Y 轴")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $yColumnIndex) {
-                        ForEach(visibleColumns, id: \.index) { col in
-                            Text(col.name).tag(col.index)
+                    Picker("排序", selection: $sortOrder) {
+                        ForEach(ResultChartSortOrder.allCases) { s in
+                            Text(s.rawValue).tag(s)
                         }
                     }
                     .labelsHidden()
-                    .frame(minWidth: 110, maxWidth: 150)
-                    .disabled(aggregation == .count)
-                }
+                    .frame(width: 90)
 
-                Picker("聚合", selection: $aggregation) {
-                    ForEach(ResultChartAggregation.allCases) { agg in
-                        Text(agg.rawValue).tag(agg)
+                    Picker("条数", selection: $topLimit) {
+                        Text("前 10").tag(10)
+                        Text("前 20").tag(20)
+                        Text("前 50").tag(50)
+                        Text("前 100").tag(100)
+                        Text("全部").tag(0)
                     }
+                    .labelsHidden()
+                    .frame(width: 74)
+
+                    Toggle("数值标签", isOn: $showValueLabels)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .fixedSize()
                 }
-                .labelsHidden()
-                .frame(width: 116)
-
-                Picker("排序", selection: $sortOrder) {
-                    ForEach(ResultChartSortOrder.allCases) { s in
-                        Text(s.rawValue).tag(s)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 96)
-
-                Picker("条数", selection: $topLimit) {
-                    Text("前 10").tag(10)
-                    Text("前 20").tag(20)
-                    Text("前 50").tag(50)
-                    Text("前 100").tag(100)
-                    Text("全部").tag(0)
-                }
-                .labelsHidden()
-                .frame(width: 78)
-
-                Toggle("数值标签", isOn: $showValueLabels)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-
-                Spacer()
+                .controlSize(.small)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            .controlSize(.small)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
             .background(.bar.opacity(0.6))
 
             Divider()
@@ -341,7 +344,7 @@ struct ResultChartSheet: View {
             .padding(.vertical, 8)
             .background(.bar)
         }
-        .frame(minWidth: 880, minHeight: 560)
+        .frame(minWidth: 980, idealWidth: 1040, minHeight: 580)
         .onAppear {
             pickDefaultAxes()
         }

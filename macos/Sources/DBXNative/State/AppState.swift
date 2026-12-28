@@ -164,6 +164,7 @@ final class AppState {
     var showSaveQuerySheet: Bool = false
     var editingProfile: ConnectionProfile?
     var createDatabaseTarget: ConnectionProfile?
+    var editDatabaseTarget: EditDatabaseTarget?
     var queryHistory: [QueryHistoryItem] = []
     var savedQueries: [SavedQueryItem] = []
 
@@ -575,21 +576,22 @@ final class AppState {
         let existingProfileIDs = Set(profiles.map(\.id))
         var addedProfiles = 0
         for p in payload.profiles {
-            if !existingProfileIDs.contains(p.id) {
+            let isNewProfile = !existingProfileIDs.contains(p.id)
+            if isNewProfile {
                 profiles.append(p)
                 addedProfiles += 1
             }
             if let secrets = payload.credentials[p.id] {
-                if !secrets.password.isEmpty {
+                if !secrets.password.isEmpty && (isNewProfile || KeychainService.loadPassword(account: p.id).isEmpty) {
                     _ = KeychainService.savePassword(secrets.password, account: p.id)
                 }
-                if !secrets.sshPassword.isEmpty {
+                if !secrets.sshPassword.isEmpty && (isNewProfile || KeychainService.loadPassword(account: "\(p.id)::ssh").isEmpty) {
                     _ = KeychainService.savePassword(secrets.sshPassword, account: "\(p.id)::ssh")
                 }
-                if !secrets.sshPassphrase.isEmpty {
+                if !secrets.sshPassphrase.isEmpty && (isNewProfile || KeychainService.loadPassword(account: "\(p.id)::ssh_passphrase").isEmpty) {
                     _ = KeychainService.savePassword(secrets.sshPassphrase, account: "\(p.id)::ssh_passphrase")
                 }
-                if !secrets.redisSentinelPassword.isEmpty {
+                if !secrets.redisSentinelPassword.isEmpty && (isNewProfile || KeychainService.loadPassword(account: "\(p.id)::redis_sentinel").isEmpty) {
                     _ = KeychainService.savePassword(secrets.redisSentinelPassword, account: "\(p.id)::redis_sentinel")
                 }
             }
@@ -1727,9 +1729,19 @@ final class AppState {
         )
     }
 
-    func confirmPendingSSHHostKey() async {
-        guard let prompt = pendingSSHHostKeyPrompt else { return }
-        let retry = pendingSSHHostKeyRetry
+    struct SSHHostKeyAlertPayload {
+        let prompt: SSHHostKeyPrompt
+        let retry: (@MainActor () async -> Void)?
+    }
+
+    var currentSSHHostKeyAlertPayload: SSHHostKeyAlertPayload? {
+        guard let prompt = pendingSSHHostKeyPrompt else { return nil }
+        return SSHHostKeyAlertPayload(prompt: prompt, retry: pendingSSHHostKeyRetry)
+    }
+
+    func confirmPendingSSHHostKey(payload: SSHHostKeyAlertPayload? = nil) async {
+        guard let prompt = payload?.prompt ?? pendingSSHHostKeyPrompt else { return }
+        let retry = payload?.retry ?? pendingSSHHostKeyRetry
         pendingSSHHostKeyPrompt = nil
         pendingSSHHostKeyRetry = nil
         do {

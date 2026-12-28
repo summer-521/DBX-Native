@@ -282,7 +282,8 @@ enum EncryptedBackupCrypto {
             throw EncryptedBackupError.invalidFormat
         }
 
-        let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: max(10_000, envelope.iterations))
+        let safeIterations = min(2_000_000, max(10_000, envelope.iterations))
+        let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: safeIterations)
         let plaintext: Data
         do {
             let box = try AES.GCM.SealedBox(combined: combined)

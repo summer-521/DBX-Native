@@ -389,7 +389,7 @@ struct DatabaseBackupSheet: View {
                 )
             }
         } catch {
-            errorText = "加载表列表失败：\(error.localizedDescription)"
+            errorText = "加载表列表失败：\(appState.formatError(error))"
         }
     }
 
@@ -482,11 +482,23 @@ struct DatabaseBackupSheet: View {
                     }
 
                     if mode.includeData && table.includeData {
+                        var pkOrderClause = ""
+                        if let cols = try? await backend.getColumns(
+                            connectionId: connID,
+                            database: db,
+                            schema: sch,
+                            table: table.name
+                        ) {
+                            let pks = cols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: pg) }
+                            if !pks.isEmpty {
+                                pkOrderClause = " ORDER BY \(pks.joined(separator: ", "))"
+                            }
+                        }
                         let pageSize = 2000
                         var offset = 0
                         while true {
                             try Task.checkCancellation()
-                            let pageSQL = "SELECT * FROM \(qualified) LIMIT \(pageSize) OFFSET \(offset)"
+                            let pageSQL = "SELECT * FROM \(qualified)\(pkOrderClause) LIMIT \(pageSize) OFFSET \(offset)"
                             let page = try await backend.executeSQL(
                                 connectionId: connID,
                                 sql: pageSQL,
@@ -546,7 +558,7 @@ struct DatabaseBackupSheet: View {
                 statusText = "备份已由用户中止（已完成 \(completedTables)/\(totalSelectedTables) 张表）。"
             } catch {
                 isRunning = false
-                errorText = "备份失败：\(error.localizedDescription)"
+                errorText = "备份失败：\(appState.formatError(error))"
             }
         }
     }

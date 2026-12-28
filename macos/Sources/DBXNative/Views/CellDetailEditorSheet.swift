@@ -34,23 +34,21 @@ struct CellDetailEditorSheet: View {
     @State private var jsonTreeFilter: String = ""
     @State private var showTimestampPicker: Bool = false
     @State private var timestampPickerDate: Date = Date()
+    @State private var cachedJSONNodes: [JSONTreeNode]? = nil
+    @State private var cachedTimestampInfo: UnixTimestampInfo? = nil
+    @State private var cachedBinaryPayload: BinaryPayloadInfo? = nil
+    @State private var inspectDebounceTask: Task<Void, Never>? = nil
 
     private var looksLikeJSON: Bool {
         SmartValueInspector.looksLikeJSON(text)
     }
 
     private var parsedJSONNodes: [JSONTreeNode]? {
-        guard !isNull else { return nil }
-        return SmartValueInspector.parseJSONTree(text)
+        isNull ? nil : cachedJSONNodes
     }
 
     private var timestampInfo: UnixTimestampInfo? {
-        guard !isNull else { return nil }
-        return SmartValueInspector.detectUnixTimestamp(
-            text,
-            columnType: request.columnType,
-            columnName: request.columnName
-        )
+        isNull ? nil : cachedTimestampInfo
     }
 
     private var dropdownOptions: [String]? {
@@ -61,8 +59,23 @@ struct CellDetailEditorSheet: View {
     }
 
     private var binaryPayload: BinaryPayloadInfo? {
-        guard !isNull else { return nil }
-        return SmartValueInspector.decodeBinaryPayload(text, columnType: request.columnType)
+        isNull ? nil : cachedBinaryPayload
+    }
+
+    private func refreshSmartInspectors(for currentText: String) {
+        guard !isNull else {
+            cachedJSONNodes = nil
+            cachedTimestampInfo = nil
+            cachedBinaryPayload = nil
+            return
+        }
+        cachedBinaryPayload = SmartValueInspector.decodeBinaryPayload(currentText, columnType: request.columnType)
+        cachedJSONNodes = SmartValueInspector.parseJSONTree(currentText)
+        cachedTimestampInfo = SmartValueInspector.detectUnixTimestamp(
+            currentText,
+            columnType: request.columnType,
+            columnName: request.columnName
+        )
     }
 
     private var availableModes: [CellViewMode] {
@@ -317,10 +330,12 @@ struct CellDetailEditorSheet: View {
         .onAppear {
             if let val = request.initialValue {
                 isNull = false
-                text = prettyJSONIfValid(val) ?? val
-                if let bin = SmartValueInspector.decodeBinaryPayload(val, columnType: request.columnType) {
+                let formatted = prettyJSONIfValid(val) ?? val
+                text = formatted
+                refreshSmartInspectors(for: formatted)
+                if let bin = cachedBinaryPayload {
                     viewMode = bin.isImage ? .image : .hex
-                } else if SmartValueInspector.parseJSONTree(val) != nil {
+                } else if cachedJSONNodes != nil {
                     viewMode = .jsonTree
                 } else {
                     viewMode = .text
@@ -328,8 +343,25 @@ struct CellDetailEditorSheet: View {
             } else {
                 isNull = true
                 text = ""
+                refreshSmartInspectors(for: "")
                 viewMode = .text
             }
+        }
+        .onChange(of: text) { _, newValue in
+            inspectDebounceTask?.cancel()
+            inspectDebounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                refreshSmartInspectors(for: newValue)
+            }
+        }
+        .onChange(of: isNull) { _, _ in
+            inspectDebounceTask?.cancel()
+            refreshSmartInspectors(for: text)
+        }
+        .onDisappear {
+            inspectDebounceTask?.cancel()
+            inspectDebounceTask = nil
         }
     }
 

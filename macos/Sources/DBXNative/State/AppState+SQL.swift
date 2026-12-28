@@ -1444,13 +1444,35 @@ extension AppState {
         await task.value
     }
 
-    func confirmAndRunDangerousSQL() async {
-        let sql = pendingDangerousSQL
-        let connID = pendingDangerousConnectionID
-        let db = pendingDangerousDatabase
-        let schema = pendingDangerousSchema
-        let tabID = pendingDangerousTabID
+    struct DangerousSQLSnapshot: Sendable {
+        let sql: String
+        let connectionID: String?
+        let database: String?
+        let schema: String?
+        let tabID: UUID?
+        let reason: String
+    }
+
+    var currentDangerousSQLSnapshot: DangerousSQLSnapshot? {
+        guard let sql = pendingDangerousSQL else { return nil }
+        return DangerousSQLSnapshot(
+            sql: sql,
+            connectionID: pendingDangerousConnectionID,
+            database: pendingDangerousDatabase,
+            schema: pendingDangerousSchema,
+            tabID: pendingDangerousTabID,
+            reason: dangerousSQLReason ?? "该 SQL 语句可能会修改或删除大量数据，确认继续执行吗？"
+        )
+    }
+
+    func confirmAndRunDangerousSQL(snapshot: DangerousSQLSnapshot? = nil) async {
+        let sql = snapshot?.sql ?? pendingDangerousSQL
+        let connID = snapshot?.connectionID ?? pendingDangerousConnectionID
+        let db = snapshot?.database ?? pendingDangerousDatabase
+        let schema = snapshot?.schema ?? pendingDangerousSchema
+        let tabID = snapshot?.tabID ?? pendingDangerousTabID
         clearPendingDangerousSQL()
+        guard let sql, !sql.isEmpty else { return }
         await runCurrentSQL(
             overrideSQL: sql,
             bypassSafetyCheck: true,

@@ -146,6 +146,9 @@ struct ContentView: View {
         .sheet(item: $appState.createDatabaseTarget) { conn in
             CreateDatabaseSheet(appState: appState, connection: conn)
         }
+        .sheet(item: $appState.editDatabaseTarget) { target in
+            EditDatabaseSheet(appState: appState, target: target)
+        }
         .sheet(item: $appState.importTarget) { target in
             ImportDataSheet(appState: appState, target: target)
         }
@@ -198,16 +201,17 @@ struct ContentView: View {
             isPresented: Binding(
                 get: { appState.pendingDangerousSQL != nil },
                 set: { if !$0 { appState.cancelDangerousSQL() } }
-            )
-        ) {
+            ),
+            presenting: appState.currentDangerousSQLSnapshot
+        ) { snapshot in
             Button("取消", role: .cancel) {
                 appState.cancelDangerousSQL()
             }
             Button("确认执行", role: .destructive) {
-                Task { await appState.confirmAndRunDangerousSQL() }
+                Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
             }
-        } message: {
-            Text(appState.dangerousSQLReason ?? "该 SQL 语句可能会修改或删除大量数据，确认继续执行吗？")
+        } message: { snapshot in
+            Text(snapshot.reason)
         }
         .alert(
             appState.pendingSSHHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
@@ -215,22 +219,22 @@ struct ContentView: View {
                 get: { appState.pendingSSHHostKeyPrompt != nil },
                 set: { if !$0 { appState.cancelPendingSSHHostKey() } }
             ),
-            presenting: appState.pendingSSHHostKeyPrompt
-        ) { prompt in
+            presenting: appState.currentSSHHostKeyAlertPayload
+        ) { payload in
             Button("取消", role: .cancel) {
                 appState.cancelPendingSSHHostKey()
             }
             Button(
-                prompt.isChanged ? "更新指纹并继续" : "信任并继续",
-                role: prompt.isChanged ? .destructive : nil
+                payload.prompt.isChanged ? "更新指纹并继续" : "信任并继续",
+                role: payload.prompt.isChanged ? .destructive : nil
             ) {
-                Task { await appState.confirmPendingSSHHostKey() }
+                Task { await appState.confirmPendingSSHHostKey(payload: payload) }
             }
-        } message: { prompt in
-            if let prev = prompt.previousFingerprint {
-                Text("警告：服务器 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(prompt.fingerprint)")
+        } message: { payload in
+            if let prev = payload.prompt.previousFingerprint {
+                Text("警告：服务器 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(payload.prompt.fingerprint)")
             } else {
-                Text("首次连接 SSH 主机 \(prompt.host):\(prompt.port)（\(prompt.algorithm)）。\nSHA-256 指纹：\(prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
+                Text("首次连接 SSH 主机 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）。\nSHA-256 指纹：\(payload.prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
             }
         }
         .alert(

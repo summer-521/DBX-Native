@@ -32,6 +32,46 @@ extension AppState {
         }
     }
 
+    func alterMySQLDatabase(connection: ConnectionProfile, database: String, charset: String, collation: String) async throws {
+        guard !blockIfSQLReadOnly(connection.id, action: "编辑数据库") else {
+            throw NSError(domain: "DBX", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前连接为只读模式，已阻止修改数据库。"])
+        }
+        let safeCharset = charset.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeCollation = collation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeCharset.isEmpty else { return }
+        let collatePart = safeCollation.isEmpty ? "" : " COLLATE \(safeCollation)"
+        let sql = "ALTER DATABASE \(quoteIdent(database, isPG: false)) CHARACTER SET \(safeCharset)\(collatePart);"
+
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        _ = try await backend.executeSQL(connectionId: connection.id, sql: sql, database: nil, schema: nil)
+        statusMessage = "已更新数据库「\(database)」字符集为 \(safeCharset)\(safeCollation.isEmpty ? "" : " / \(safeCollation)")"
+    }
+
+    func alterPostgreSQLDatabase(connection: ConnectionProfile, database: String, comment: String, connectionLimit: Int?) async throws {
+        guard !blockIfSQLReadOnly(connection.id, action: "编辑数据库") else {
+            throw NSError(domain: "DBX", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前连接为只读模式，已阻止修改数据库。"])
+        }
+        let quotedDB = quoteIdent(database, isPG: true)
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        let trimmedComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commentSQL = trimmedComment.isEmpty
+            ? "COMMENT ON DATABASE \(quotedDB) IS NULL;"
+            : "COMMENT ON DATABASE \(quotedDB) IS \(SQLBuilder.sqlLiteral(trimmedComment, isPG: true));"
+        _ = try await backend.executeSQL(connectionId: connection.id, sql: commentSQL, database: database, schema: nil)
+
+        if let limit = connectionLimit {
+            let limitSQL = "ALTER DATABASE \(quotedDB) WITH CONNECTION LIMIT \(limit);"
+            _ = try await backend.executeSQL(connectionId: connection.id, sql: limitSQL, database: database, schema: nil)
+        }
+        statusMessage = "已更新数据库「\(database)」属性"
+    }
+
     func requestDropDatabase(connection: ConnectionProfile, database: String) {
         guard !blockIfSQLReadOnly(connection.id, action: "删除数据库") else { return }
         let isPG = connection.engine == .postgresql
@@ -118,6 +158,92 @@ extension AppState {
         pendingDangerousDatabase = database
         pendingDangerousSchema = schema
         dangerousSQLReason = "确认清空表「\(tableName)」的所有记录（DELETE）吗？"
+    }
+
+    func requestBatchClearTables(connectionID: String, database: String, schema: String? = nil, tableNames: [String]) {
+        guard !tableNames.isEmpty else { return }
+        guard !blockIfSQLReadOnly(connectionID, action: "批量清空表") else { return }
+        let stmts = tableNames.map { tbl in
+            let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
+            return "DELETE FROM \(target);"
+        }
+        pendingDangerousSQL = stmts.joined(separator: "\n")
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        let preview = tableNames.prefix(5).joined(separator: "、") + (tableNames.count > 5 ? " 等" : "")
+        dangerousSQLReason = "确认批量清空选中的 \(tableNames.count) 张表（\(preview)）的全部记录（DELETE）吗？"
+    }
+
+    func requestBatchTruncateTables(connectionID: String, database: String, schema: String? = nil, tableNames: [String]) {
+        guard !tableNames.isEmpty else { return }
+        guard !blockIfSQLReadOnly(connectionID, action: "批量截断表") else { return }
+        let stmts = tableNames.map { tbl in
+            let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
+            return "TRUNCATE TABLE \(target);"
+        }
+        pendingDangerousSQL = stmts.joined(separator: "\n")
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        let preview = tableNames.prefix(5).joined(separator: "、") + (tableNames.count > 5 ? " 等" : "")
+        dangerousSQLReason = "确认批量截断选中的 \(tableNames.count) 张表（\(preview)）吗？全部数据将不可恢复。"
+    }
+
+    func requestBatchDropTables(connectionID: String, database: String, schema: String? = nil, tableNames: [String]) {
+        guard !tableNames.isEmpty else { return }
+        guard !blockIfSQLReadOnly(connectionID, action: "批量删除表") else { return }
+        let stmts = tableNames.map { tbl in
+            let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
+            return "DROP TABLE \(target);"
+        }
+        pendingDangerousSQL = stmts.joined(separator: "\n")
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        let preview = tableNames.prefix(5).joined(separator: "、") + (tableNames.count > 5 ? " 等" : "")
+        dangerousSQLReason = "确认永久删除选中的 \(tableNames.count) 张表（\(preview)）吗？表结构和全部数据将无法恢复。"
+    }
+
+    func requestBatchDropObjects(connectionID: String, database: String, schema: String? = nil, objects: [DatabaseObjectItem]) {
+        guard !objects.isEmpty else { return }
+        guard !blockIfSQLReadOnly(connectionID, action: "批量删除对象") else { return }
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        var stmts: [String] = []
+        for obj in objects {
+            if obj.kind == .trigger && isPG {
+                guard let comment = obj.comment,
+                      let onRange = comment.range(of: " ON ", options: [.caseInsensitive, .backwards])
+                else {
+                    errorMessage = "无法解析触发器「\(obj.name)」所属的表名，请手动在 SQL 编辑器执行 DROP TRIGGER。"
+                    return
+                }
+                let tbl = comment[onRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tbl.isEmpty else { continue }
+                let tableTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
+                stmts.append("DROP TRIGGER \(quoteIdent(obj.name, isPG: true)) ON \(tableTarget);")
+            } else {
+                let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: obj.name)
+                let keyword: String
+                switch obj.kind {
+                case .table: keyword = "TABLE"
+                case .view: keyword = "VIEW"
+                case .procedure: keyword = "PROCEDURE"
+                case .function: keyword = "FUNCTION"
+                case .sequence: keyword = "SEQUENCE"
+                case .trigger: keyword = "TRIGGER"
+                case .event: keyword = "EVENT"
+                }
+                stmts.append("DROP \(keyword) \(target);")
+            }
+        }
+        guard !stmts.isEmpty else { return }
+        pendingDangerousSQL = stmts.joined(separator: "\n")
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = schema
+        let preview = objects.prefix(5).map(\.name).joined(separator: "、") + (objects.count > 5 ? " 等" : "")
+        dangerousSQLReason = "确认永久删除选中的 \(objects.count) 个对象（\(preview)）吗？此操作不可恢复。"
     }
 
     func openObjectDDL(connectionID: String, database: String, schema: String? = nil, object: DatabaseObjectItem) async {

@@ -193,30 +193,61 @@ struct DataTransferSheet: View {
                     Toggle("单批失败时跳过并继续执行", isOn: $continueOnError)
                         .disabled(isRunning)
                 }
+            }
+            .formStyle(.grouped)
 
-                if isRunning || !statusMessage.isEmpty || errorMessage != nil {
-                    Section("传输进度") {
-                        HStack(spacing: 10) {
-                            if isRunning {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text("已传输 \(transferredRows) 行\(failedBatches > 0 ? "（失败批次 \(failedBatches)）" : "")")
-                                .font(.callout.monospacedDigit())
-                        }
-                        if !statusMessage.isEmpty {
-                            Text(statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(errorMessage == nil ? .green : .secondary)
+            // 固定在底部操作栏上方的传输进度与结果提示条（无需向下滚动即可立即可见）
+            if isRunning || !statusMessage.isEmpty || errorMessage != nil {
+                Divider()
+                HStack(alignment: .top, spacing: 10) {
+                    if isRunning {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.top, 1)
+                    } else if errorMessage != nil {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.red)
+                            .font(.system(size: 15))
+                            .padding(.top, 1)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .font(.system(size: 15))
+                            .padding(.top, 1)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(isRunning ? "正在传输…" : (errorMessage != nil ? "传输失败" : "传输完成"))
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(isRunning ? Color.primary : (errorMessage != nil ? Color.red : Color.green))
+                            Text("已传输 \(transferredRows) 行\(failedBatches > 0 ? " · 失败批次 \(failedBatches)" : "")")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                         if let errorMessage {
                             Text(errorMessage)
                                 .font(.caption)
                                 .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if !statusMessage.isEmpty {
+                            Text(statusMessage)
+                                .font(.caption)
+                                .foregroundStyle(isRunning ? Color.secondary : Color.green)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(
+                    errorMessage != nil
+                        ? Color.red.opacity(0.08)
+                        : (isRunning ? Color.accentColor.opacity(0.07) : Color.green.opacity(0.09))
+                )
             }
-            .formStyle(.grouped)
 
             Divider()
 
@@ -365,18 +396,24 @@ struct DataTransferSheet: View {
                     tableName: dstTbl
                 )
 
-                // 1. 可选建表或清空
+                // 1. 拉取源表列元数据（用于建表与主键确定性分页排序）
+                let srcCols = (try? await backend.getColumns(
+                    connectionId: srcConn,
+                    database: srcDB,
+                    schema: srcSch,
+                    table: srcTbl
+                )) ?? []
+                let pkOrderClause: String = {
+                    let pks = srcCols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: srcPG) }
+                    return pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
+                }()
+
+                // 可选建表或清空
                 if mode == .createIfMissingAndInsert {
-                    let cols = try await backend.getColumns(
-                        connectionId: srcConn,
-                        database: srcDB,
-                        schema: srcSch,
-                        table: srcTbl
-                    )
-                    if !cols.isEmpty {
+                    if !srcCols.isEmpty {
                         let createSQL = Self.buildCreateTableIfNotExistsSQL(
                             targetQualified: dstQualified,
-                            columns: cols,
+                            columns: srcCols,
                             sourceIsPG: srcPG,
                             targetIsPG: dstPG
                         )
@@ -408,7 +445,7 @@ struct DataTransferSheet: View {
 
                 while true {
                     try Task.checkCancellation()
-                    let pageSQL = "SELECT * FROM \(srcQualified) LIMIT \(pageSize) OFFSET \(offset)"
+                    let pageSQL = "SELECT * FROM \(srcQualified)\(pkOrderClause) LIMIT \(pageSize) OFFSET \(offset)"
                     let page = try await backend.executeSQL(
                         connectionId: srcConn,
                         sql: pageSQL,
@@ -480,7 +517,7 @@ struct DataTransferSheet: View {
                 statusMessage = "传输已中止（已写入 \(transferredRows) 行）。"
             } catch {
                 isRunning = false
-                errorMessage = "传输失败：\(error.localizedDescription)"
+                errorMessage = "传输失败：\(appState.formatError(error))"
             }
         }
     }
@@ -514,10 +551,13 @@ struct DataTransferSheet: View {
         }
         let low = raw.lowercased()
         if targetIsPG {
-            if low.contains("tinyint(1)") || low == "bool" || low == "boolean" { return "BOOLEAN" }
+            // MySQL 的 tinyint(1) 经常用于状态码/枚举（如 1/2/3），映射到 PG SMALLINT 避免写入非 0/1 值时报 invalid input syntax for type boolean
+            if low == "bool" || low == "boolean" || low == "bit(1)" { return "BOOLEAN" }
             if low.contains("bigint") { return "BIGINT" }
             if low.contains("smallint") || low.contains("tinyint") { return "SMALLINT" }
-            if low.contains("int") { return "INTEGER" }
+            if low.contains("int") {
+                return low.contains("unsigned") ? "BIGINT" : "INTEGER"
+            }
             if low.contains("double") { return "DOUBLE PRECISION" }
             if low.contains("float") { return "REAL" }
             if low.contains("decimal") || low.contains("numeric") { return "NUMERIC" }
@@ -525,7 +565,12 @@ struct DataTransferSheet: View {
             if low == "date" { return "DATE" }
             if low.contains("json") { return "JSONB" }
             if low.contains("blob") || low.contains("binary") { return "BYTEA" }
-            if low.contains("varchar") { return raw }
+            if low.contains("varchar") {
+                if let range = raw.range(of: #"varchar\s*\(\s*\d+\s*\)"#, options: [.regularExpression, .caseInsensitive]) {
+                    return String(raw[range]).uppercased()
+                }
+                return "VARCHAR"
+            }
             return "TEXT"
         } else {
             if low.contains("bool") { return "TINYINT(1)" }
