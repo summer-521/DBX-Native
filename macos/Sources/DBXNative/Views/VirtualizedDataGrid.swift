@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+struct ForeignKeyJumpTarget: Equatable, Sendable {
+    let referencedSchema: String?
+    let referencedTable: String
+    let referencedColumn: String
+}
+
 /// High-performance virtualized dynamic-column `NSTableView` with `#` row numbers,
 /// multi-row selection, column header sorting, inline cell editing, and separated cell/row context menus.
 struct VirtualizedDataGrid: NSViewRepresentable {
@@ -12,6 +18,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var singleClickToEdit: Bool = true
     var isPostgreSQL: Bool = false
     var columnTypeOverrides: [String: String] = [:]
+    var foreignKeyTargets: [String: ForeignKeyJumpTarget] = [:]
     let tableName: String?
     let sortColumn: String?
     let sortAscending: Bool
@@ -31,6 +38,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var onHideColumn: ((String) -> Void)? = nil
     var onDuplicateRowsAsDraft: (([Int]) -> Void)? = nil
     var onRemoveDraftRows: (([Int]) -> Void)? = nil
+    var onForeignKeyJump: ((ForeignKeyJumpTarget, String) -> Void)? = nil
+    var onJumpToTableWithValue: ((String, String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -60,6 +69,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         tableView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
         tableView.onSingleClickCell = { [weak coordinator = context.coordinator] row, visualCol in
             coordinator?.handleDirectSingleClick(row: row, visualCol: visualCol)
+        }
+        tableView.onCommandClickCell = { [weak coordinator = context.coordinator] row, visualCol in
+            coordinator?.handleCommandClick(row: row, visualCol: visualCol) ?? false
         }
 
         let menu = NSMenu()
@@ -97,6 +109,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         let searchChanged = coordinator.lastSearchQuery != searchQuery
             || coordinator.lastSearchCaseSensitive != searchCaseSensitive
             || coordinator.lastActiveSearchMatch != activeSearchMatch
+            || coordinator.lastForeignKeyTargets != foreignKeyTargets
 
         if resultChanged || columnLayoutChanged {
             coordinator.clearCellUndoHistory(in: tableView.window)
@@ -114,6 +127,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastSearchQuery = searchQuery
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
             coordinator.lastActiveSearchMatch = activeSearchMatch
+            coordinator.lastForeignKeyTargets = foreignKeyTargets
             tableView.reloadData()
         } else if insertsChanged && (tableView.editedRow == -1 || pendingInserts.count != coordinator.lastPendingInserts.count) {
             coordinator.clearCellUndoHistory(in: tableView.window)
@@ -148,8 +162,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         } else if searchChanged && tableView.editedRow == -1 {
             let queryOrCaseChanged = coordinator.lastSearchQuery != searchQuery
                 || coordinator.lastSearchCaseSensitive != searchCaseSensitive
+                || coordinator.lastForeignKeyTargets != foreignKeyTargets
             coordinator.lastSearchQuery = searchQuery
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
+            coordinator.lastForeignKeyTargets = foreignKeyTargets
             let prevMatch = coordinator.lastActiveSearchMatch
             coordinator.lastActiveSearchMatch = activeSearchMatch
             if queryOrCaseChanged {
@@ -192,12 +208,23 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
     private final class SingleClickGridTableView: NSTableView {
         var onSingleClickCell: ((Int, Int) -> Void)?
+        var onCommandClickCell: ((Int, Int) -> Bool)?
 
         override func mouseDown(with event: NSEvent) {
             let point = convert(event.locationInWindow, from: nil)
             let hitRow = row(at: point)
             let hitCol = column(at: point)
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            if event.clickCount == 1,
+               mods.contains(.command),
+               !mods.contains(.shift),
+               hitRow >= 0,
+               hitCol >= 0,
+               onCommandClickCell?(hitRow, hitCol) == true
+            {
+                return
+            }
 
             super.mouseDown(with: event)
 
@@ -550,6 +577,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastColumnTypes: [String] = []
         var lastHiddenColumns: Set<String> = []
         var lastPinnedColumns: [String] = []
+        var lastForeignKeyTargets: [String: ForeignKeyJumpTarget] = [:]
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
         var lastPendingInserts: [[String?]] = []
@@ -839,17 +867,27 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 } else {
                     textField.stringValue = value
                 }
-                textField.font = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
-                cell.normalTextColor = isDirty ? .systemOrange : (draft ? .systemGreen : .labelColor)
-                cell.isPlaceholderText = false
-
                 let colName = parent.result.columns[colIndex]
                 let colType = effectiveColumnType(forDataCol: colIndex)
-                if let tsInfo = SmartValueInspector.detectUnixTimestamp(value, columnType: colType, columnName: colName) {
-                    cell.toolTip = tsInfo.tooltipText
-                } else {
-                    cell.toolTip = nil
+                let fkTarget = !draft ? parent.foreignKeyTargets[colName.lowercased()] : nil
+                if fkTarget != nil {
+                    textField.stringValue += " ↗"
                 }
+
+                textField.font = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
+                cell.normalTextColor = isDirty
+                    ? .systemOrange
+                    : (draft ? .systemGreen : (fkTarget != nil ? .linkColor : .labelColor))
+                cell.isPlaceholderText = false
+
+                var tipParts: [String] = []
+                if let fk = fkTarget {
+                    tipParts.append("外键关联 → \(fk.referencedTable).\(fk.referencedColumn)\n按住 ⌘+点击 立即跳转筛选")
+                }
+                if let tsInfo = SmartValueInspector.detectUnixTimestamp(value, columnType: colType, columnName: colName) {
+                    tipParts.append(tsInfo.tooltipText)
+                }
+                cell.toolTip = tipParts.isEmpty ? nil : tipParts.joined(separator: "\n\n")
             } else {
                 textField.stringValue = draft ? "DEFAULT / NULL" : "NULL"
                 textField.font = Self.nullFont
@@ -1084,6 +1122,22 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                   let dataCol = dataColIndex(for: tableView.tableColumns[visualCol])
             else { return }
             beginEditing(row: row, dataCol: dataCol)
+        }
+
+        func handleCommandClick(row: Int, visualCol: Int) -> Bool {
+            guard let tableView,
+                  row >= 0, row < parent.result.rows.count,
+                  visualCol >= 0, visualCol < tableView.tableColumns.count,
+                  let dataCol = dataColIndex(for: tableView.tableColumns[visualCol]),
+                  dataCol >= 0, dataCol < parent.result.columns.count,
+                  let onJump = parent.onForeignKeyJump
+            else { return false }
+            let colName = parent.result.columns[dataCol]
+            guard let fkTarget = parent.foreignKeyTargets[colName.lowercased()],
+                  let rawValue = effectiveValue(row: row, col: dataCol)
+            else { return false }
+            onJump(fkTarget, rawValue)
+            return true
         }
 
         @objc func handleDoubleClick(_ sender: Any?) {
@@ -1334,6 +1388,43 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             } else if let dataCol = dataColIndex(for: clickedColumn) {
                 // 单元格右键菜单（点击数据列单元格）
+                if !clickedIsDraft,
+                   dataCol >= 0, dataCol < parent.result.columns.count,
+                   let cellValue = effectiveValue(row: clickedRow, col: dataCol)
+                {
+                    let colName = parent.result.columns[dataCol]
+                    let shortVal = cellValue.count > 20 ? String(cellValue.prefix(18)) + "…" : cellValue
+                    var addedJumpSection = false
+
+                    if let fkTarget = parent.foreignKeyTargets[colName.lowercased()], parent.onForeignKeyJump != nil {
+                        let fkItem = NSMenuItem(
+                            title: "↗ 跳转到外键表 \(fkTarget.referencedTable)（\(fkTarget.referencedColumn) = \(shortVal)）",
+                            action: #selector(jumpForeignKeyClickedCell(_:)),
+                            keyEquivalent: ""
+                        )
+                        fkItem.target = self
+                        fkItem.representedObject = ForeignKeyJumpPayload(target: fkTarget, value: cellValue)
+                        menu.addItem(fkItem)
+                        addedJumpSection = true
+                    }
+
+                    if parent.onJumpToTableWithValue != nil {
+                        let jumpOtherItem = NSMenuItem(
+                            title: "按值「\(shortVal)」跳转筛选其他表…",
+                            action: #selector(jumpToTableClickedCell(_:)),
+                            keyEquivalent: ""
+                        )
+                        jumpOtherItem.target = self
+                        jumpOtherItem.representedObject = JumpToTablePayload(columnName: colName, value: cellValue)
+                        menu.addItem(jumpOtherItem)
+                        addedJumpSection = true
+                    }
+
+                    if addedJumpSection {
+                        menu.addItem(.separator())
+                    }
+                }
+
                 let colEditable = isColumnEditable(dataCol)
                 let inspectTitle = colEditable ? "查看 / 编辑单元格详情…" : "查看单元格详情 (JSON/文本)…"
                 let inspectItem = NSMenuItem(title: inspectTitle, action: #selector(inspectClickedCell(_:)), keyEquivalent: "")
@@ -1673,6 +1764,38 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
             parent.onRemoveDraftRows?(rowIndices)
         }
+
+        @objc private func jumpForeignKeyClickedCell(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ForeignKeyJumpPayload else { return }
+            parent.onForeignKeyJump?(payload.target, payload.value)
+        }
+
+        @objc private func jumpToTableClickedCell(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? JumpToTablePayload else { return }
+            parent.onJumpToTableWithValue?(payload.columnName, payload.value)
+        }
+    }
+}
+
+@MainActor
+private final class ForeignKeyJumpPayload: NSObject {
+    let target: ForeignKeyJumpTarget
+    let value: String
+
+    init(target: ForeignKeyJumpTarget, value: String) {
+        self.target = target
+        self.value = value
+    }
+}
+
+@MainActor
+private final class JumpToTablePayload: NSObject {
+    let columnName: String
+    let value: String
+
+    init(columnName: String, value: String) {
+        self.columnName = columnName
+        self.value = value
     }
 }
 

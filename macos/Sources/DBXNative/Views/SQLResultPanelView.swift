@@ -55,6 +55,7 @@ struct SQLResultPanelView: View {
     @State private var generatedSQLRequest: GeneratedSQLRequest? = nil
     @State private var cellDetailRequest: CellDetailRequest? = nil
     @State private var explainPlanRequest: ExplainPlanRequest? = nil
+    @State private var jumpToTableRequest: JumpToTableRequest? = nil
     @State private var resultSearchText: String = ""
     @State private var resultSearchCaseSensitive: Bool = false
     @State private var resultSearchFilterRowsOnly: Bool = false
@@ -363,6 +364,9 @@ struct SQLResultPanelView: View {
         .sheet(item: $explainPlanRequest) { req in
             ExplainPlanSheet(result: req.result, isPostgreSQL: req.isPostgreSQL)
         }
+        .sheet(item: $jumpToTableRequest) { req in
+            JumpToTableSheet(appState: appState, request: req)
+        }
     }
 
     private func resultGridArea(tab: SQLWorkspaceTab, showExecuteButton: Bool) -> some View {
@@ -433,6 +437,25 @@ struct SQLResultPanelView: View {
                             tab.columns.map { ($0.name.lowercased(), $0.dataType) },
                             uniquingKeysWith: { first, _ in first }
                         )
+                        let fkMap: [String: ForeignKeyJumpTarget] = {
+                            var map: [String: ForeignKeyJumpTarget] = [:]
+                            for fk in tab.foreignKeys {
+                                for (i, localCol) in fk.columns.enumerated() {
+                                    let refCol = i < fk.referencedColumns.count
+                                        ? fk.referencedColumns[i]
+                                        : (fk.referencedColumns.first ?? "id")
+                                    let key = localCol.lowercased()
+                                    if map[key] == nil {
+                                        map[key] = ForeignKeyJumpTarget(
+                                            referencedSchema: fk.referencedSchema,
+                                            referencedTable: fk.referencedTable,
+                                            referencedColumn: refCol
+                                        )
+                                    }
+                                }
+                            }
+                            return map
+                        }()
                         VirtualizedDataGrid(
                             result: displayResult,
                             pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
@@ -442,6 +465,7 @@ struct SQLResultPanelView: View {
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             columnTypeOverrides: colTypeMap,
+                            foreignKeyTargets: fkMap,
                             tableName: tab.tableName,
                             sortColumn: tab.sortColumn,
                             sortAscending: tab.sortAscending,
@@ -520,6 +544,30 @@ struct SQLResultPanelView: View {
                             },
                             onRemoveDraftRows: { rows in
                                 appState.removeDraftInsertRows(at: rows)
+                            },
+                            onForeignKeyJump: { fkTarget, cellValue in
+                                guard let db = tab.database ?? appState.selectedDatabase, !db.isEmpty else { return }
+                                let targetSchema = fkTarget.referencedSchema ?? tab.schema ?? appState.selectedSchema
+                                Task {
+                                    await appState.openTableWithFilter(
+                                        connectionID: tab.connectionID,
+                                        database: db,
+                                        schema: targetSchema,
+                                        tableName: fkTarget.referencedTable,
+                                        columnName: fkTarget.referencedColumn,
+                                        value: cellValue
+                                    )
+                                }
+                            },
+                            onJumpToTableWithValue: { colName, cellValue in
+                                guard let db = tab.database ?? appState.selectedDatabase, !db.isEmpty else { return }
+                                jumpToTableRequest = JumpToTableRequest(
+                                    connectionID: tab.connectionID,
+                                    database: db,
+                                    schema: tab.schema ?? appState.selectedSchema,
+                                    sourceColumnName: colName,
+                                    value: cellValue
+                                )
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

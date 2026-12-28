@@ -580,6 +580,7 @@ final class SQLWorkspaceTab: Identifiable {
     var sortAscending: Bool = true
     var totalRowCount: Int64? = nil
     var indexes: [IndexMetadata] = []
+    var foreignKeys: [ForeignKeyMetadata] = []
     var tableDDL: String = ""
     var isPinned: Bool = false
 

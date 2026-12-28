@@ -336,6 +336,91 @@ extension AppState {
         await loadCurrentTabIndexesAndDDL(tabID: tabID)
     }
 
+    /// 新开目标表标签页并自动带上 `WHERE <columnName> = <value>` 筛选（用于外键一键跳转与右键关联查表）
+    func openTableWithFilter(
+        connectionID: String,
+        database: String,
+        schema: String? = nil,
+        tableName: String,
+        columnName: String,
+        value: String
+    ) async {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let effectiveSchema = isPG
+            ? ((schema?.isEmpty == false) ? schema : (selectedSchema ?? "public"))
+            : nil
+
+        selectedProfileID = connectionID
+        selectedDatabase = database
+        selectedSchema = effectiveSchema
+        selectedTable = tableName
+
+        let quotedCol = quoteIdent(columnName, isPG: isPG)
+        let literal = SQLBuilder.sqlLiteral(value, isPG: isPG)
+        let whereClause = "\(quotedCol) = \(literal)"
+
+        let target = qualifiedTableTarget(
+            connectionID: connectionID,
+            database: database,
+            schema: effectiveSchema,
+            tableName: tableName
+        )
+        let defaultPageSize = max(50, preferences.defaultPageSize)
+        let shortVal = value.count > 16 ? String(value.prefix(14)) + "…" : value
+        let tabTitle = "\(tableName) (\(columnName)=\(shortVal))"
+
+        let tab = SQLWorkspaceTab(
+            title: tabTitle,
+            connectionID: connectionID,
+            database: database,
+            schema: effectiveSchema,
+            tableName: tableName,
+            sqlText: "SELECT *\nFROM \(target)\nWHERE \(whereClause)\nLIMIT \(defaultPageSize);",
+            pageSize: defaultPageSize,
+            filterWhere: whereClause
+        )
+        tab.showVisualFilterBar = true
+        tab.filterRules = [TableFilterRule(column: columnName, op: .equals, value: value)]
+
+        sqlTabs.append(tab)
+        activeTabID = tab.id
+        activeDesignerID = nil
+        showingObjectBrowser = false
+
+        let tabID = tab.id
+        do {
+            let loadedCols = try await backend.getColumns(
+                connectionId: connectionID,
+                database: database,
+                schema: effectiveSchema,
+                table: tableName
+            )
+            if let idx = tabIndex(for: tabID) {
+                sqlTabs[idx].columns = loadedCols
+                if shouldSelectPGCTID(
+                    connectionID: connectionID,
+                    database: database,
+                    schema: effectiveSchema,
+                    tableName: tableName,
+                    columns: loadedCols
+                ) {
+                    sqlTabs[idx].sqlText = "SELECT ctid::text AS \"__dbx_ctid\", *\nFROM \(target)\nWHERE \(whereClause)\nLIMIT \(defaultPageSize);"
+                }
+            }
+            cacheTableColumns(
+                loadedCols,
+                forKey: tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName)
+            )
+        } catch {
+            errorMessage = formatError(error)
+        }
+
+        statusMessage = "已跳转到 \(tableName) · WHERE \(whereClause)"
+        await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
+        await fetchCurrentTableRowCount(tabID: tabID)
+        await loadCurrentTabIndexesAndDDL(tabID: tabID)
+    }
+
     private func shouldSelectPGCTID(
         connectionID: String,
         database: String,
@@ -529,12 +614,15 @@ extension AppState {
             async let cols = backend.getColumns(connectionId: connID, database: db, schema: schema, table: table)
             async let idxs = backend.listTableIndexes(connectionId: connID, database: db, schema: schema, table: table)
             async let ddl = backend.getTableDDL(connectionId: connID, database: db, schema: schema, table: table)
+            async let fks = backend.listTableForeignKeys(connectionId: connID, database: db, schema: schema, table: table)
             let loadedCols = try await cols
             let loadedIdxs = try await idxs
             let loadedDDL = try await ddl
+            let loadedFks = (try? await fks) ?? []
             if let currentIdx = tabIndex(for: resolvedTabID) {
                 sqlTabs[currentIdx].columns = loadedCols
                 sqlTabs[currentIdx].indexes = loadedIdxs
+                sqlTabs[currentIdx].foreignKeys = loadedFks
                 sqlTabs[currentIdx].tableDDL = loadedDDL
             }
             cacheTableColumns(loadedCols, forKey: tableCacheKey(connectionID: connID, database: db, schema: schema, table: table))
