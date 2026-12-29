@@ -268,7 +268,7 @@ private struct BackupAndMigrationSettingsTab: View {
                 Button {
                     pickThirdPartyConfigFile()
                 } label: {
-                    Label("选择 \(selectedThirdPartyClient.rawValue) 配置文件并预览导入…", systemImage: "square.and.arrow.down.on.square")
+                    Label("选择 \(selectedThirdPartyClient.rawValue) 配置文件并预览导入…", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.bordered)
             }

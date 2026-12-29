@@ -275,6 +275,20 @@ struct DBXNativeApp: App {
             }
         }
 
+        WindowGroup("ER 关系图", id: "erd-window", for: ERDiagramTarget.self) { $target in
+            if let target {
+                ERDiagramSheet(appState: appState, target: target, isDetachedWindow: true)
+            }
+        }
+        .defaultSize(width: 1380, height: 880)
+
+        WindowGroup("SQL 工作区", id: "detached-sql-tab", for: UUID.self) { $tabID in
+            if let tabID {
+                DetachedSQLTabWindowView(appState: appState, tabID: tabID)
+            }
+        }
+        .defaultSize(width: 1200, height: 780)
+
         Settings {
             AppSettingsView(appState: appState)
                 .onAppear {

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ERDiagramTarget: Identifiable, Hashable, Sendable {
+struct ERDiagramTarget: Identifiable, Hashable, Codable, Sendable {
     var id: String {
         let tblPart = (selectedTables ?? []).sorted().joined(separator: ",")
         return "\(connectionID)::\(database)::\(schema ?? "")::\(tblPart)"
@@ -90,8 +90,10 @@ struct ERDTableNode: Identifiable, Sendable {
 
 struct ERDiagramSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @Bindable var appState: AppState
     let target: ERDiagramTarget
+    var isDetachedWindow: Bool = false
 
     @State private var allTables: [TableNode] = []
     @State private var activeTableNames: Set<String> = []
@@ -303,11 +305,12 @@ struct ERDiagramSheet: View {
                 .zIndex(20)
         }
         .frame(
-            minWidth: preferredSheetSize.width,
-            idealWidth: preferredSheetSize.width,
-            minHeight: preferredSheetSize.height,
-            idealHeight: preferredSheetSize.height
+            minWidth: isDetachedWindow ? 960 : preferredSheetSize.width,
+            idealWidth: isDetachedWindow ? 1360 : preferredSheetSize.width,
+            minHeight: isDetachedWindow ? 640 : preferredSheetSize.height,
+            idealHeight: isDetachedWindow ? 860 : preferredSheetSize.height
         )
+        .navigationTitle("ER 关系图 — \(target.database)\(target.schema.map { ".\($0)" } ?? "")")
         .task(id: target.id) {
             await initializeDiagram()
         }
@@ -414,9 +417,27 @@ struct ERDiagramSheet: View {
             .controlSize(.small)
             .disabled(isLoading || activeTableNames.isEmpty)
 
-            Button("关闭") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+            if !isDetachedWindow {
+                Button {
+                    let windowTarget = ERDiagramTarget(
+                        connectionID: target.connectionID,
+                        database: target.database,
+                        schema: target.schema,
+                        selectedTables: activeTableNames.isEmpty ? target.selectedTables : Array(activeTableNames).sorted()
+                    )
+                    dismiss()
+                    openWindow(id: "erd-window", value: windowTarget)
+                } label: {
+                    Label("独立窗口", systemImage: "macwindow.badge.plus")
+                }
+                .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("在独立窗口中打开 ER 关系图（支持全屏与拖到副屏）")
+
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.small)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

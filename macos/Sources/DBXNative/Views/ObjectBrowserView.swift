@@ -215,6 +215,9 @@ struct ObjectBrowserView: View {
                                 }
                             }
                             Divider()
+                            Button("生成 Mock 测试数据…") {
+                                appState.mockDataTarget = MockDataTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
+                            }
                             Button("导入向导 (CSV / Excel / JSON / TXT)…") {
                                 appState.importTarget = ImportTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }

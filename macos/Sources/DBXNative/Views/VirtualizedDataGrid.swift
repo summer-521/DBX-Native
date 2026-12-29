@@ -45,58 +45,65 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
+    func makeNSView(context: Context) -> FrozenGridContainerView {
+        let container = FrozenGridContainerView()
 
-        let tableView = SingleClickGridTableView()
-        tableView.style = .plain
-        tableView.usesAlternatingRowBackgroundColors = true
-        tableView.usesAutomaticRowHeights = false
-        tableView.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
-        tableView.rowHeight = 24
-        tableView.intercellSpacing = NSSize(width: 8, height: 2)
-        tableView.allowsColumnReordering = true
-        tableView.allowsColumnResizing = true
-        tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .noColumnAutoresizing
-        tableView.delegate = context.coordinator
-        tableView.dataSource = context.coordinator
-        tableView.target = context.coordinator
-        tableView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
-        tableView.onSingleClickCell = { [weak coordinator = context.coordinator] row, visualCol in
-            coordinator?.handleDirectSingleClick(row: row, visualCol: visualCol)
+        let makeConfiguredTable: () -> SingleClickGridTableView = {
+            let tv = SingleClickGridTableView()
+            tv.style = .plain
+            tv.usesAlternatingRowBackgroundColors = true
+            tv.usesAutomaticRowHeights = false
+            tv.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
+            tv.rowHeight = 24
+            tv.intercellSpacing = NSSize(width: 8, height: 2)
+            tv.allowsColumnReordering = true
+            tv.allowsColumnResizing = true
+            tv.allowsMultipleSelection = true
+            tv.columnAutoresizingStyle = .noColumnAutoresizing
+            tv.delegate = context.coordinator
+            tv.dataSource = context.coordinator
+            tv.target = context.coordinator
+            tv.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
+            tv.onSingleClickCell = { [weak coordinator = context.coordinator, weak tv] row, visualCol in
+                guard let tv else { return }
+                coordinator?.handleDirectSingleClick(in: tv, row: row, visualCol: visualCol)
+            }
+            tv.onCommandClickCell = { [weak coordinator = context.coordinator, weak tv] row, visualCol in
+                guard let tv else { return false }
+                return coordinator?.handleCommandClick(in: tv, row: row, visualCol: visualCol) ?? false
+            }
+            let menu = NSMenu()
+            menu.delegate = context.coordinator
+            tv.menu = menu
+            return tv
         }
-        tableView.onCommandClickCell = { [weak coordinator = context.coordinator] row, visualCol in
-            coordinator?.handleCommandClick(row: row, visualCol: visualCol) ?? false
-        }
 
-        let menu = NSMenu()
-        menu.delegate = context.coordinator
-        tableView.menu = menu
-        context.coordinator.tableView = tableView
+        let pinnedTableView = makeConfiguredTable()
+        let mainTableView = makeConfiguredTable()
 
-        scrollView.documentView = tableView
-        context.coordinator.rebuildColumns(for: tableView, result: result)
-        context.coordinator.syncSortIndicators(on: tableView)
+        container.attach(pinnedTableView: pinnedTableView, mainTableView: mainTableView)
+        context.coordinator.containerView = container
+        context.coordinator.pinnedTableView = pinnedTableView
+        context.coordinator.tableView = mainTableView
+
+        context.coordinator.rebuildColumns(result: result)
+        context.coordinator.syncSortIndicators()
         context.coordinator.lastResultID = result.id
         context.coordinator.lastPendingEdits = pendingEdits
         context.coordinator.lastPendingInserts = pendingInserts
         context.coordinator.lastSearchQuery = searchQuery
         context.coordinator.lastSearchCaseSensitive = searchCaseSensitive
         context.coordinator.lastActiveSearchMatch = activeSearchMatch
-        return scrollView
+        return container
     }
 
-    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
-        coordinator.clearCellUndoHistory(in: scrollView.window)
+    static func dismantleNSView(_ container: FrozenGridContainerView, coordinator: Coordinator) {
+        coordinator.clearCellUndoHistory(in: container.window)
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let tableView = scrollView.documentView as? NSTableView else { return }
+    func updateNSView(_ container: FrozenGridContainerView, context: Context) {
+        guard let tableView = container.mainTableView else { return }
+        let pinnedTableView = container.pinnedTableView
         let coordinator = context.coordinator
         coordinator.parent = self
 
@@ -110,16 +117,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             || coordinator.lastSearchCaseSensitive != searchCaseSensitive
             || coordinator.lastActiveSearchMatch != activeSearchMatch
             || coordinator.lastForeignKeyTargets != foreignKeyTargets
+        let isEditingAny = tableView.editedRow != -1 || (pinnedTableView?.editedRow ?? -1) != -1
 
         if resultChanged || columnLayoutChanged {
-            coordinator.clearCellUndoHistory(in: tableView.window)
+            coordinator.clearCellUndoHistory(in: container.window)
             if coordinator.lastColumns != result.columns
                 || coordinator.lastColumnTypes != result.columnTypes
                 || columnLayoutChanged
             {
-                coordinator.rebuildColumns(for: tableView, result: result)
+                coordinator.rebuildColumns(result: result)
             } else {
-                coordinator.updateRowNumberColumnWidth(for: tableView, rowCount: totalRows)
+                coordinator.updateRowNumberColumnWidth(rowCount: totalRows)
             }
             coordinator.lastResultID = result.id
             coordinator.lastPendingEdits = pendingEdits
@@ -128,14 +136,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
             coordinator.lastActiveSearchMatch = activeSearchMatch
             coordinator.lastForeignKeyTargets = foreignKeyTargets
-            tableView.reloadData()
-        } else if insertsChanged && (tableView.editedRow == -1 || pendingInserts.count != coordinator.lastPendingInserts.count) {
-            coordinator.clearCellUndoHistory(in: tableView.window)
+            coordinator.reloadAllTables()
+        } else if insertsChanged && (!isEditingAny || pendingInserts.count != coordinator.lastPendingInserts.count) {
+            coordinator.clearCellUndoHistory(in: container.window)
             let prevInsertCount = coordinator.lastPendingInserts.count
             coordinator.lastPendingInserts = pendingInserts
             coordinator.lastPendingEdits = pendingEdits
-            coordinator.updateRowNumberColumnWidth(for: tableView, rowCount: totalRows)
-            tableView.reloadData()
+            coordinator.updateRowNumberColumnWidth(rowCount: totalRows)
+            coordinator.reloadAllTables()
             if pendingInserts.count > prevInsertCount && totalRows > 0 {
                 let targetRow = totalRows - 1
                 tableView.layoutSubtreeIfNeeded()
@@ -145,21 +153,23 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     tableView.scrollRowToVisible(targetRow)
                 }
             }
-        } else if editsChanged && tableView.editedRow == -1 {
+        } else if editsChanged && !isEditingAny {
             let changedCoords = Set(coordinator.lastPendingEdits.keys).symmetricDifference(pendingEdits.keys)
                 .union(pendingEdits.keys.filter { coordinator.lastPendingEdits[$0] != pendingEdits[$0] })
             coordinator.lastPendingEdits = pendingEdits
 
             if !changedCoords.isEmpty && changedCoords.count <= 20 {
                 let rows = IndexSet(changedCoords.map(\.row))
-                let cols = IndexSet(changedCoords.compactMap { coordinator.tableColumnIndex(forDataCol: $0.col, in: tableView) })
-                if !cols.isEmpty {
-                    tableView.reloadData(forRowIndexes: rows, columnIndexes: cols)
+                for tv in coordinator.activeTableViews {
+                    let cols = IndexSet(changedCoords.compactMap { coordinator.tableColumnIndex(forDataCol: $0.col, in: tv) })
+                    if !cols.isEmpty {
+                        tv.reloadData(forRowIndexes: rows, columnIndexes: cols)
+                    }
                 }
             } else {
-                tableView.reloadData()
+                coordinator.reloadAllTables()
             }
-        } else if searchChanged && tableView.editedRow == -1 {
+        } else if searchChanged && !isEditingAny {
             let queryOrCaseChanged = coordinator.lastSearchQuery != searchQuery
                 || coordinator.lastSearchCaseSensitive != searchCaseSensitive
                 || coordinator.lastForeignKeyTargets != foreignKeyTargets
@@ -169,20 +179,24 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             let prevMatch = coordinator.lastActiveSearchMatch
             coordinator.lastActiveSearchMatch = activeSearchMatch
             if queryOrCaseChanged {
-                tableView.reloadData()
+                coordinator.reloadAllTables()
             } else {
                 var rowsToReload = IndexSet()
-                var colsToReload = IndexSet()
-                for m in [prevMatch, activeSearchMatch].compactMap({ $0 }) {
-                    if m.row >= 0, m.row < totalRows {
-                        rowsToReload.insert(m.row)
-                    }
-                    if let visualCol = coordinator.tableColumnIndex(forDataCol: m.col, in: tableView) {
-                        colsToReload.insert(visualCol)
-                    }
+                for m in [prevMatch, activeSearchMatch].compactMap({ $0 }) where m.row >= 0 && m.row < totalRows {
+                    rowsToReload.insert(m.row)
                 }
-                if !rowsToReload.isEmpty && !colsToReload.isEmpty {
-                    tableView.reloadData(forRowIndexes: rowsToReload, columnIndexes: colsToReload)
+                if !rowsToReload.isEmpty {
+                    for tv in coordinator.activeTableViews {
+                        var colsToReload = IndexSet()
+                        for m in [prevMatch, activeSearchMatch].compactMap({ $0 }) {
+                            if let visualCol = coordinator.tableColumnIndex(forDataCol: m.col, in: tv) {
+                                colsToReload.insert(visualCol)
+                            }
+                        }
+                        if !colsToReload.isEmpty {
+                            tv.reloadData(forRowIndexes: rowsToReload, columnIndexes: colsToReload)
+                        }
+                    }
                 }
             }
             if let match = activeSearchMatch, match != prevMatch,
@@ -195,14 +209,152 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
         }
 
-        coordinator.syncSortIndicatorsIfNeeded(on: tableView)
+        coordinator.syncSortIndicatorsIfNeeded()
 
         if let row = selectedRowIndex, row >= 0, row < totalRows {
             if tableView.selectedRowIndexes.count <= 1 && tableView.selectedRow != row {
-                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                coordinator.selectRowIndexesAcrossTables(IndexSet(integer: row))
             }
         } else if selectedRowIndex == nil && !tableView.selectedRowIndexes.isEmpty {
-            tableView.deselectAll(nil)
+            coordinator.deselectAllAcrossTables()
+        }
+    }
+
+    /// 承载左侧冻结列（`pinnedScrollView`）与右侧横向滚动列（`mainScrollView`）的容器，实现真正不随横向滚动的列固定
+    final class FrozenGridContainerView: NSView {
+        let pinnedScrollView = NSScrollView()
+        let mainScrollView = NSScrollView()
+        private let separatorView = NSView()
+
+        weak var pinnedTableView: NSTableView?
+        weak var mainTableView: NSTableView?
+        private var hasFrozenColumns: Bool = false
+        private var isSyncingVerticalScroll: Bool = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setupViews()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            setupViews()
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        private func setupViews() {
+            pinnedScrollView.hasVerticalScroller = false
+            pinnedScrollView.hasHorizontalScroller = false
+            pinnedScrollView.autohidesScrollers = true
+            pinnedScrollView.borderType = .noBorder
+            pinnedScrollView.isHidden = true
+
+            mainScrollView.hasVerticalScroller = true
+            mainScrollView.hasHorizontalScroller = true
+            mainScrollView.autohidesScrollers = true
+            mainScrollView.borderType = .noBorder
+
+            separatorView.wantsLayer = true
+            separatorView.layer?.backgroundColor = NSColor.separatorColor.cgColor
+            separatorView.isHidden = true
+
+            addSubview(mainScrollView)
+            addSubview(pinnedScrollView)
+            addSubview(separatorView)
+        }
+
+        func attach(pinnedTableView: NSTableView, mainTableView: NSTableView) {
+            self.pinnedTableView = pinnedTableView
+            self.mainTableView = mainTableView
+            pinnedScrollView.documentView = pinnedTableView
+            mainScrollView.documentView = mainTableView
+
+            pinnedScrollView.contentView.postsBoundsChangedNotifications = true
+            mainScrollView.contentView.postsBoundsChangedNotifications = true
+
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleMainScrollBoundsChanged(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: mainScrollView.contentView
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handlePinnedScrollBoundsChanged(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: pinnedScrollView.contentView
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handlePinnedColumnResized(_:)),
+                name: NSTableView.columnDidResizeNotification,
+                object: pinnedTableView
+            )
+        }
+
+        func setHasFrozenColumns(_ frozen: Bool) {
+            hasFrozenColumns = frozen
+            pinnedScrollView.isHidden = !frozen
+            separatorView.isHidden = !frozen
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+
+        override func layout() {
+            super.layout()
+            let totalW = bounds.width
+            let totalH = bounds.height
+            guard totalW > 0, totalH > 0 else { return }
+
+            if hasFrozenColumns, let pinnedTV = pinnedTableView, !pinnedTV.tableColumns.isEmpty {
+                let rawPinnedW = pinnedTV.tableColumns.reduce(CGFloat(0)) { acc, col in
+                    acc + col.width + pinnedTV.intercellSpacing.width
+                }
+                let maxPinnedW = max(120, floor(totalW * 0.62))
+                let pinnedW = min(ceil(rawPinnedW), maxPinnedW)
+                let sepW: CGFloat = 1
+
+                pinnedScrollView.frame = NSRect(x: 0, y: 0, width: pinnedW, height: totalH)
+                separatorView.frame = NSRect(x: pinnedW, y: 0, width: sepW, height: totalH)
+                mainScrollView.frame = NSRect(x: pinnedW + sepW, y: 0, width: max(0, totalW - pinnedW - sepW), height: totalH)
+            } else {
+                pinnedScrollView.frame = .zero
+                separatorView.frame = .zero
+                mainScrollView.frame = bounds
+            }
+        }
+
+        @objc private func handleMainScrollBoundsChanged(_ note: Notification) {
+            guard hasFrozenColumns, !isSyncingVerticalScroll else { return }
+            isSyncingVerticalScroll = true
+            let y = mainScrollView.contentView.bounds.origin.y
+            let pinnedOrigin = NSPoint(x: pinnedScrollView.contentView.bounds.origin.x, y: y)
+            if pinnedScrollView.contentView.bounds.origin.y != y {
+                pinnedScrollView.contentView.scroll(to: pinnedOrigin)
+                pinnedScrollView.reflectScrolledClipView(pinnedScrollView.contentView)
+            }
+            isSyncingVerticalScroll = false
+        }
+
+        @objc private func handlePinnedScrollBoundsChanged(_ note: Notification) {
+            guard hasFrozenColumns, !isSyncingVerticalScroll else { return }
+            isSyncingVerticalScroll = true
+            let y = pinnedScrollView.contentView.bounds.origin.y
+            let mainOrigin = NSPoint(x: mainScrollView.contentView.bounds.origin.x, y: y)
+            if mainScrollView.contentView.bounds.origin.y != y {
+                mainScrollView.contentView.scroll(to: mainOrigin)
+                mainScrollView.reflectScrolledClipView(mainScrollView.contentView)
+            }
+            isSyncingVerticalScroll = false
+        }
+
+        @objc private func handlePinnedColumnResized(_ note: Notification) {
+            guard hasFrozenColumns else { return }
+            needsLayout = true
+            layoutSubtreeIfNeeded()
         }
     }
 
@@ -586,10 +738,55 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastActiveSearchMatch: CellCoordinate? = nil
         var lastSortColumn: String? = nil
         var lastSortAscending: Bool = true
+        weak var containerView: FrozenGridContainerView?
+        weak var pinnedTableView: NSTableView?
         weak var tableView: NSTableView?
+        private var isSyncingSelection = false
         private var datePickerPopover: NSPopover?
         private weak var activeAccessoryCell: FastGridCellView?
         private var isCommittingDatePicker = false
+
+        var activeTableViews: [NSTableView] {
+            var list: [NSTableView] = []
+            if let pinned = pinnedTableView, !pinned.tableColumns.isEmpty {
+                list.append(pinned)
+            }
+            if let main = tableView {
+                list.append(main)
+            }
+            return list
+        }
+
+        func reloadAllTables() {
+            for tv in activeTableViews {
+                tv.reloadData()
+            }
+        }
+
+        func selectRowIndexesAcrossTables(_ indexes: IndexSet) {
+            isSyncingSelection = true
+            for tv in activeTableViews {
+                tv.selectRowIndexes(indexes, byExtendingSelection: false)
+            }
+            isSyncingSelection = false
+        }
+
+        func deselectAllAcrossTables() {
+            isSyncingSelection = true
+            for tv in activeTableViews {
+                tv.deselectAll(nil)
+            }
+            isSyncingSelection = false
+        }
+
+        private func tableAndVisualCol(forDataCol dataCol: Int) -> (NSTableView, Int)? {
+            for tv in activeTableViews {
+                if let visual = tableColumnIndex(forDataCol: dataCol, in: tv) {
+                    return (tv, visual)
+                }
+            }
+            return nil
+        }
 
         init(_ parent: VirtualizedDataGrid) {
             self.parent = parent
@@ -607,75 +804,111 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         private func visibleDataColumnIndices() -> [Int] {
-            guard let tableView else {
+            let tables = activeTableViews
+            guard !tables.isEmpty else {
                 return parent.result.columns.indices.filter { idx in
                     let name = parent.result.columns[idx]
                     return name != Self.internalCTIDColumn && !parent.hiddenColumns.contains(name)
                 }
             }
-            return tableView.tableColumns.compactMap { dataColIndex(for: $0) }
-                .filter { $0 >= 0 && $0 < parent.result.columns.count && parent.result.columns[$0] != Self.internalCTIDColumn }
+            return tables.flatMap { tv in
+                tv.tableColumns.compactMap { dataColIndex(for: $0) }
+            }
+            .filter { $0 >= 0 && $0 < parent.result.columns.count && parent.result.columns[$0] != Self.internalCTIDColumn }
         }
 
         private func rowNumberWidth(for rowCount: Int) -> CGFloat {
             max(44, CGFloat(String(max(1, rowCount)).count * 9 + 24))
         }
 
-        func updateRowNumberColumnWidth(for tableView: NSTableView, rowCount: Int) {
-            guard let numCol = tableView.tableColumns.first(where: { $0.identifier == Self.rowNumberColumnID }) else { return }
-            numCol.width = rowNumberWidth(for: rowCount)
-        }
-
-        func rebuildColumns(for tableView: NSTableView, result: QueryResultSet) {
-            var preservedWidths: [String: CGFloat] = [:]
-            for existingCol in tableView.tableColumns {
-                if let oldIdx = dataColIndex(for: existingCol), oldIdx < lastColumns.count {
-                    preservedWidths[lastColumns[oldIdx]] = existingCol.width
+        func updateRowNumberColumnWidth(rowCount: Int) {
+            let w = rowNumberWidth(for: rowCount)
+            for tv in activeTableViews {
+                if let numCol = tv.tableColumns.first(where: { $0.identifier == Self.rowNumberColumnID }) {
+                    numCol.width = w
                 }
             }
-            for col in tableView.tableColumns {
-                tableView.removeTableColumn(col)
+            containerView?.needsLayout = true
+        }
+
+        func rebuildColumns(result: QueryResultSet) {
+            guard let mainTable = tableView else { return }
+            let pinnedTable = pinnedTableView
+
+            // 保留用户在两张表中手动拖宽过的列宽
+            var preservedWidths: [String: CGFloat] = [:]
+            for tv in [pinnedTable, mainTable].compactMap({ $0 }) {
+                for existingCol in tv.tableColumns {
+                    if let oldIdx = dataColIndex(for: existingCol), oldIdx < lastColumns.count {
+                        preservedWidths[lastColumns[oldIdx]] = existingCol.width
+                    }
+                }
+                for col in tv.tableColumns {
+                    tv.removeTableColumn(col)
+                }
             }
 
-            let numCol = NSTableColumn(identifier: Self.rowNumberColumnID)
-            numCol.title = "#"
-            numCol.headerCell.alignment = .right
-            numCol.width = rowNumberWidth(for: result.rows.count)
-            numCol.minWidth = 40
-            numCol.maxWidth = 100
-            numCol.resizingMask = [.userResizingMask]
-            tableView.addTableColumn(numCol)
-
             let pinnedSet = Set(parent.pinnedColumns)
-            var orderedIndices: [Int] = []
-            // 1. 固定列优先排在序号列右侧
+            var pinnedIndices: [Int] = []
             for pinnedName in parent.pinnedColumns {
                 if pinnedName != Self.internalCTIDColumn,
                    !parent.hiddenColumns.contains(pinnedName),
                    let idx = result.columns.firstIndex(of: pinnedName)
                 {
-                    orderedIndices.append(idx)
+                    pinnedIndices.append(idx)
                 }
             }
-            // 2. 其余可见列按原始顺序排列
+            var normalIndices: [Int] = []
             for (idx, name) in result.columns.enumerated() {
                 if name == Self.internalCTIDColumn || parent.hiddenColumns.contains(name) || pinnedSet.contains(name) {
                     continue
                 }
-                orderedIndices.append(idx)
+                normalIndices.append(idx)
             }
 
-            for idx in orderedIndices {
+            let makeRowNumberCol: () -> NSTableColumn = {
+                let numCol = NSTableColumn(identifier: Self.rowNumberColumnID)
+                numCol.title = "#"
+                numCol.headerCell.alignment = .right
+                numCol.width = self.rowNumberWidth(for: result.rows.count)
+                numCol.minWidth = 40
+                numCol.maxWidth = 100
+                numCol.resizingMask = [.userResizingMask]
+                return numCol
+            }
+
+            let makeDataCol: (Int, Bool) -> NSTableColumn = { idx, isPinned in
                 let name = result.columns[idx]
                 let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("col_\(idx)"))
                 let typeLabel = idx < result.columnTypes.count ? " (\(result.columnTypes[idx]))" : ""
-                let pinPrefix = pinnedSet.contains(name) ? "📌 " : ""
+                let pinPrefix = isPinned ? "📌 " : ""
                 col.title = pinPrefix + name + typeLabel
                 col.width = preservedWidths[name] ?? max(120, min(260, CGFloat(name.count * 10 + 70)))
                 col.minWidth = 70
                 col.resizingMask = [.userResizingMask]
-                tableView.addTableColumn(col)
+                return col
             }
+
+            let useFrozenPane = !pinnedIndices.isEmpty && pinnedTable != nil
+            if useFrozenPane, let pinnedTable {
+                // 左侧冻结区：# 序号列 + 固定列（不随横向滚动移动）
+                pinnedTable.addTableColumn(makeRowNumberCol())
+                for idx in pinnedIndices {
+                    pinnedTable.addTableColumn(makeDataCol(idx, true))
+                }
+                // 右侧滚动区：未固定列
+                for idx in normalIndices {
+                    mainTable.addTableColumn(makeDataCol(idx, false))
+                }
+                containerView?.setHasFrozenColumns(true)
+            } else {
+                mainTable.addTableColumn(makeRowNumberCol())
+                for idx in normalIndices {
+                    mainTable.addTableColumn(makeDataCol(idx, false))
+                }
+                containerView?.setHasFrozenColumns(false)
+            }
+
             lastColumns = result.columns
             lastColumnTypes = result.columnTypes
             lastHiddenColumns = parent.hiddenColumns
@@ -683,25 +916,27 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             lastSortColumn = nil
         }
 
-        func syncSortIndicatorsIfNeeded(on tableView: NSTableView) {
+        func syncSortIndicatorsIfNeeded() {
             if lastSortColumn == parent.sortColumn && lastSortAscending == parent.sortAscending {
                 return
             }
-            syncSortIndicators(on: tableView)
+            syncSortIndicators()
         }
 
-        func syncSortIndicators(on tableView: NSTableView) {
+        func syncSortIndicators() {
             lastSortColumn = parent.sortColumn
             lastSortAscending = parent.sortAscending
-            for tableColumn in tableView.tableColumns {
-                if let idx = dataColIndex(for: tableColumn),
-                   let sortCol = parent.sortColumn,
-                   idx < parent.result.columns.count,
-                   parent.result.columns[idx] == sortCol {
-                    let img = parent.sortAscending ? Self.sortAscImage : Self.sortDescImage
-                    tableView.setIndicatorImage(img, in: tableColumn)
-                } else {
-                    tableView.setIndicatorImage(nil, in: tableColumn)
+            for tv in activeTableViews {
+                for tableColumn in tv.tableColumns {
+                    if let idx = dataColIndex(for: tableColumn),
+                       let sortCol = parent.sortColumn,
+                       idx < parent.result.columns.count,
+                       parent.result.columns[idx] == sortCol {
+                        let img = parent.sortAscending ? Self.sortAscImage : Self.sortDescImage
+                        tv.setIndicatorImage(img, in: tableColumn)
+                    } else {
+                        tv.setIndicatorImage(nil, in: tableColumn)
+                    }
                 }
             }
         }
@@ -1037,12 +1272,11 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         private func beginEditing(row: Int, dataCol: Int) {
             guard isColumnEditable(dataCol),
-                  let tableView,
                   row >= 0, dataCol >= 0,
                   row < totalRowCount,
                   dataCol < parent.result.columns.count,
-                  let visualCol = tableColumnIndex(forDataCol: dataCol, in: tableView),
-                  let cell = tableView.view(atColumn: visualCol, row: row, makeIfNecessary: true) as? FastGridCellView,
+                  let (targetTV, visualCol) = tableAndVisualCol(forDataCol: dataCol),
+                  let cell = targetTV.view(atColumn: visualCol, row: row, makeIfNecessary: true) as? FastGridCellView,
                   let tf = cell.textField as? EditableGridTextField
             else {
                 return
@@ -1108,27 +1342,25 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
             tf.isEditable = true
             tf.isSelectable = true
-            tableView.window?.makeFirstResponder(tf)
-            clearCellUndoHistory(for: tf.currentEditor(), in: tableView.window)
+            targetTV.window?.makeFirstResponder(tf)
+            clearCellUndoHistory(for: tf.currentEditor(), in: targetTV.window)
             tf.currentEditor()?.selectAll(nil)
         }
 
-        func handleDirectSingleClick(row: Int, visualCol: Int) {
+        func handleDirectSingleClick(in sourceTable: NSTableView, row: Int, visualCol: Int) {
             guard parent.isEditable,
                   parent.singleClickToEdit,
-                  let tableView,
                   row >= 0, row < totalRowCount,
-                  visualCol >= 0, visualCol < tableView.tableColumns.count,
-                  let dataCol = dataColIndex(for: tableView.tableColumns[visualCol])
+                  visualCol >= 0, visualCol < sourceTable.tableColumns.count,
+                  let dataCol = dataColIndex(for: sourceTable.tableColumns[visualCol])
             else { return }
             beginEditing(row: row, dataCol: dataCol)
         }
 
-        func handleCommandClick(row: Int, visualCol: Int) -> Bool {
-            guard let tableView,
-                  row >= 0, row < parent.result.rows.count,
-                  visualCol >= 0, visualCol < tableView.tableColumns.count,
-                  let dataCol = dataColIndex(for: tableView.tableColumns[visualCol]),
+        func handleCommandClick(in sourceTable: NSTableView, row: Int, visualCol: Int) -> Bool {
+            guard row >= 0, row < parent.result.rows.count,
+                  visualCol >= 0, visualCol < sourceTable.tableColumns.count,
+                  let dataCol = dataColIndex(for: sourceTable.tableColumns[visualCol]),
                   dataCol >= 0, dataCol < parent.result.columns.count,
                   let onJump = parent.onForeignKeyJump
             else { return false }
@@ -1141,20 +1373,19 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         @objc func handleDoubleClick(_ sender: Any?) {
-            guard let tableView else { return }
-            let clickedRow = tableView.clickedRow
-            let clickedCol = tableView.clickedColumn
+            guard let sourceTable = (sender as? NSTableView) ?? tableView else { return }
+            let clickedRow = sourceTable.clickedRow
+            let clickedCol = sourceTable.clickedColumn
             guard clickedRow >= 0,
                   clickedCol >= 0,
-                  clickedCol < tableView.tableColumns.count,
-                  let dataCol = dataColIndex(for: tableView.tableColumns[clickedCol])
+                  clickedCol < sourceTable.tableColumns.count,
+                  let dataCol = dataColIndex(for: sourceTable.tableColumns[clickedCol])
             else { return }
             beginEditing(row: clickedRow, dataCol: dataCol)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             guard let tf = control as? EditableGridTextField,
-                  let tableView,
                   tf.rowIndex >= 0,
                   tf.colIndex >= 0
             else {
@@ -1170,9 +1401,12 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return false
             }
 
-            let dataVisualCols: [(visual: Int, data: Int)] = tableView.tableColumns.enumerated().compactMap { idx, col in
-                guard let dataCol = dataColIndex(for: col) else { return nil }
-                return (idx, dataCol)
+            // 跨冻结列与滚动列统一按视觉顺序 Tab 跳转
+            let dataVisualCols: [(table: NSTableView, visual: Int, data: Int)] = activeTableViews.flatMap { tv in
+                tv.tableColumns.enumerated().compactMap { idx, col in
+                    guard let dataCol = dataColIndex(for: col) else { return nil }
+                    return (tv, idx, dataCol)
+                }
             }
             guard let currentPos = dataVisualCols.firstIndex(where: { $0.data == tf.colIndex }) else {
                 return false
@@ -1185,9 +1419,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     targetRow += 1
                     targetPos = 0
                 } else {
-                    targetPos = dataVisualCols.count - 1
-                    // Already at very last cell; just commit edit.
-                    tableView.window?.makeFirstResponder(tableView)
+                    tf.window?.makeFirstResponder(tableView)
                     return true
                 }
             } else if targetPos < 0 {
@@ -1195,26 +1427,23 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     targetRow -= 1
                     targetPos = dataVisualCols.count - 1
                 } else {
-                    tableView.window?.makeFirstResponder(tableView)
+                    tf.window?.makeFirstResponder(tableView)
                     return true
                 }
             }
 
-            let targetVisualCol = dataVisualCols[targetPos].visual
-            let targetDataCol = dataVisualCols[targetPos].data
-
-            // Commit current cell edit first, then jump to the target cell on the next run-loop turn.
+            let targetEntry = dataVisualCols[targetPos]
             dismissDatePickerPopover()
-            tableView.window?.makeFirstResponder(tableView)
-            DispatchQueue.main.async { [weak self, weak tableView] in
-                guard let self, let tableView,
+            tf.window?.makeFirstResponder(targetEntry.table)
+            DispatchQueue.main.async { [weak self, weak targetTV = targetEntry.table] in
+                guard let self, let targetTV,
                       targetRow >= 0, targetRow < self.totalRowCount,
-                      targetVisualCol < tableView.tableColumns.count
+                      targetEntry.visual < targetTV.tableColumns.count
                 else { return }
-                tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
-                tableView.scrollRowToVisible(targetRow)
-                tableView.scrollColumnToVisible(targetVisualCol)
-                self.beginEditing(row: targetRow, dataCol: targetDataCol)
+                self.selectRowIndexesAcrossTables(IndexSet(integer: targetRow))
+                targetTV.scrollRowToVisible(targetRow)
+                targetTV.scrollColumnToVisible(targetEntry.visual)
+                self.beginEditing(row: targetRow, dataCol: targetEntry.data)
             }
             return true
         }
@@ -1262,18 +1491,29 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard let tableView = notification.object as? NSTableView else { return }
-            let row = tableView.selectedRow
+            guard !isSyncingSelection,
+                  let sourceTable = notification.object as? NSTableView
+            else { return }
+            let indexes = sourceTable.selectedRowIndexes
+            isSyncingSelection = true
+            for tv in activeTableViews where tv !== sourceTable {
+                if tv.selectedRowIndexes != indexes {
+                    tv.selectRowIndexes(indexes, byExtendingSelection: false)
+                }
+            }
+            isSyncingSelection = false
+
+            let row = sourceTable.selectedRow
             let next: Int? = row >= 0 ? row : nil
             if parent.selectedRowIndex != next {
                 parent.selectedRowIndex = next
             }
-            let selectedRows = tableView.selectedRowIndexes
+            let selectedRows = indexes
                 .filter { $0 >= 0 && $0 < parent.result.rows.count }
                 .sorted()
-            let clickedCol = tableView.clickedColumn
-            let dataCol: Int? = (clickedCol >= 0 && clickedCol < tableView.tableColumns.count)
-                ? dataColIndex(for: tableView.tableColumns[clickedCol])
+            let clickedCol = sourceTable.clickedColumn
+            let dataCol: Int? = (clickedCol >= 0 && clickedCol < sourceTable.tableColumns.count)
+                ? dataColIndex(for: sourceTable.tableColumns[clickedCol])
                 : nil
             parent.onSelectionChanged?(selectedRows, dataCol)
         }
@@ -1282,7 +1522,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
-            guard let tableView else { return }
+            let sourceTable: NSTableView? = (menu === pinnedTableView?.menu) ? pinnedTableView : tableView
+            guard let tableView = sourceTable else { return }
             let clickedRow = tableView.clickedRow
             let clickedCol = tableView.clickedColumn
             guard clickedRow >= 0,

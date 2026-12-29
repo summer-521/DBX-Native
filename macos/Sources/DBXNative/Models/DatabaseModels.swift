@@ -442,6 +442,14 @@ struct NamedQueryResult: Identifiable, Sendable {
     var result: QueryResultSet
 }
 
+struct PinnedQueryResult: Identifiable, Sendable {
+    let id: UUID = UUID()
+    var title: String
+    let sql: String
+    let pinnedAt: Date
+    let result: QueryResultSet
+}
+
 struct QueryLogEntry: Identifiable, Sendable {
     let id: UUID = UUID()
     let timestamp: Date
@@ -557,6 +565,8 @@ final class SQLWorkspaceTab: Identifiable {
     var result: QueryResultSet?
     var resultSets: [NamedQueryResult] = []
     var activeResultIndex: Int = 0
+    var pinnedResults: [PinnedQueryResult] = []
+    var activePinnedResultID: UUID? = nil
     var executionLogs: [QueryLogEntry] = []
     var showingMessages: Bool = false
     var manualTransactionMode: Bool = false

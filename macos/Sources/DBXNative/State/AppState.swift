@@ -165,6 +165,8 @@ final class AppState {
     var editingProfile: ConnectionProfile?
     var createDatabaseTarget: ConnectionProfile?
     var editDatabaseTarget: EditDatabaseTarget?
+    var mockDataTarget: MockDataTarget?
+    var detachedTabIDs: Set<UUID> = []
     var queryHistory: [QueryHistoryItem] = []
     var savedQueries: [SavedQueryItem] = []
 
@@ -677,6 +679,25 @@ final class AppState {
             persistSessionTabs(sync: true)
         }
         AppStorageFiles.flush()
+    }
+
+    func detachTab(id: UUID) {
+        detachedTabIDs.insert(id)
+        if activeTabID == id {
+            activeTabID = sqlTabs.first(where: { !detachedTabIDs.contains($0.id) })?.id
+            if activeTabID == nil {
+                showingObjectBrowser = true
+            }
+        }
+    }
+
+    func reattachTab(id: UUID, activate: Bool = false) {
+        detachedTabIDs.remove(id)
+        if activate, sqlTabs.contains(where: { $0.id == id }) {
+            showingObjectBrowser = false
+            activeDesignerID = nil
+            activeTabID = id
+        }
     }
 
     func persistSessionTabs(sync: Bool = false) {

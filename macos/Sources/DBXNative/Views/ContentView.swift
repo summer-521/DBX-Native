@@ -167,6 +167,9 @@ struct ContentView: View {
         .sheet(item: $appState.dataTransferTarget) { target in
             DataTransferSheet(appState: appState, target: target)
         }
+        .sheet(item: $appState.mockDataTarget) { target in
+            MockDataGeneratorSheet(appState: appState, target: target)
+        }
         .sheet(item: $appState.pendingSQLParameterRequest) { req in
             SQLParameterPromptSheet(
                 request: req,

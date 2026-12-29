@@ -56,6 +56,7 @@ struct SQLResultPanelView: View {
     @State private var cellDetailRequest: CellDetailRequest? = nil
     @State private var explainPlanRequest: ExplainPlanRequest? = nil
     @State private var jumpToTableRequest: JumpToTableRequest? = nil
+    @State private var resultDiffRequest: ResultDiffRequest? = nil
     @State private var resultSearchText: String = ""
     @State private var resultSearchCaseSensitive: Bool = false
     @State private var resultSearchFilterRowsOnly: Bool = false
@@ -76,8 +77,18 @@ struct SQLResultPanelView: View {
         nonmutating set { resultDisplayBridge.filteredCache = newValue }
     }
 
+    private var rawTabResult: QueryResultSet? {
+        guard let tab = currentTab else { return appState.queryResult }
+        if let pinnedID = tab.activePinnedResultID,
+           let pinned = tab.pinnedResults.first(where: { $0.id == pinnedID })
+        {
+            return pinned.result
+        }
+        return tab.result
+    }
+
     private var activeDisplayResult: QueryResultSet? {
-        guard let result = appState.queryResult else { return nil }
+        guard let result = rawTabResult else { return nil }
         let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard resultSearchFilterRowsOnly, !q.isEmpty else { return result }
         if let cache = filteredGridCache,
@@ -367,6 +378,9 @@ struct SQLResultPanelView: View {
         .sheet(item: $jumpToTableRequest) { req in
             JumpToTableSheet(appState: appState, request: req)
         }
+        .sheet(item: $resultDiffRequest) { req in
+            ResultDiffSheet(request: req)
+        }
     }
 
     private func resultGridArea(tab: SQLWorkspaceTab, showExecuteButton: Bool) -> some View {
@@ -456,11 +470,12 @@ struct SQLResultPanelView: View {
                             }
                             return map
                         }()
+                        let isViewingPinned = tab.activePinnedResultID != nil
                         VirtualizedDataGrid(
                             result: displayResult,
-                            pendingEdits: isFilteringRows ? [:] : appState.pendingEdits,
-                            pendingInserts: isFilteringRows ? [] : appState.pendingInserts,
-                            isEditable: appState.canEditCurrentGrid && !isFilteringRows,
+                            pendingEdits: (isFilteringRows || isViewingPinned) ? [:] : appState.pendingEdits,
+                            pendingInserts: (isFilteringRows || isViewingPinned) ? [] : appState.pendingInserts,
+                            isEditable: appState.canEditCurrentGrid && !isFilteringRows && !isViewingPinned,
                             editableColumnNames: editableColSet,
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
@@ -789,7 +804,7 @@ struct SQLResultPanelView: View {
                 HStack(spacing: 5) {
                     if tab.resultSets.count > 1 {
                         ForEach(Array(tab.resultSets.enumerated()), id: \.element.id) { idx, item in
-                            let isActive = !tab.showingMessages && idx == tab.activeResultIndex
+                            let isActive = !tab.showingMessages && tab.activePinnedResultID == nil && idx == tab.activeResultIndex
                             Button {
                                 appState.selectResultSet(index: idx)
                             } label: {
@@ -817,12 +832,10 @@ struct SQLResultPanelView: View {
                             .buttonStyle(.plain)
                             .help(item.sql)
                         }
-                    } else if currentResult != nil {
-                        let isActive = !tab.showingMessages
+                    } else if tab.result != nil {
+                        let isActive = !tab.showingMessages && tab.activePinnedResultID == nil
                         Button {
-                            if let idx = appState.activeTabIndex {
-                                appState.sqlTabs[idx].showingMessages = false
-                            }
+                            appState.selectLiveResult(for: tab.id)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "tablecells")
@@ -841,10 +854,49 @@ struct SQLResultPanelView: View {
                         .buttonStyle(.plain)
                     }
 
+                    ForEach(tab.pinnedResults) { pin in
+                        let isPinActive = !tab.showingMessages && tab.activePinnedResultID == pin.id
+                        HStack(spacing: 4) {
+                            Button {
+                                appState.selectPinnedResult(id: pin.id, for: tab.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.orange)
+                                    Text(pin.title)
+                                        .font(.system(size: 11, weight: isPinActive ? .semibold : .medium))
+                                        .lineLimit(1)
+                                    Text("\(pin.result.rows.count) 行")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help(pin.sql)
+
+                            Button {
+                                appState.unpinResult(id: pin.id, for: tab.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("取消固定此快照")
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(
+                            isPinActive ? Color.orange.opacity(0.16) : Color.orange.opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                    }
+
                     if tab.tableName == nil {
                         let isMsgActive = tab.showingMessages
                         Button {
-                            if let idx = appState.activeTabIndex {
+                            if let idx = appState.sqlTabs.firstIndex(where: { $0.id == tab.id }) {
                                 appState.sqlTabs[idx].showingMessages = true
                             }
                         } label: {
@@ -873,7 +925,16 @@ struct SQLResultPanelView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if !tab.showingMessages, tab.tableName == nil, let inferredTable = tab.inferredTableName, appState.canEditCurrentGrid {
+            if !tab.showingMessages, tab.activePinnedResultID != nil {
+                Label("只读快照", systemImage: "pin.fill")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+            }
+
+            if !tab.showingMessages, tab.tableName == nil, tab.activePinnedResultID == nil, let inferredTable = tab.inferredTableName, appState.canEditCurrentGrid {
                 Label("可编辑: \(inferredTable)", systemImage: "pencil.circle.fill")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.green)
@@ -965,6 +1026,46 @@ struct SQLResultPanelView: View {
 
             if !tab.showingMessages, let currentResult {
                 let allUserColumns = currentResult.columns.filter { $0 != "__dbx_ctid" }
+                if !allUserColumns.isEmpty {
+                    if tab.activePinnedResultID == nil {
+                        Button {
+                            appState.pinCurrentResult(for: tab.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pin")
+                                    .font(.system(size: 10.5))
+                                Text("固定")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .frame(height: 23)
+                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help("将当前查询结果固定为快照，后续重新执行 SQL 不会覆盖它，可用于结果对比")
+                    }
+
+                    Button {
+                        openResultDiffSheet(tab: tab, currentResult: currentResult)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right.square")
+                                .font(.system(size: 10.5))
+                            Text("对比")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 23)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("对比两个结果集（如当前结果 vs 固定快照），或对比选中的两行记录")
+                }
+
                 if !currentResult.rows.isEmpty && !allUserColumns.isEmpty {
                     Button {
                         showChartSheet = true
@@ -977,12 +1078,9 @@ struct SQLResultPanelView: View {
                         }
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .frame(height: 23)
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.7)
-                        )
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .help("使用 Swift Charts 将查询结果可视化并导出图片")
@@ -996,10 +1094,10 @@ struct SQLResultPanelView: View {
                     showColumnManagerPopover.toggle()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "tablecolumns")
+                        Image(systemName: "rectangle.split.3x1")
                             .font(.system(size: 10.5))
                         Text(hiddenCount > 0 ? "列 (-\(hiddenCount))" : (pinnedCount > 0 ? "列 (📌\(pinnedCount))" : "列"))
-                            .font(.system(size: 11))
+                            .font(.system(size: 11, weight: .medium))
                     }
                     .foregroundStyle(hiddenCount > 0 || pinnedCount > 0 ? Color.accentColor : .secondary)
                     .padding(.horizontal, 7)
@@ -1057,6 +1155,8 @@ struct SQLResultPanelView: View {
                                             Image(systemName: isPinned ? "pin.fill" : "pin")
                                                 .font(.system(size: 10.5))
                                                 .foregroundStyle(isPinned ? Color.accentColor : .secondary)
+                                                .frame(width: 20, height: 20)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                         .help(isPinned ? "取消固定" : "固定到左侧")
@@ -1064,11 +1164,12 @@ struct SQLResultPanelView: View {
                                     .padding(.vertical, 2)
                                 }
                             }
+                            .padding(.trailing, 14)
                         }
                         .frame(maxHeight: 260)
                     }
                     .padding(12)
-                    .frame(width: 260)
+                    .frame(width: 280)
                 }
 
                 // 结果集 Cmd+F 搜索条（高亮跳转 + 区分大小写 + 仅显示匹配行切换）
@@ -1435,6 +1536,66 @@ struct SQLResultPanelView: View {
         .padding(.horizontal, 12)
         .frame(height: 38)
         .background(.bar)
+    }
+
+    private func openResultDiffSheet(tab: SQLWorkspaceTab, currentResult: QueryResultSet) {
+        var sources: [ResultDiffSource] = []
+        if tab.resultSets.count > 1 {
+            for item in tab.resultSets where !item.result.columns.isEmpty {
+                sources.append(ResultDiffSource(
+                    id: "rs::\(item.id.uuidString)",
+                    title: "\(item.title) (\(item.result.rows.count) 行)",
+                    result: item.result
+                ))
+            }
+        } else if let live = tab.result, !live.columns.isEmpty {
+            sources.append(ResultDiffSource(
+                id: "live",
+                title: "当前结果 (\(live.rows.count) 行)",
+                result: live
+            ))
+        }
+        for pin in tab.pinnedResults {
+            sources.append(ResultDiffSource(
+                id: "pin::\(pin.id.uuidString)",
+                title: "\(pin.title) (\(pin.result.rows.count) 行)",
+                result: pin.result
+            ))
+        }
+        if sources.isEmpty {
+            sources.append(ResultDiffSource(
+                id: "active",
+                title: "当前结果 (\(currentResult.rows.count) 行)",
+                result: currentResult
+            ))
+        }
+
+        let sortedSelected = selectedGridRows.sorted()
+        let hasTwoSelectedRows = sortedSelected.count >= 2
+        let rowA = hasTwoSelectedRows ? sourceRowIndex(forDisplayRow: sortedSelected[0]) : 0
+        let rowB = hasTwoSelectedRows
+            ? sourceRowIndex(forDisplayRow: sortedSelected[1])
+            : min(1, max(0, currentResult.rows.count - 1))
+
+        let initialMode: ResultDiffMode = (hasTwoSelectedRows || sources.count < 2) ? .twoRows : .resultSets
+        let leftID: String
+        let rightID: String
+        if let lastPin = tab.pinnedResults.last, sources.count >= 2 {
+            leftID = "pin::\(lastPin.id.uuidString)"
+            rightID = sources.first?.id ?? leftID
+        } else {
+            leftID = sources.first?.id ?? "active"
+            rightID = sources.count >= 2 ? sources[1].id : leftID
+        }
+
+        resultDiffRequest = ResultDiffRequest(
+            sources: sources,
+            initialMode: initialMode,
+            initialLeftID: leftID,
+            initialRightID: rightID,
+            initialRowA: rowA,
+            initialRowB: rowB
+        )
     }
 
 }

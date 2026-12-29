@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 /// 多标签页 SQL 工作区（标签栏、编辑器工具栏、SQLTextEditor，以及嵌入式 SQLResultPanelView）
 struct SQLWorkspacePanelView: View {
+    @Environment(\.openWindow) private var openWindow
     @Bindable var appState: AppState
     let editorController: SQLEditorController
     let resultDisplayBridge: ResultDisplayBridge
@@ -538,7 +539,7 @@ struct SQLWorkspacePanelView: View {
                     }
                 }
 
-                ForEach(appState.sqlTabs) { tab in
+                ForEach(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }) { tab in
                     let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == nil && appState.activeTabID == tab.id
                     let tabIndex = appState.sqlTabs.firstIndex(where: { $0.id == tab.id }) ?? 0
                     let hasOtherUnpinned = appState.sqlTabs.contains { $0.id != tab.id && !$0.isPinned }
@@ -605,6 +606,11 @@ struct SQLWorkspacePanelView: View {
                         )
                     )
                     .contextMenu {
+                        Button("拆出到独立窗口") {
+                            appState.detachTab(id: tab.id)
+                            openWindow(id: "detached-sql-tab", value: tab.id)
+                        }
+                        Divider()
                         Button(tab.isPinned ? "取消固定标签页" : "固定标签页") {
                             appState.togglePinTab(tab.id)
                         }

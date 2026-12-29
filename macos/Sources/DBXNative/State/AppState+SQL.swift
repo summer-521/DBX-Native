@@ -774,6 +774,7 @@ extension AppState {
             return
         }
         sqlTabs[idx].showingMessages = false
+        sqlTabs[idx].activePinnedResultID = nil
         sqlTabs[idx].activeResultIndex = index
         let selected = sqlTabs[idx].resultSets[index]
         sqlTabs[idx].result = selected.result
@@ -796,6 +797,56 @@ extension AppState {
                 )
             }
         }
+    }
+
+    func pinCurrentResult(for tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let current = sqlTabs[idx].result,
+              !current.columns.isEmpty
+        else { return }
+
+        let nextNumber = sqlTabs[idx].pinnedResults.count + 1
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let timeLabel = formatter.string(from: Date())
+        let baseName = sqlTabs[idx].effectiveEditableTableName ?? "结果"
+        let pin = PinnedQueryResult(
+            title: "Pin #\(nextNumber) · \(baseName) (\(timeLabel))",
+            sql: sqlTabs[idx].lastResultSQL ?? sqlTabs[idx].sqlText,
+            pinnedAt: Date(),
+            result: current
+        )
+        sqlTabs[idx].pinnedResults.append(pin)
+        if sqlTabs[idx].pinnedResults.count > 10 {
+            sqlTabs[idx].pinnedResults.removeFirst()
+        }
+        statusMessage = "已固定结果快照：\(pin.title)（\(current.rows.count) 行）"
+    }
+
+    func selectPinnedResult(id: UUID, for tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              sqlTabs[idx].pinnedResults.contains(where: { $0.id == id })
+        else { return }
+        sqlTabs[idx].showingMessages = false
+        sqlTabs[idx].activePinnedResultID = id
+    }
+
+    func unpinResult(id: UUID, for tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID) else { return }
+        sqlTabs[idx].pinnedResults.removeAll { $0.id == id }
+        if sqlTabs[idx].activePinnedResultID == id {
+            sqlTabs[idx].activePinnedResultID = nil
+        }
+    }
+
+    func selectLiveResult(for tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID) else { return }
+        sqlTabs[idx].showingMessages = false
+        sqlTabs[idx].activePinnedResultID = nil
     }
 
     /// 识别简单单表 SELECT（无 JOIN / UNION / GROUP BY / DISTINCT / 子查询），用于允许 SQL 查询结果直接编辑。
@@ -1416,6 +1467,7 @@ extension AppState {
                         }
 
                         sqlTabs[idx].result = displayResult
+                        sqlTabs[idx].activePinnedResultID = nil
                         sqlTabs[idx].lastResultSQL = displaySQL
                         sqlTabs[idx].pendingEdits = [:]
                         sqlTabs[idx].pendingInserts = []
