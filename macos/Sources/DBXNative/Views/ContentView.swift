@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Bindable var appState: AppState
@@ -7,6 +8,9 @@ struct ContentView: View {
     @State private var showExportPopover: Bool = false
     @State private var editorController = SQLEditorController()
     @State private var resultDisplayBridge = ResultDisplayBridge()
+    @State private var isSQLiteFileDropTargeted: Bool = false
+
+    nonisolated private static let sqliteFileExtensions: Set<String> = ["db", "sqlite", "sqlite3", "db3", "s3db"]
 
     private var windowTitle: String {
         appState.activeProfile?.name ?? "DBX Native"
@@ -14,7 +18,10 @@ struct ContentView: View {
 
     private var windowSubtitle: String {
         guard let profile = appState.activeProfile else {
-            return "MySQL · MariaDB · PostgreSQL · Redis"
+            return "MySQL · MariaDB · PostgreSQL · SQLite · Redis"
+        }
+        if profile.engine.isLocalFile {
+            return "\(profile.engine.displayName) · \(profile.displayAddress)"
         }
         if let db = appState.selectedDatabase, !db.isEmpty {
             if let schema = appState.selectedSchema, !schema.isEmpty, profile.engine == .postgresql {
@@ -22,7 +29,7 @@ struct ContentView: View {
             }
             return "\(profile.engine.displayName) · \(db)"
         }
-        return "\(profile.engine.displayName) · \(profile.host):\(profile.port)"
+        return "\(profile.engine.displayName) · \(profile.displayAddress)"
     }
 
     var body: some View {
@@ -38,6 +45,33 @@ struct ContentView: View {
         }
         .navigationTitle(windowTitle)
         .navigationSubtitle(windowSubtitle)
+        .overlay {
+            if isSQLiteFileDropTargeted {
+                ZStack {
+                    Color.accentColor.opacity(0.08)
+                    VStack(spacing: 10) {
+                        Image(systemName: "internaldrive.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(Color.accentColor)
+                        Text("松开以打开 SQLite 数据库文件")
+                            .font(.headline)
+                        Text("支持 .db / .sqlite / .sqlite3")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    )
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isSQLiteFileDropTargeted) { providers in
+            handleDroppedSQLiteFiles(providers)
+        }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
                 Button {
@@ -120,7 +154,7 @@ struct ContentView: View {
                 }
                 .help("全局快速跳转 (⌘K)")
 
-                if let active = appState.activeProfile {
+                if let active = appState.activeProfile, !active.engine.isLocalFile {
                     Button {
                         appState.processMonitorConnection = active
                     } label: {
@@ -148,6 +182,9 @@ struct ContentView: View {
         }
         .sheet(item: $appState.editDatabaseTarget) { target in
             EditDatabaseSheet(appState: appState, target: target)
+        }
+        .sheet(item: $appState.visibleDatabasesTarget) { conn in
+            VisibleDatabasesSheet(appState: appState, connection: conn)
         }
         .sheet(item: $appState.importTarget) { target in
             ImportDataSheet(appState: appState, target: target)
@@ -304,7 +341,7 @@ struct ContentView: View {
                     .foregroundStyle(bannerColor)
             }
             Spacer()
-            Text("\(profile.name) · \(profile.host):\(profile.port)")
+            Text("\(profile.name) · \(profile.displayAddress)")
                 .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(.secondary)
         }
@@ -323,8 +360,11 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text("DBX Native")
                 .font(.largeTitle.weight(.semibold))
-            Text("原生 macOS 26 数据库客户端，支持 MySQL、MariaDB、PostgreSQL 与 Redis")
+            Text("原生 macOS 数据库客户端，支持 MySQL、MariaDB、PostgreSQL、SQLite 与 Redis")
                 .foregroundStyle(.secondary)
+            Text("可将 .db / .sqlite / .sqlite3 文件直接拖入窗口快速打开")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
             GlassEffectContainer(spacing: 12) {
                 HStack(spacing: 12) {
                     Button {
@@ -341,6 +381,28 @@ struct ContentView: View {
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func handleDroppedSQLiteFiles(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        for provider in matching {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL? = {
+                    if let data = item as? Data {
+                        return URL(dataRepresentation: data, relativeTo: nil)
+                    }
+                    return item as? URL
+                }()
+                guard let url, url.isFileURL else { return }
+                let ext = url.pathExtension.lowercased()
+                guard Self.sqliteFileExtensions.contains(ext) else { return }
+                Task { @MainActor in
+                    await appState.openSQLiteFile(url: url)
+                }
+            }
+        }
+        return true
     }
 }
 

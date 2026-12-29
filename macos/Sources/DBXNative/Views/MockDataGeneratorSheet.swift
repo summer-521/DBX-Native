@@ -71,6 +71,7 @@ struct MockDataGeneratorSheet: View {
     @State private var errorMessage: String? = nil
     @State private var generateTask: Task<Void, Never>? = nil
 
+    private var targetEngine: DatabaseEngine { appState.engine(for: target.connectionID) }
     private var isPG: Bool { appState.isPostgreSQL(connectionID: target.connectionID) }
     private var isReadOnly: Bool { appState.isReadOnlyConnection(target.connectionID) }
 
@@ -520,12 +521,12 @@ struct MockDataGeneratorSheet: View {
                 let refTbl = parts[0]
                 let refCol = parts[1]
                 let qualified = SQLBuilder.qualifiedTableTarget(
-                    isPG: isPG,
+                    engine: targetEngine,
                     database: target.database,
                     schema: target.schema,
                     tableName: refTbl
                 )
-                let colIdent = SQLBuilder.quoteIdent(refCol, isPG: isPG)
+                let colIdent = SQLBuilder.quoteIdent(refCol, engine: targetEngine)
                 let sampleSQL = "SELECT DISTINCT \(colIdent) FROM \(qualified) WHERE \(colIdent) IS NOT NULL LIMIT 500"
                 if let res = try? await appState.backend.executeSQL(
                     connectionId: target.connectionID,
@@ -572,14 +573,14 @@ struct MockDataGeneratorSheet: View {
         let cols = activeConfigs
         let pools = fkSamplePools
         let nullRate = nullRatePercent
-        let dstPG = isPG
+        let dstEngine = targetEngine
         let backend = appState.backend
         let connID = target.connectionID
         let db = target.database
         let sch = target.schema
         let tbl = target.tableName
-        let qualified = SQLBuilder.qualifiedTableTarget(isPG: dstPG, database: db, schema: sch, tableName: tbl)
-        let colListSQL = cols.map { SQLBuilder.quoteIdent($0.column.name, isPG: dstPG) }.joined(separator: ", ")
+        let qualified = SQLBuilder.qualifiedTableTarget(engine: dstEngine, database: db, schema: sch, tableName: tbl)
+        let colListSQL = cols.map { SQLBuilder.quoteIdent($0.column.name, engine: dstEngine) }.joined(separator: ", ")
 
         isRunning = true
         insertedRows = 0
@@ -605,7 +606,7 @@ struct MockDataGeneratorSheet: View {
                                 fkPools: pools,
                                 nullRatePercent: nullRate
                             )
-                            let literals = row.map { SQLBuilder.sqlLiteral($0, isPG: dstPG) }.joined(separator: ", ")
+                            let literals = row.map { SQLBuilder.sqlLiteral($0, engine: dstEngine) }.joined(separator: ", ")
                             tuples.append("(\(literals))")
                         }
                         return "INSERT INTO \(qualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))"

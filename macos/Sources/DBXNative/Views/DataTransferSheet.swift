@@ -372,6 +372,10 @@ struct DataTransferSheet: View {
         let mode = transferMode
         let batch = max(50, batchSize)
         let skipErrors = continueOnError
+        let srcEngine = sourceProfile?.engine ?? .mysql
+        let dstEngine = targetProfile?.engine ?? .mysql
+        let srcDoubleQuotes = srcEngine.usesDoubleQuoteIdentifiers
+        let dstDoubleQuotes = dstEngine.usesDoubleQuoteIdentifiers
         let backend = appState.backend
 
         isRunning = true
@@ -384,13 +388,13 @@ struct DataTransferSheet: View {
             let started = Date()
             do {
                 let srcQualified = SQLBuilder.qualifiedTableTarget(
-                    isPG: srcPG,
+                    engine: srcEngine,
                     database: srcDB,
                     schema: srcSch,
                     tableName: srcTbl
                 )
                 let dstQualified = SQLBuilder.qualifiedTableTarget(
-                    isPG: dstPG,
+                    engine: dstEngine,
                     database: dstDB,
                     schema: dstSch,
                     tableName: dstTbl
@@ -404,7 +408,7 @@ struct DataTransferSheet: View {
                     table: srcTbl
                 )) ?? []
                 let pkOrderClause: String = {
-                    let pks = srcCols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: srcPG) }
+                    let pks = srcCols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: srcDoubleQuotes) }
                     return pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
                 }()
 
@@ -415,7 +419,8 @@ struct DataTransferSheet: View {
                             targetQualified: dstQualified,
                             columns: srcCols,
                             sourceIsPG: srcPG,
-                            targetIsPG: dstPG
+                            targetIsPG: dstPG,
+                            targetDoubleQuotes: dstDoubleQuotes
                         )
                         _ = try await backend.executeSQL(
                             connectionId: dstConn,
@@ -428,9 +433,12 @@ struct DataTransferSheet: View {
                     }
                 } else if mode == .truncateAndInsert {
                     statusMessage = "正在清空目标表 \(dstTbl)…"
+                    let clearSQL = dstEngine == .sqlite
+                        ? "DELETE FROM \(dstQualified)"
+                        : "TRUNCATE TABLE \(dstQualified)"
                     _ = try await backend.executeSQL(
                         connectionId: dstConn,
-                        sql: "TRUNCATE TABLE \(dstQualified)",
+                        sql: clearSQL,
                         database: dstDB,
                         schema: dstSch,
                         queryId: nil,
@@ -458,7 +466,7 @@ struct DataTransferSheet: View {
 
                     let colIndices = page.columns.indices.filter { page.columns[$0] != "__dbx_ctid" }
                     let colListSQL = colIndices
-                        .map { SQLBuilder.quoteIdent(page.columns[$0], isPG: dstPG) }
+                        .map { SQLBuilder.quoteIdent(page.columns[$0], isPG: dstDoubleQuotes) }
                         .joined(separator: ", ")
 
                     var batchStart = 0
@@ -471,7 +479,7 @@ struct DataTransferSheet: View {
                             let row = page.rows[r]
                             let vals = colIndices.map { cIdx -> String in
                                 let val = cIdx < row.count ? row[cIdx] : nil
-                                return SQLBuilder.sqlLiteral(val, isPG: dstPG)
+                                return SQLBuilder.sqlLiteral(val, isPG: dstDoubleQuotes)
                             }.joined(separator: ", ")
                             tuples.append("(\(vals))")
                         }
@@ -526,12 +534,14 @@ struct DataTransferSheet: View {
         targetQualified: String,
         columns: [ColumnMetadata],
         sourceIsPG: Bool,
-        targetIsPG: Bool
+        targetIsPG: Bool,
+        targetDoubleQuotes: Bool = false
     ) -> String {
         var defs: [String] = []
         var pkCols: [String] = []
+        let useDouble = targetIsPG || targetDoubleQuotes
         for col in columns {
-            let quoted = SQLBuilder.quoteIdent(col.name, isPG: targetIsPG)
+            let quoted = SQLBuilder.quoteIdent(col.name, isPG: useDouble)
             let mappedType = mapColumnType(col.dataType, sourceIsPG: sourceIsPG, targetIsPG: targetIsPG)
             let nullClause = col.isNullable ? "" : " NOT NULL"
             defs.append("    \(quoted) \(mappedType)\(nullClause)")

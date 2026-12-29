@@ -165,6 +165,7 @@ final class AppState {
     var editingProfile: ConnectionProfile?
     var createDatabaseTarget: ConnectionProfile?
     var editDatabaseTarget: EditDatabaseTarget?
+    var visibleDatabasesTarget: ConnectionProfile?
     var mockDataTarget: MockDataTarget?
     var detachedTabIDs: Set<UUID> = []
     var queryHistory: [QueryHistoryItem] = []
@@ -830,6 +831,42 @@ final class AppState {
         engine(for: connectionID) == .postgresql
     }
 
+    func isSQLite(connectionID: String) -> Bool {
+        engine(for: connectionID) == .sqlite
+    }
+
+    /// 打开或创建一个本地 SQLite 连接（用于拖拽 .db / .sqlite / .sqlite3 文件到主窗口）
+    func openSQLiteFile(url: URL) async {
+        let standardizedPath = url.standardizedFileURL.path
+        if let existing = profiles.first(where: {
+            $0.engine == .sqlite
+                && URL(fileURLWithPath: $0.database).standardizedFileURL.path == standardizedPath
+        }) {
+            expandedConnectionIDs.insert(existing.id)
+            await selectAndConnect(profile: existing)
+            let dbName = databasesByConnection[existing.id]?.first?.name ?? "main"
+            expandedDatabaseKeys.insert(databaseKey(connectionID: existing.id, database: dbName))
+            await expandAndLoadDatabase(connectionID: existing.id, database: dbName)
+            statusMessage = "已打开 SQLite 连接「\(existing.name)」"
+            return
+        }
+
+        let baseName = url.deletingPathExtension().lastPathComponent
+        let profile = ConnectionProfile(
+            name: baseName.isEmpty ? "SQLite" : baseName,
+            engine: .sqlite,
+            host: "",
+            port: 0,
+            username: "",
+            database: standardizedPath
+        )
+        await saveConnection(profile, password: "", sshPassword: "", sshPassphrase: "", redisSentinelPassword: "")
+        let dbName = databasesByConnection[profile.id]?.first?.name ?? "main"
+        expandedDatabaseKeys.insert(databaseKey(connectionID: profile.id, database: dbName))
+        await expandAndLoadDatabase(connectionID: profile.id, database: dbName)
+        statusMessage = "已创建并打开 SQLite 连接「\(profile.name)」"
+    }
+
     func databaseKey(connectionID: String, database: String) -> String {
         "\(connectionID)::\(database)"
     }
@@ -856,7 +893,7 @@ final class AppState {
 
     func qualifiedTableTarget(connectionID: String, database: String, schema: String?, tableName: String) -> String {
         SQLBuilder.qualifiedTableTarget(
-            isPG: isPostgreSQL(connectionID: connectionID),
+            engine: engine(for: connectionID),
             database: database,
             schema: schema,
             tableName: tableName
@@ -881,11 +918,37 @@ final class AppState {
 
     // MARK: - 树形过滤与对象列表
 
+    func updateVisibleDatabases(
+        connectionID: String,
+        visibleDatabases: [String]?,
+        showSystemDatabases: Bool
+    ) {
+        guard let idx = profiles.firstIndex(where: { $0.id == connectionID }) else { return }
+        profiles[idx].visibleDatabases = visibleDatabases
+        profiles[idx].showSystemDatabases = showSystemDatabases
+        persistProfiles()
+        if let list = visibleDatabases {
+            statusMessage = "已更新「\(profiles[idx].name)」侧边栏显示数据库（共 \(list.count) 个）"
+        } else {
+            statusMessage = "已恢复「\(profiles[idx].name)」显示全部数据库"
+        }
+    }
+
     func databases(for connectionID: String) -> [DatabaseNode] {
         let all = databasesByConnection[connectionID] ?? []
+        var filtered = all
+        if let profile = profile(for: connectionID), !profile.engine.isLocalFile {
+            if !profile.showSystemDatabases {
+                filtered = filtered.filter { !DatabaseEngine.isSystemDatabase($0.name, engine: profile.engine) }
+            }
+            if let allowed = profile.visibleDatabases {
+                let allowedSet = Set(allowed)
+                filtered = filtered.filter { allowedSet.contains($0.name) }
+            }
+        }
         let filter = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !filter.isEmpty else { return all }
-        return all.filter { db in
+        guard !filter.isEmpty else { return filtered }
+        return filtered.filter { db in
             if db.name.lowercased().contains(filter) { return true }
             if isPostgreSQL(connectionID: connectionID) {
                 let schs = schemasByDatabase[databaseKey(connectionID: connectionID, database: db.name)] ?? []
@@ -1489,7 +1552,8 @@ final class AppState {
         password: String,
         sshPassword: String = "",
         sshPassphrase: String = "",
-        redisSentinelPassword: String = ""
+        redisSentinelPassword: String = "",
+        autoConnect: Bool = true
     ) async {
         creatingConnectionGroupID = nil
         var keychainFailed = false
@@ -1517,13 +1581,31 @@ final class AppState {
 
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             let oldProfile = profiles[idx]
-            await disconnect(profile: oldProfile)
+            let endpointChanged = oldProfile.engine != profile.engine
+                || oldProfile.host != profile.host
+                || oldProfile.port != profile.port
+                || oldProfile.username != profile.username
+                || oldProfile.database != profile.database
+                || oldProfile.useTLS != profile.useTLS
+                || oldProfile.tlsMode != profile.tlsMode
+                || oldProfile.tlsInsecure != profile.tlsInsecure
+                || oldProfile.sshTunnel != profile.sshTunnel
+                || oldProfile.redisMode != profile.redisMode
+                || oldProfile.redisNodes != profile.redisNodes
+                || oldProfile.redisSentinelMaster != profile.redisSentinelMaster
+            if autoConnect || endpointChanged {
+                await disconnect(profile: oldProfile)
+            }
             profiles[idx] = profile
         } else {
             profiles.append(profile)
         }
         persistProfiles()
-        await selectAndConnect(profile: profile)
+        if autoConnect {
+            await selectAndConnect(profile: profile)
+        } else {
+            statusMessage = "已保存连接「\(profile.name)」"
+        }
         if keychainFailed {
             let warning = "警告：未能将密码写入系统钥匙串（其他已存密码未受影响，请检查钥匙串权限或解锁状态）。"
             if let existing = errorMessage, !existing.isEmpty {
@@ -1532,6 +1614,33 @@ final class AppState {
                 errorMessage = warning
             }
             statusMessage = "钥匙串写入失败"
+        }
+    }
+
+    /// 临时连接并拉取数据库列表（用于新建/编辑连接弹窗中的「显示数据库」选择，不污染现有连接池与钥匙串）
+    func probeDatabases(
+        profile: ConnectionProfile,
+        password: String,
+        sshPassword: String,
+        sshPassphrase: String,
+        redisSentinelPassword: String?
+    ) async throws -> [DatabaseNode] {
+        var probeProfile = profile
+        probeProfile.id = "__dbx_probe_\(UUID().uuidString)"
+        let connID = try await backend.connect(
+            profile: probeProfile,
+            password: password,
+            sshPassword: profile.sshTunnel?.enabled == true ? sshPassword : nil,
+            sshPassphrase: profile.sshTunnel?.enabled == true ? sshPassphrase : nil
+        )
+        let effectiveID = connID.isEmpty ? probeProfile.id : probeProfile.id
+        do {
+            let dbs = try await backend.listDatabases(connectionId: effectiveID)
+            await backend.disconnect(connectionId: effectiveID)
+            return dbs
+        } catch {
+            await backend.disconnect(connectionId: effectiveID)
+            throw error
         }
     }
 

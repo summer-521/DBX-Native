@@ -130,7 +130,9 @@ extension AppState {
     func requestTruncateTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
         guard !blockIfSQLReadOnly(connectionID, action: "清空表") else { return }
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
-        let sql = "TRUNCATE TABLE \(target);"
+        let sql = isSQLite(connectionID: connectionID)
+            ? "DELETE FROM \(target);"
+            : "TRUNCATE TABLE \(target);"
         pendingDangerousSQL = sql
         pendingDangerousConnectionID = connectionID
         pendingDangerousDatabase = database
@@ -178,9 +180,10 @@ extension AppState {
     func requestBatchTruncateTables(connectionID: String, database: String, schema: String? = nil, tableNames: [String]) {
         guard !tableNames.isEmpty else { return }
         guard !blockIfSQLReadOnly(connectionID, action: "批量截断表") else { return }
+        let useDelete = isSQLite(connectionID: connectionID)
         let stmts = tableNames.map { tbl in
             let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
-            return "TRUNCATE TABLE \(target);"
+            return useDelete ? "DELETE FROM \(target);" : "TRUNCATE TABLE \(target);"
         }
         pendingDangerousSQL = stmts.joined(separator: "\n")
         pendingDangerousConnectionID = connectionID
@@ -519,14 +522,17 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "新增列") else { return }
         let schema = sqlTabs[idx].schema
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
+        let isPG = connEngine == .postgresql
+        let isSQLite = connEngine == .sqlite
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
-        let colIdent = quoteIdent(name.trimmingCharacters(in: .whitespaces), isPG: isPG)
+        let colIdent = quoteIdent(name.trimmingCharacters(in: .whitespaces), isPG: doubleQuotes)
         let nullClause = isNullable ? "NULL" : "NOT NULL"
         let defTrim = defaultValue.trimmingCharacters(in: .whitespaces)
         let defClause = defTrim.isEmpty ? "" : " DEFAULT \(defTrim)"
         let commentTrim = comment.trimmingCharacters(in: .whitespaces)
-        let commentClause = (!isPG && !commentTrim.isEmpty) ? " COMMENT \(sqlLiteral(commentTrim, isPG: false))" : ""
+        let commentClause = (!isPG && !isSQLite && !commentTrim.isEmpty) ? " COMMENT \(sqlLiteral(commentTrim, isPG: false))" : ""
 
         var stmts = ["ALTER TABLE \(target) ADD COLUMN \(colIdent) \(dataType) \(nullClause)\(defClause)\(commentClause);"]
         if isPG && !commentTrim.isEmpty {
@@ -557,9 +563,9 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "删除列") else { return }
         let schema = sqlTabs[idx].schema
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
-        let colIdent = quoteIdent(name, isPG: isPG)
+        let colIdent = quoteIdent(name, isPG: connEngine.usesDoubleQuoteIdentifiers)
         let sql = "ALTER TABLE \(target) DROP COLUMN \(colIdent);"
 
         let busyToken = beginBusy()
@@ -587,10 +593,11 @@ extension AppState {
         guard !trimmed.isEmpty, trimmed != oldName else { return }
         guard !blockIfSQLReadOnly(connectionID, action: "重命名表") else { return }
 
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let connEngine = engine(for: connectionID)
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let oldTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: oldName)
         let newTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: trimmed)
-        let sql = isPG
+        let sql = doubleQuotes
             ? "ALTER TABLE \(oldTarget) RENAME TO \(quoteIdent(trimmed, isPG: true));"
             : "RENAME TABLE \(oldTarget) TO \(newTarget);"
 
@@ -615,7 +622,7 @@ extension AppState {
                 let orderPart: String
                 if let sortCol = sqlTabs[idx].sortColumn, !sortCol.isEmpty {
                     let dir = sqlTabs[idx].sortAscending ? "ASC" : "DESC"
-                    orderPart = "\nORDER BY \(quoteIdent(sortCol, isPG: isPG)) \(dir)"
+                    orderPart = "\nORDER BY \(quoteIdent(sortCol, isPG: doubleQuotes)) \(dir)"
                 } else {
                     orderPart = ""
                 }

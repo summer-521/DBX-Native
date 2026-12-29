@@ -665,6 +665,7 @@ enum ThirdPartyConnectionImporter {
         if s.contains("mariadb") { return .mariadb }
         if s.contains("mysql") { return .mysql }
         if s.contains("postgres") || s.contains("pgsql") { return .postgresql }
+        if s.contains("sqlite") { return .sqlite }
         if s.contains("redis") { return .redis }
         return nil
     }

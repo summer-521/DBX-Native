@@ -269,28 +269,37 @@ struct TableDesignerDraft: Identifiable {
 
     func generateSQLStatements() -> [String] {
         let isPG = engine == .postgresql
-        let q: (String) -> String = { SQLBuilder.quoteIdent($0, isPG: isPG) }
-        let escStr: (String) -> String = { SQLBuilder.escapeStringBody($0, isPG: isPG) }
+        let isSQLite = engine == .sqlite
+        let doubleQuotes = engine.usesDoubleQuoteIdentifiers
+        let q: (String) -> String = { SQLBuilder.quoteIdent($0, isPG: doubleQuotes) }
+        let escStr: (String) -> String = { SQLBuilder.escapeStringBody($0, isPG: doubleQuotes) }
         let scopeName: String = isPG
             ? ((schema?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? schema!.trimmingCharacters(in: .whitespaces) : "public")
-            : database
+            : (isSQLite && database.trimmingCharacters(in: .whitespaces).isEmpty ? "main" : database)
         let tblName = tableName.trimmingCharacters(in: .whitespaces).isEmpty ? "untitled_table" : tableName.trimmingCharacters(in: .whitespaces)
-        let target = SQLBuilder.qualifiedTableTarget(isPG: isPG, database: database, schema: schema, tableName: tblName)
+        let target = SQLBuilder.qualifiedTableTarget(engine: engine, database: database, schema: schema, tableName: tblName)
 
         if isNewTable {
             var lines: [String] = []
             var pks: [String] = []
-            for f in fields where !f.name.trimmingCharacters(in: .whitespaces).isEmpty {
+            let nonEmptyFields = fields.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+            let pkCount = nonEmptyFields.filter(\.isPrimaryKey).count
+            var hasInlineSQLitePK = false
+            for f in nonEmptyFields {
                 let colName = f.name.trimmingCharacters(in: .whitespaces)
-                lines.append("  \(columnDefinition(f, colName: colName, isPG: isPG, q: q))")
-                if f.isPrimaryKey {
+                let inlineSQLiteAutoPK = isSQLite && pkCount == 1 && f.isPrimaryKey && f.autoIncrement
+                if inlineSQLiteAutoPK {
+                    hasInlineSQLitePK = true
+                }
+                lines.append("  \(columnDefinition(f, colName: colName, isPG: isPG, isSQLite: isSQLite, inlineSQLitePK: inlineSQLiteAutoPK, q: q))")
+                if f.isPrimaryKey && !inlineSQLiteAutoPK {
                     pks.append(q(colName))
                 }
             }
-            if !pks.isEmpty {
+            if !pks.isEmpty && !hasInlineSQLitePK {
                 lines.append("  PRIMARY KEY (\(pks.joined(separator: ", ")))")
             }
-            if !isPG {
+            if !isPG && !isSQLite {
                 for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
                     let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
                     let prefix = idx.indexKind == "UNIQUE" ? "UNIQUE KEY" : (idx.indexKind == "FULLTEXT" ? "FULLTEXT KEY" : "KEY")
@@ -309,12 +318,13 @@ struct TableDesignerDraft: Identifiable {
                     : fk.name.trimmingCharacters(in: .whitespaces)
                 let refSchemaTrimmed = (fk.referencedSchema ?? "").trimmingCharacters(in: .whitespaces)
                 let refScope = refSchemaTrimmed.isEmpty ? scopeName : refSchemaTrimmed
-                let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
+                let refTableIdent = q(fk.referencedTable.trimmingCharacters(in: .whitespaces))
+                let refTarget = isSQLite ? refTableIdent : "\(q(refScope)).\(refTableIdent)"
                 lines.append("  CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(safeFKAction(fk.onDelete)) ON UPDATE \(safeFKAction(fk.onUpdate))")
             }
 
             var tail = ""
-            if !isPG {
+            if !isPG && !isSQLite {
                 tail = " ENGINE=\(safeSQLIdentifierToken(storageEngine, fallback: "InnoDB")) DEFAULT CHARSET=\(safeSQLIdentifierToken(charset, fallback: "utf8mb4")) COLLATE=\(safeSQLIdentifierToken(collation, fallback: "utf8mb4_unicode_ci"))"
                 let tc = tableComment.trimmingCharacters(in: .whitespaces)
                 if !tc.isEmpty {
@@ -322,13 +332,19 @@ struct TableDesignerDraft: Identifiable {
                 }
             }
             var stmts = ["CREATE TABLE \(target) (\n\(lines.joined(separator: ",\n"))\n)\(tail);"]
-            if isPG {
+            if isPG || isSQLite {
                 for idx in indexes where !idx.name.trimmingCharacters(in: .whitespaces).isEmpty && !idx.columnsText.trimmingCharacters(in: .whitespaces).isEmpty {
                     let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
                     let unique = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
-                    let usingClause = safePGIndexUsingClause(idx.indexMethod)
-                    stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(target)\(usingClause) (\(cols));")
+                    if isSQLite {
+                        stmts.append("CREATE \(unique)INDEX \(q(scopeName)).\(q(idx.name)) ON \(q(tblName)) (\(cols));")
+                    } else {
+                        let usingClause = safePGIndexUsingClause(idx.indexMethod)
+                        stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(target)\(usingClause) (\(cols));")
+                    }
                 }
+            }
+            if isPG {
                 let tc = tableComment.trimmingCharacters(in: .whitespaces)
                 if !tc.isEmpty {
                     stmts.append("COMMENT ON TABLE \(target) IS '\(escStr(tc))';")
@@ -356,12 +372,12 @@ struct TableDesignerDraft: Identifiable {
             let deletedSet = Set(deletedFieldNames)
             let survivingOrigOrder = originalFieldOrder.filter { !deletedSet.contains($0) }
             let currentOrigOrder = activeFields.compactMap(\.originalName)
-            let hasMySQLReorder = !isPG && !survivingOrigOrder.isEmpty && currentOrigOrder != survivingOrigOrder
+            let hasMySQLReorder = !isPG && !isSQLite && !survivingOrigOrder.isEmpty && currentOrigOrder != survivingOrigOrder
 
             for (fieldIdx, f) in activeFields.enumerated() {
                 let colName = f.name.trimmingCharacters(in: .whitespaces)
                 let positionClause: String = {
-                    guard !isPG else { return "" }
+                    guard !isPG && !isSQLite else { return "" }
                     if fieldIdx == 0 {
                         return " FIRST"
                     }
@@ -377,7 +393,11 @@ struct TableDesignerDraft: Identifiable {
                         return origIdx != currIdx
                     }()
                     if f.isModified || needsMySQLPositionMove {
-                        if isPG {
+                        if isSQLite {
+                            if orig != colName {
+                                stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
+                            }
+                        } else if isPG {
                             if orig != colName {
                                 stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
                             }
@@ -416,7 +436,7 @@ struct TableDesignerDraft: Identifiable {
                                 }
                             }
                         } else {
-                            let def = columnDefinition(f, colName: colName, isPG: false, q: q)
+                            let def = columnDefinition(f, colName: colName, isPG: false, isSQLite: false, inlineSQLitePK: false, q: q)
                             let pos = needsMySQLPositionMove ? positionClause : ""
                             if orig != colName {
                                 stmts.append("ALTER TABLE \(origTarget) CHANGE COLUMN \(q(orig)) \(def)\(pos);")
@@ -426,8 +446,8 @@ struct TableDesignerDraft: Identifiable {
                         }
                     }
                 } else {
-                    let def = columnDefinition(f, colName: colName, isPG: isPG, q: q)
-                    let pos = (!isPG && fieldIdx < activeFields.count - 1) ? positionClause : ""
+                    let def = columnDefinition(f, colName: colName, isPG: isPG, isSQLite: isSQLite, inlineSQLitePK: false, q: q)
+                    let pos = (!isPG && !isSQLite && fieldIdx < activeFields.count - 1) ? positionClause : ""
                     stmts.append("ALTER TABLE \(origTarget) ADD COLUMN \(def)\(pos);")
                     if isPG {
                         let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
@@ -438,11 +458,11 @@ struct TableDesignerDraft: Identifiable {
                 }
             }
 
-            // 3. 主键变更
+            // 3. 主键变更（SQLite 不支持 ALTER TABLE 修改主键）
             let currentPKs = fields
                 .filter { $0.isPrimaryKey && !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
                 .map { $0.name.trimmingCharacters(in: .whitespaces) }
-            if currentPKs != originalPrimaryKeyColumns {
+            if !isSQLite && currentPKs != originalPrimaryKeyColumns {
                 if isPG {
                     if !originalPrimaryKeyColumns.isEmpty {
                         let pkConstraint = (originalPrimaryKeyConstraintName?.isEmpty == false)
@@ -471,7 +491,7 @@ struct TableDesignerDraft: Identifiable {
 
             // 4. 删除与修改的索引
             for delIdx in deletedIndexNames {
-                if isPG {
+                if isPG || isSQLite {
                     stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(delIdx));")
                 } else {
                     stmts.append("ALTER TABLE \(origTarget) DROP INDEX \(q(delIdx));")
@@ -483,7 +503,10 @@ struct TableDesignerDraft: Identifiable {
                 let unique = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
                 if let origIdxName = idx.originalName {
                     if idx.isModified {
-                        if isPG {
+                        if isSQLite {
+                            stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(origIdxName));")
+                            stmts.append("CREATE \(unique)INDEX \(q(scopeName)).\(q(idx.name)) ON \(q(origName)) (\(cols));")
+                        } else if isPG {
                             let usingClause = safePGIndexUsingClause(idx.indexMethod)
                             stmts.append("DROP INDEX IF EXISTS \(q(scopeName)).\(q(origIdxName));")
                             stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget)\(usingClause) (\(cols));")
@@ -494,7 +517,9 @@ struct TableDesignerDraft: Identifiable {
                         }
                     }
                 } else {
-                    if isPG {
+                    if isSQLite {
+                        stmts.append("CREATE \(unique)INDEX \(q(scopeName)).\(q(idx.name)) ON \(q(origName)) (\(cols));")
+                    } else if isPG {
                         let usingClause = safePGIndexUsingClause(idx.indexMethod)
                         stmts.append("CREATE \(unique)INDEX \(q(idx.name)) ON \(origTarget)\(usingClause) (\(cols));")
                     } else {
@@ -505,7 +530,8 @@ struct TableDesignerDraft: Identifiable {
                 }
             }
 
-            // 4.5 外键变更
+            // 4.5 外键变更（SQLite 不支持 ALTER TABLE ADD/DROP CONSTRAINT）
+            if !isSQLite {
             for delFK in deletedForeignKeyNames {
                 if isPG {
                     stmts.append("ALTER TABLE \(origTarget) DROP CONSTRAINT IF EXISTS \(q(delFK));")
@@ -536,9 +562,12 @@ struct TableDesignerDraft: Identifiable {
                 let refTarget = "\(q(refScope)).\(q(fk.referencedTable.trimmingCharacters(in: .whitespaces)))"
                 stmts.append("ALTER TABLE \(origTarget) ADD CONSTRAINT \(q(fkName)) FOREIGN KEY (\(fkCols.map(q).joined(separator: ", "))) REFERENCES \(refTarget) (\(refCols.map(q).joined(separator: ", "))) ON DELETE \(safeFKAction(fk.onDelete)) ON UPDATE \(safeFKAction(fk.onUpdate));")
             }
+            }
 
             // 5. 表选项与注释变更
-            if isPG {
+            if isSQLite {
+                // SQLite 不支持表级 COMMENT / ENGINE / CHARSET
+            } else if isPG {
                 if tableComment != originalTableComment {
                     let tc = tableComment.trimmingCharacters(in: .whitespaces)
                     if tc.isEmpty {
@@ -565,7 +594,7 @@ struct TableDesignerDraft: Identifiable {
 
             // 6. 重命名表
             if let orig = originalTableName, orig != tblName {
-                if isPG {
+                if isPG || isSQLite {
                     stmts.append("ALTER TABLE \(origTarget) RENAME TO \(q(tblName));")
                 } else {
                     stmts.append("RENAME TABLE \(origTarget) TO \(target);")
@@ -639,8 +668,23 @@ struct TableDesignerDraft: Identifiable {
         return "'\(esc)'"
     }
 
-    private func columnDefinition(_ f: DesignerFieldRow, colName: String, isPG: Bool, q: (String) -> String) -> String {
+    private func columnDefinition(
+        _ f: DesignerFieldRow,
+        colName: String,
+        isPG: Bool,
+        isSQLite: Bool,
+        inlineSQLitePK: Bool,
+        q: (String) -> String
+    ) -> String {
         var line = "\(q(colName)) "
+        if isSQLite && inlineSQLitePK {
+            line += "INTEGER PRIMARY KEY AUTOINCREMENT"
+            let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
+            if !defTrim.isEmpty {
+                line += " DEFAULT \(formatDefaultClause(defTrim, isPG: true))"
+            }
+            return line
+        }
         if isPG && f.autoIncrement {
             switch f.baseType.trimmingCharacters(in: .whitespaces).lowercased() {
             case "smallint", "int2":
@@ -655,18 +699,18 @@ struct TableDesignerDraft: Identifiable {
         }
         if f.notNull || f.isPrimaryKey {
             line += " NOT NULL"
-        } else if !isPG {
+        } else if !isPG && !isSQLite {
             line += " NULL"
         }
-        if !isPG && f.autoIncrement {
+        if !isPG && !isSQLite && f.autoIncrement {
             line += " AUTO_INCREMENT"
         }
         let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
         if !defTrim.isEmpty {
-            line += " DEFAULT \(formatDefaultClause(defTrim, isPG: isPG))"
+            line += " DEFAULT \(formatDefaultClause(defTrim, isPG: isPG || isSQLite))"
         }
         let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
-        if !isPG && !comTrim.isEmpty {
+        if !isPG && !isSQLite && !comTrim.isEmpty {
             let esc = comTrim.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\0", with: "\\0")
                 .replacingOccurrences(of: "'", with: "''")
@@ -696,6 +740,12 @@ struct TableDesignerView: View {
                 "bigint", "integer", "smallint", "varchar", "char", "text",
                 "numeric", "double precision", "real", "timestamp", "timestamptz",
                 "date", "time", "jsonb", "json", "boolean", "bytea", "uuid",
+            ]
+        }
+        if draft.engine == .sqlite {
+            return [
+                "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC",
+                "VARCHAR", "BOOLEAN", "DATETIME", "DATE", "TIMESTAMP", "JSON",
             ]
         }
         return [
@@ -1074,7 +1124,7 @@ struct TableDesignerView: View {
                             .controlSize(.small)
                             .disabled(!spec.supportsAutoIncrement)
 
-                        if draft.engine != .postgresql {
+                        if draft.engine != .postgresql && draft.engine != .sqlite {
                             Toggle("无符号 (UNSIGNED)", isOn: unsignedBinding)
                                 .toggleStyle(.checkbox)
                                 .controlSize(.small)
@@ -1425,7 +1475,7 @@ struct TableDesignerView: View {
                         .frame(width: 320)
                 }
 
-                if draft.engine != .postgresql {
+                if draft.engine != .postgresql && draft.engine != .sqlite {
                     Divider()
                         .frame(maxWidth: 440)
 

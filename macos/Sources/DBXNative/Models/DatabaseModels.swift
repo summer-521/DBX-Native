@@ -6,6 +6,7 @@ enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
     case mysql
     case mariadb
     case postgresql
+    case sqlite
     case redis
 
     var id: String { rawValue }
@@ -15,6 +16,7 @@ enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         case .mysql: "MySQL"
         case .mariadb: "MariaDB"
         case .postgresql: "PostgreSQL"
+        case .sqlite: "SQLite"
         case .redis: "Redis"
         }
     }
@@ -23,6 +25,7 @@ enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .mysql, .mariadb: 3306
         case .postgresql: 5432
+        case .sqlite: 0
         case .redis: 6379
         }
     }
@@ -31,6 +34,7 @@ enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .mysql, .mariadb: "cylinder.split.1x2"
         case .postgresql: "cylinder.split.1x2.fill"
+        case .sqlite: "internaldrive"
         case .redis: "bolt.horizontal.circle"
         }
     }
@@ -40,12 +44,36 @@ enum DatabaseEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         case .mysql: .blue
         case .mariadb: .teal
         case .postgresql: .indigo
+        case .sqlite: .orange
         case .redis: .red
         }
     }
 
     var isSQL: Bool {
         self != .redis
+    }
+
+    var isLocalFile: Bool {
+        self == .sqlite
+    }
+
+    var usesDoubleQuoteIdentifiers: Bool {
+        self == .postgresql || self == .sqlite
+    }
+
+    static func isSystemDatabase(_ name: String, engine: DatabaseEngine) -> Bool {
+        let lower = name.lowercased()
+        switch engine {
+        case .mysql, .mariadb:
+            return lower == "information_schema"
+                || lower == "mysql"
+                || lower == "performance_schema"
+                || lower == "sys"
+        case .postgresql:
+            return lower == "template0" || lower == "template1"
+        case .sqlite, .redis:
+            return false
+        }
     }
 }
 
@@ -140,11 +168,26 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var redisSentinelMaster: String = ""
     var tlsMode: String = "require"
     var tlsInsecure: Bool = false
+    /// 侧边栏白名单过滤；为 `nil` 时表示显示全部（受 `showSystemDatabases` 约束）
+    var visibleDatabases: [String]? = nil
+    /// 侧边栏是否显示系统库（如 information_schema / performance_schema / template0 等）
+    var showSystemDatabases: Bool = false
+
+    var displayAddress: String {
+        if engine.isLocalFile {
+            let trimmed = database.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return "未指定文件" }
+            if trimmed.caseInsensitiveCompare(":memory:") == .orderedSame { return ":memory:" }
+            return URL(fileURLWithPath: trimmed).lastPathComponent
+        }
+        return "\(host):\(port)"
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, engine, host, port, username, database, useTLS, sshTunnel, groupID, environment, isReadOnly
         case redisMode, redisNodes, redisSentinelMaster
         case tlsMode, tlsInsecure
+        case visibleDatabases, showSystemDatabases
     }
 
     init(
@@ -164,7 +207,9 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         redisNodes: String = "",
         redisSentinelMaster: String = "",
         tlsMode: String = "require",
-        tlsInsecure: Bool = false
+        tlsInsecure: Bool = false,
+        visibleDatabases: [String]? = nil,
+        showSystemDatabases: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -183,6 +228,8 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         self.redisSentinelMaster = redisSentinelMaster
         self.tlsMode = tlsMode
         self.tlsInsecure = tlsInsecure
+        self.visibleDatabases = visibleDatabases
+        self.showSystemDatabases = showSystemDatabases
     }
 
     init(from decoder: Decoder) throws {
@@ -204,6 +251,8 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         redisSentinelMaster = try c.decodeIfPresent(String.self, forKey: .redisSentinelMaster) ?? ""
         tlsMode = try c.decodeIfPresent(String.self, forKey: .tlsMode) ?? "require"
         tlsInsecure = try c.decodeIfPresent(Bool.self, forKey: .tlsInsecure) ?? false
+        visibleDatabases = try c.decodeIfPresent([String].self, forKey: .visibleDatabases)
+        showSystemDatabases = try c.decodeIfPresent(Bool.self, forKey: .showSystemDatabases) ?? false
     }
 }
 

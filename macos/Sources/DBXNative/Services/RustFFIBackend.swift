@@ -400,6 +400,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         case .mysql: .mySql
         case .mariadb: .mariaDb
         case .postgresql: .postgreSql
+        case .sqlite: .sqlite
         case .redis: .redis
         }
     }

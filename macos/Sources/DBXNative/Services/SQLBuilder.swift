@@ -10,6 +10,10 @@ enum SQLBuilder {
         return "`\(name.replacingOccurrences(of: "`", with: "``"))`"
     }
 
+    nonisolated static func quoteIdent(_ name: String, engine: DatabaseEngine) -> String {
+        quoteIdent(name, isPG: engine.usesDoubleQuoteIdentifiers)
+    }
+
     nonisolated static func escapeStringBody(_ value: String, isPG: Bool) -> String {
         if isPG {
             return value
@@ -22,9 +26,17 @@ enum SQLBuilder {
             .replacingOccurrences(of: "'", with: "''")
     }
 
+    nonisolated static func escapeStringBody(_ value: String, engine: DatabaseEngine) -> String {
+        escapeStringBody(value, isPG: engine.usesDoubleQuoteIdentifiers)
+    }
+
     nonisolated static func sqlLiteral(_ value: String?, isPG: Bool) -> String {
         guard let value else { return "NULL" }
         return "'\(escapeStringBody(value, isPG: isPG))'"
+    }
+
+    nonisolated static func sqlLiteral(_ value: String?, engine: DatabaseEngine) -> String {
+        sqlLiteral(value, isPG: engine.usesDoubleQuoteIdentifiers)
     }
 
     nonisolated static func escapeCSV(_ value: String) -> String {
@@ -46,5 +58,24 @@ enum SQLBuilder {
             return "\(quoteIdent(effectiveSchema, isPG: true)).\(quoteIdent(tableName, isPG: true))"
         }
         return "\(quoteIdent(database, isPG: false)).\(quoteIdent(tableName, isPG: false))"
+    }
+
+    nonisolated static func qualifiedTableTarget(
+        engine: DatabaseEngine,
+        database: String,
+        schema: String?,
+        tableName: String
+    ) -> String {
+        if engine == .sqlite {
+            let trimmedDB = database.trimmingCharacters(in: .whitespaces)
+            let effectiveDB = trimmedDB.isEmpty ? "main" : trimmedDB
+            return "\(quoteIdent(effectiveDB, isPG: true)).\(quoteIdent(tableName, isPG: true))"
+        }
+        return qualifiedTableTarget(
+            isPG: engine == .postgresql,
+            database: database,
+            schema: schema,
+            tableName: tableName
+        )
     }
 }

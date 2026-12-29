@@ -344,3 +344,322 @@ struct EditDatabaseSheet: View {
         isSaving = false
     }
 }
+
+/// 选择要在侧边栏显示的数据库（支持搜索、全选/清空/显示全部、显示系统库）
+struct VisibleDatabasesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var appState: AppState
+    let connection: ConnectionProfile
+    var initialVisibleDatabases: [String]? = nil
+    var initialShowSystemDatabases: Bool? = nil
+    var customLoader: (() async throws -> [DatabaseNode])? = nil
+    var onSaveOverride: (([String]?, Bool) -> Void)? = nil
+
+    @State private var searchText: String = ""
+    @State private var showSystemDatabases: Bool = false
+    /// `nil` 表示“显示全部”（不启用白名单）
+    @State private var selectedNames: Set<String> = []
+    @State private var isShowAllMode: Bool = true
+    @State private var isLoading: Bool = false
+    @State private var loadedCustomDatabases: [DatabaseNode]? = nil
+    @State private var loadErrorText: String? = nil
+
+    private var hasSystemDatabasesConcept: Bool {
+        connection.engine == .mysql || connection.engine == .mariadb || connection.engine == .postgresql
+    }
+
+    private var allServerDatabases: [DatabaseNode] {
+        loadedCustomDatabases ?? appState.databasesByConnection[connection.id] ?? []
+    }
+
+    private var candidateDatabases: [DatabaseNode] {
+        if showSystemDatabases || !hasSystemDatabasesConcept {
+            return allServerDatabases
+        }
+        return allServerDatabases.filter { !DatabaseEngine.isSystemDatabase($0.name, engine: connection.engine) }
+    }
+
+    private var filteredDatabases: [DatabaseNode] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return candidateDatabases }
+        return candidateDatabases.filter { $0.name.lowercased().contains(q) }
+    }
+
+    private var selectedCountInCandidates: Int {
+        let candidateSet = Set(candidateDatabases.map(\.name))
+        if isShowAllMode {
+            return candidateSet.count
+        }
+        return selectedNames.intersection(candidateSet).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 标题区
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("显示数据库")
+                        .font(.title3.weight(.semibold))
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("选择「\(connection.name)」下要在侧边栏显示的数据库。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            // 搜索框
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                TextField("搜索数据库…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
+            )
+            .padding(.horizontal, 20)
+
+            // 已选择统计 + 快捷操作
+            HStack(spacing: 12) {
+                Text("已选择 \(selectedCountInCandidates)/\(candidateDatabases.count)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button("全选") {
+                    isShowAllMode = false
+                    for db in filteredDatabases {
+                        selectedNames.insert(db.name)
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                Button("清空") {
+                    isShowAllMode = false
+                    for db in filteredDatabases {
+                        selectedNames.remove(db.name)
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+                Button("显示全部") {
+                    isShowAllMode = true
+                    selectedNames = Set(candidateDatabases.map(\.name))
+                }
+                .buttonStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(isShowAllMode ? Color.accentColor : .secondary)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            // 显示系统库开关
+            if hasSystemDatabasesConcept {
+                Toggle(isOn: $showSystemDatabases) {
+                    Text("显示系统库")
+                        .font(.callout)
+                }
+                .toggleStyle(.checkbox)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 10)
+                .onChange(of: showSystemDatabases) { _, showSys in
+                    if isShowAllMode {
+                        selectedNames = Set(candidateDatabases.map(\.name))
+                    } else if !showSys {
+                        selectedNames = selectedNames.filter {
+                            !DatabaseEngine.isSystemDatabase($0, engine: connection.engine)
+                        }
+                    }
+                }
+            }
+
+            // 数据库勾选列表
+            Group {
+                if isLoading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在加载数据库列表…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let loadErrorText {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 24))
+                            .foregroundStyle(.orange)
+                        Text("无法加载数据库列表")
+                            .font(.callout.weight(.medium))
+                        Text(loadErrorText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if filteredDatabases.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "cylinder.split.1x2")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.tertiary)
+                        Text(allServerDatabases.isEmpty ? "暂无可显示的数据库" : "没有匹配的数据库")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(filteredDatabases) { db in
+                                let isChecked = isShowAllMode || selectedNames.contains(db.name)
+                                let isSys = DatabaseEngine.isSystemDatabase(db.name, engine: connection.engine)
+                                HStack(spacing: 10) {
+                                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(isChecked ? Color.accentColor : Color.secondary.opacity(0.6))
+                                    Text(db.name)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if isSys {
+                                        Text("系统库")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if isShowAllMode {
+                                        selectedNames = Set(candidateDatabases.map(\.name))
+                                        isShowAllMode = false
+                                    }
+                                    if selectedNames.contains(db.name) {
+                                        selectedNames.remove(db.name)
+                                    } else {
+                                        selectedNames.insert(db.name)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.24), lineWidth: 1)
+            )
+            .padding(.horizontal, 20)
+
+            // 底部按钮
+            HStack {
+                Spacer()
+                Button("取消") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("保存") {
+                    saveSelection()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isLoading)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 480, height: 500)
+        .task {
+            let latest = appState.profile(for: connection.id) ?? connection
+            showSystemDatabases = initialShowSystemDatabases ?? latest.showSystemDatabases
+            let initVisible = (onSaveOverride != nil) ? initialVisibleDatabases : latest.visibleDatabases
+            if let existing = initVisible {
+                isShowAllMode = false
+                selectedNames = Set(existing)
+            } else {
+                isShowAllMode = true
+                selectedNames = Set(candidateDatabases.map(\.name))
+            }
+            if let customLoader {
+                isLoading = true
+                loadErrorText = nil
+                do {
+                    let dbs = try await customLoader()
+                    loadedCustomDatabases = dbs
+                    if isShowAllMode {
+                        selectedNames = Set(candidateDatabases.map(\.name))
+                    }
+                } catch {
+                    loadErrorText = appState.formatError(error)
+                }
+                isLoading = false
+            } else if !appState.connectedIDs.contains(connection.id) || allServerDatabases.isEmpty {
+                isLoading = true
+                await appState.selectAndConnect(profile: latest)
+                if isShowAllMode {
+                    selectedNames = Set(candidateDatabases.map(\.name))
+                }
+                isLoading = false
+            }
+        }
+    }
+
+    private func saveSelection() {
+        let candidateSet = Set(candidateDatabases.map(\.name))
+        let finalVisible: [String]?
+        if isShowAllMode || (selectedNames.intersection(candidateSet).count == candidateSet.count && !candidateSet.isEmpty) {
+            finalVisible = nil
+        } else {
+            finalVisible = candidateDatabases.map(\.name).filter { selectedNames.contains($0) }
+        }
+        if let onSaveOverride {
+            onSaveOverride(finalVisible, showSystemDatabases)
+        } else {
+            appState.updateVisibleDatabases(
+                connectionID: connection.id,
+                visibleDatabases: finalVisible,
+                showSystemDatabases: showSystemDatabases
+            )
+        }
+        dismiss()
+    }
+}

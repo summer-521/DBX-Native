@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 原生密码输入框：关闭系统网站密码自动填充（避免弹出英文 "Passwords..." 浮窗）
 private struct PlainSecureField: NSViewRepresentable {
@@ -84,6 +85,9 @@ struct ConnectionEditorSheet: View {
     @State private var testFailed: Bool = false
     @State private var isTesting: Bool = false
     @State private var sshHostKeyPrompt: SSHHostKeyPrompt?
+    @State private var visibleDatabases: [String]? = nil
+    @State private var showSystemDatabases: Bool = false
+    @State private var showVisibleDatabasesPicker: Bool = false
 
     @FocusState private var focusedField: Field?
 
@@ -150,10 +154,22 @@ struct ConnectionEditorSheet: View {
                         } else if newValue == .redis {
                             username = ""
                             database = "0"
+                        } else if newValue == .sqlite {
+                            host = ""
+                            username = ""
+                            password = ""
+                            useTLS = false
+                            sshEnabled = false
+                            if database == "0" { database = "" }
+                        } else if host.isEmpty {
+                            host = "127.0.0.1"
+                            if username.isEmpty {
+                                username = newValue == .postgresql ? "postgres" : "root"
+                            }
                         }
                     }
 
-                    TextField("连接名称", text: $name, prompt: Text("例如：本地开发 MySQL"))
+                    TextField("连接名称", text: $name, prompt: Text(engine == .sqlite ? "例如：本地应用 SQLite" : "例如：本地开发 MySQL"))
                         .focused($focusedField, equals: .name)
                     if !appState.connectionGroups.isEmpty {
                         Picker("分组", selection: $selectedGroupID) {
@@ -163,53 +179,80 @@ struct ConnectionEditorSheet: View {
                             }
                         }
                     }
-                    HStack {
-                        TextField("主机地址", text: $host)
-                            .focused($focusedField, equals: .host)
-                        TextField("端口", text: $portText)
-                            .frame(width: 90)
-                    }
-                    TextField("用户名", text: $username)
-                    LabeledContent("密码") {
-                        PlainSecureField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
-                            .frame(minWidth: 180)
-                    }
-                    TextField(
-                        engine == .redis ? "库编号（0-15）" : "默认数据库",
-                        text: $database
-                    )
-                    if engine == .redis {
-                        Picker("Redis 部署模式", selection: $redisMode) {
-                            ForEach(RedisConnectionMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
+                    if engine.isLocalFile {
+                        HStack(spacing: 8) {
+                            TextField("数据库文件", text: $database, prompt: Text("/path/to/app.db 或 :memory:"))
+                                .focused($focusedField, equals: .host)
+                            Button("选择文件…") {
+                                pickSQLiteFile()
+                            }
+                            Button("新建…") {
+                                createSQLiteFile()
                             }
                         }
-                        if redisMode == .cluster || redisMode == .sentinel {
-                            TextField(
-                                redisMode == .cluster ? "集群节点列表" : "哨兵节点列表",
-                                text: $redisNodes,
-                                prompt: Text(redisMode == .cluster ? "10.0.0.1:7000,10.0.0.2:7001" : "10.0.0.1:26379,10.0.0.2:26379")
-                            )
-                        }
-                        if redisMode == .sentinel {
-                            TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
-                            LabeledContent("Sentinel 密码") {
-                                PlainSecureField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
-                                    .frame(minWidth: 180)
+                        HStack(spacing: 8) {
+                            Text("支持 .db / .sqlite / .sqlite3 文件，也可直接拖入主窗口打开")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("使用内存库 (:memory:)") {
+                                database = ":memory:"
+                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    name = "SQLite 内存库"
+                                }
                             }
+                            .buttonStyle(.link)
+                            .font(.caption)
                         }
-                    }
-                    Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
-                    if useTLS {
-                        if engine.isSQL {
-                            Picker("TLS 校验模式", selection: $tlsMode) {
-                                Text("Require（仅加密，不校验证书）").tag("require")
-                                Text("Verify-CA（校验 CA 证书链）").tag("verify-ca")
-                                Text("Verify-Full（校验 CA 与主机名）").tag("verify-full")
-                            }
+                    } else {
+                        HStack {
+                            TextField("主机地址", text: $host)
+                                .focused($focusedField, equals: .host)
+                            TextField("端口", text: $portText)
+                                .frame(width: 90)
                         }
+                        TextField("用户名", text: $username)
+                        LabeledContent("密码") {
+                            PlainSecureField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
+                                .frame(minWidth: 180)
+                        }
+                        TextField(
+                            engine == .redis ? "库编号（0-15）" : "默认数据库",
+                            text: $database
+                        )
                         if engine == .redis {
-                            Toggle("跳过证书校验（允许自签名证书 #insecure）", isOn: $tlsInsecure)
+                            Picker("Redis 部署模式", selection: $redisMode) {
+                                ForEach(RedisConnectionMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            if redisMode == .cluster || redisMode == .sentinel {
+                                TextField(
+                                    redisMode == .cluster ? "集群节点列表" : "哨兵节点列表",
+                                    text: $redisNodes,
+                                    prompt: Text(redisMode == .cluster ? "10.0.0.1:7000,10.0.0.2:7001" : "10.0.0.1:26379,10.0.0.2:26379")
+                                )
+                            }
+                            if redisMode == .sentinel {
+                                TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
+                                LabeledContent("Sentinel 密码") {
+                                    PlainSecureField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
+                                        .frame(minWidth: 180)
+                                }
+                            }
+                        }
+                        Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
+                        if useTLS {
+                            if engine.isSQL {
+                                Picker("TLS 校验模式", selection: $tlsMode) {
+                                    Text("Require（仅加密，不校验证书）").tag("require")
+                                    Text("Verify-CA（校验 CA 证书链）").tag("verify-ca")
+                                    Text("Verify-Full（校验 CA 与主机名）").tag("verify-full")
+                                }
+                            }
+                            if engine == .redis {
+                                Toggle("跳过证书校验（允许自签名证书 #insecure）", isOn: $tlsInsecure)
+                            }
                         }
                     }
                 }
@@ -233,7 +276,8 @@ struct ConnectionEditorSheet: View {
                     Toggle("只读保护模式（阻止写入、修改与删除操作）", isOn: $isReadOnly)
                 }
 
-                Section("SSH 跳板机隧道") {
+                if !engine.isLocalFile {
+                    Section("SSH 跳板机隧道") {
                     Toggle("启用 SSH 隧道", isOn: $sshEnabled)
                     if sshEnabled {
                         if !sshConfigHosts.isEmpty {
@@ -287,6 +331,7 @@ struct ConnectionEditorSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -316,14 +361,28 @@ struct ConnectionEditorSheet: View {
                         Text("测试连接")
                     }
                 }
-                .disabled(isTesting || host.isEmpty)
+                .disabled(isTesting || (engine.isLocalFile ? database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : host.isEmpty))
+
+                if !engine.isLocalFile {
+                    Button {
+                        showVisibleDatabasesPicker = true
+                    } label: {
+                        if let list = visibleDatabases {
+                            Text("数据库 (\(list.count))")
+                        } else {
+                            Text("数据库")
+                        }
+                    }
+                    .disabled(isTesting || host.isEmpty)
+                    .help("选择要在侧边栏显示的数据库")
+                }
 
                 Spacer()
 
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
 
-                Button("保存并连接") {
+                Button("保存") {
                     let profile = buildProfile()
                     Task {
                         await appState.saveConnection(
@@ -331,14 +390,15 @@ struct ConnectionEditorSheet: View {
                             password: password,
                             sshPassword: sshPassword,
                             sshPassphrase: sshPassphrase,
-                            redisSentinelPassword: redisSentinelPassword
+                            redisSentinelPassword: redisSentinelPassword,
+                            autoConnect: false
                         )
                         dismiss()
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(host.isEmpty)
+                .disabled(engine.isLocalFile ? database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : host.isEmpty)
             }
             .padding(16)
         }
@@ -356,6 +416,8 @@ struct ConnectionEditorSheet: View {
                 useTLS = existing.useTLS
                 tlsMode = existing.tlsMode
                 tlsInsecure = existing.tlsInsecure
+                visibleDatabases = existing.visibleDatabases
+                showSystemDatabases = existing.showSystemDatabases
                 selectedGroupID = existing.groupID ?? ""
                 environment = existing.environment
                 isReadOnly = existing.isReadOnly
@@ -376,6 +438,35 @@ struct ConnectionEditorSheet: View {
                 selectedGroupID = appState.creatingConnectionGroupID ?? ""
             }
             focusedField = .name
+        }
+        .sheet(isPresented: $showVisibleDatabasesPicker) {
+            let draftProfile = buildProfile()
+            let canReuseExisting = appState.editingProfile != nil
+                && appState.connectedIDs.contains(draftProfile.id)
+                && !(appState.databasesByConnection[draftProfile.id] ?? []).isEmpty
+                && appState.editingProfile?.engine == draftProfile.engine
+                && appState.editingProfile?.host == draftProfile.host
+                && appState.editingProfile?.port == draftProfile.port
+                && appState.editingProfile?.username == draftProfile.username
+            VisibleDatabasesSheet(
+                appState: appState,
+                connection: draftProfile,
+                initialVisibleDatabases: visibleDatabases,
+                initialShowSystemDatabases: showSystemDatabases,
+                customLoader: canReuseExisting ? nil : {
+                    try await appState.probeDatabases(
+                        profile: draftProfile,
+                        password: password,
+                        sshPassword: sshPassword,
+                        sshPassphrase: sshPassphrase,
+                        redisSentinelPassword: (engine == .redis && redisMode == .sentinel) ? redisSentinelPassword : nil
+                    )
+                },
+                onSaveOverride: { selected, showSys in
+                    visibleDatabases = selected
+                    showSystemDatabases = showSys
+                }
+            )
         }
         .alert(
             sshHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
@@ -412,6 +503,43 @@ struct ConnectionEditorSheet: View {
         }
     }
 
+    private func pickSQLiteFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "db") ?? .data,
+            UTType(filenameExtension: "sqlite") ?? .data,
+            UTType(filenameExtension: "sqlite3") ?? .data,
+            .database,
+            .data,
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            database = url.path
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                name = url.deletingPathExtension().lastPathComponent
+            }
+        }
+    }
+
+    private func createSQLiteFile() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "local.sqlite"
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "sqlite") ?? .data,
+            UTType(filenameExtension: "db") ?? .data,
+            UTType(filenameExtension: "sqlite3") ?? .data,
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            database = url.path
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                name = url.deletingPathExtension().lastPathComponent
+            }
+        }
+    }
+
     private func pickPrivateKeyFile() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -434,16 +562,27 @@ struct ConnectionEditorSheet: View {
             )
             : nil
         let profileID = appState.editingProfile?.id ?? UUID().uuidString
+        let trimmedDB = database.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultName: String = {
+            if engine.isLocalFile {
+                if trimmedDB.caseInsensitiveCompare(":memory:") == .orderedSame {
+                    return "SQLite 内存库"
+                }
+                let base = URL(fileURLWithPath: trimmedDB).deletingPathExtension().lastPathComponent
+                return base.isEmpty ? "SQLite" : base
+            }
+            return "\(engine.displayName) @ \(host)"
+        }()
         return ConnectionProfile(
             id: profileID,
-            name: name.isEmpty ? "\(engine.displayName) @ \(host)" : name,
+            name: name.isEmpty ? defaultName : name,
             engine: engine,
-            host: host,
-            port: UInt16(portText) ?? engine.defaultPort,
-            username: username,
-            database: database,
-            useTLS: useTLS,
-            sshTunnel: ssh,
+            host: engine.isLocalFile ? "" : host,
+            port: engine.isLocalFile ? 0 : (UInt16(portText) ?? engine.defaultPort),
+            username: engine.isLocalFile ? "" : username,
+            database: trimmedDB,
+            useTLS: engine.isLocalFile ? false : useTLS,
+            sshTunnel: engine.isLocalFile ? nil : ssh,
             groupID: selectedGroupID.isEmpty ? nil : selectedGroupID,
             environment: environment,
             isReadOnly: isReadOnly,
@@ -451,12 +590,33 @@ struct ConnectionEditorSheet: View {
             redisNodes: engine == .redis ? redisNodes : "",
             redisSentinelMaster: engine == .redis ? redisSentinelMaster : "",
             tlsMode: tlsMode,
-            tlsInsecure: tlsInsecure
+            tlsInsecure: tlsInsecure,
+            visibleDatabases: visibleDatabases,
+            showSystemDatabases: showSystemDatabases
         )
     }
 
     private func parseConnectionURI() {
         let raw = uriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.lowercased().hasPrefix("sqlite://") || raw.lowercased().hasPrefix("sqlite3://") {
+            let path = raw
+                .replacingOccurrences(of: "sqlite3://", with: "", options: [.caseInsensitive, .anchored])
+                .replacingOccurrences(of: "sqlite://", with: "", options: [.caseInsensitive, .anchored])
+            suppressEngineDefaults = true
+            engine = .sqlite
+            host = ""
+            portText = "0"
+            username = ""
+            password = ""
+            useTLS = false
+            sshEnabled = false
+            database = path.isEmpty ? ":memory:" : path
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                name = path == ":memory:" ? "SQLite 内存库" : URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            }
+            uriParseHint = "已解析 SQLite 本地文件路径"
+            return
+        }
         guard let comps = URLComponents(string: raw),
               let scheme = comps.scheme?.lowercased(),
               let parsedHost = comps.host, !parsedHost.isEmpty

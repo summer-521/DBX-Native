@@ -1,3 +1,4 @@
+mod sqlite_driver;
 mod ssh_tunnel;
 
 use dbx_driver_mysql::mysql as mysql_driver;
@@ -42,6 +43,7 @@ pub enum NativeEngineKind {
     MySql,
     MariaDb,
     PostgreSql,
+    Sqlite,
     Redis,
 }
 
@@ -280,6 +282,7 @@ enum ActivePool {
         access_seq: AtomicU64,
         init_lock: tokio::sync::Mutex<()>,
     },
+    Sqlite(sqlite_driver::SqlitePool),
     Redis(RedisActivePool),
 }
 
@@ -296,6 +299,10 @@ enum PinnedTxConn {
     PostgreSql {
         client: deadpool_postgres::Object,
         cancel_context: Option<pg_driver::PostgresCancelContext>,
+    },
+    Sqlite {
+        conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+        interrupt_handle: Arc<rusqlite::InterruptHandle>,
     },
 }
 
@@ -337,6 +344,9 @@ async fn close_pinned_tx_entry(entry: Arc<TxSessionEntry>) {
             if !rollback_ok {
                 let _ = deadpool_postgres::Object::take(client);
             }
+        }
+        PinnedTxConn::Sqlite { conn, .. } => {
+            let _ = sqlite_driver::exec_simple(conn, "ROLLBACK").await;
         }
     }
 }
@@ -413,7 +423,7 @@ async fn close_connection_entry(entry: Arc<ActiveConnectionEntry>) {
         ActivePool::MySql(pool) => {
             let _ = tokio::time::timeout(Duration::from_secs(3), pool.clone().disconnect()).await;
         }
-        ActivePool::Redis(_) => {}
+        ActivePool::Sqlite(_) | ActivePool::Redis(_) => {}
     }
 }
 
@@ -534,6 +544,10 @@ fn build_connection_url(
             };
             format!("postgres://{user}:{pass}@{sql_host}:{effective_port}/{target_db}{ssl}")
         }
+        NativeEngineKind::Sqlite => {
+            let path = sqlite_driver::resolve_sqlite_path(config).unwrap_or_default();
+            format!("sqlite://{path}")
+        }
         NativeEngineKind::Redis => {
             let scheme = if config.use_tls { "rediss" } else { "redis" };
             let auth = match (config.username.is_empty(), config.password.is_empty()) {
@@ -556,6 +570,9 @@ fn build_connection_url(
 async fn resolve_endpoint(
     config: &NativeConnectionConfig,
 ) -> Result<(String, u16, Option<ssh_tunnel::ActiveSshTunnel>), DbxError> {
+    if matches!(config.engine, NativeEngineKind::Sqlite) {
+        return Ok((String::new(), 0, None));
+    }
     if let Some(ssh) = &config.ssh_tunnel {
         let tunnel = ssh_tunnel::start_local_tunnel(ssh_tunnel::SshForwardConfig {
             ssh_host: ssh.host.clone(),
@@ -918,6 +935,7 @@ fn to_dbx_database_type(engine: NativeEngineKind) -> DatabaseType {
     match engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => DatabaseType::Mysql,
         NativeEngineKind::PostgreSql => DatabaseType::Postgres,
+        NativeEngineKind::Sqlite => DatabaseType::Sqlite,
         NativeEngineKind::Redis => DatabaseType::Redis,
     }
 }
@@ -1029,7 +1047,10 @@ fn alter_statement_drops_object(stmt: &str, allow_hash_comment: bool) -> bool {
 pub fn split_sql_statements(engine: NativeEngineKind, sql: String) -> Vec<String> {
     if !matches!(
         engine,
-        NativeEngineKind::MySql | NativeEngineKind::MariaDb | NativeEngineKind::PostgreSql
+        NativeEngineKind::MySql
+            | NativeEngineKind::MariaDb
+            | NativeEngineKind::PostgreSql
+            | NativeEngineKind::Sqlite
     ) {
         return vec![];
     }
@@ -1229,6 +1250,19 @@ impl DbxNativeEngine {
         // of polling deep async state machines / sqlparser directly on Swift's
         // cooperative thread pool (~512 KB stack) via async_compat::Compat.
         tokio::spawn(async move {
+            if let ActivePool::Sqlite(pool) = &entry.pool {
+                return sqlite_driver::execute_sql(
+                    pool.conn.clone(),
+                    pool.interrupt_handle.clone(),
+                    sql,
+                    row_limit,
+                    DEFAULT_MAX_RESULT_BYTES,
+                    cancel_token,
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e });
+            }
+
             let result = match &entry.pool {
             ActivePool::MySql(p) => {
                 let effective_db = database
@@ -1408,6 +1442,7 @@ impl DbxNativeEngine {
                     .map_err(|e| DbxError::Query { message: e })?
                 }
             }
+            ActivePool::Sqlite(_) => unreachable!("handled above"),
             ActivePool::Redis(_) => {
                 return Err(DbxError::Unsupported {
                     message: "Use redis_execute_command for Redis connections".into(),
@@ -1511,6 +1546,14 @@ impl DbxNativeEngine {
                     init_lock: tokio::sync::Mutex::new(()),
                 }
             }
+            NativeEngineKind::Sqlite => {
+                let path = sqlite_driver::resolve_sqlite_path(&config)
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                let p = sqlite_driver::connect(path)
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                ActivePool::Sqlite(p)
+            }
             NativeEngineKind::Redis => {
                 let mode = config.redis_mode.unwrap_or(NativeRedisMode::Standalone);
                 match mode {
@@ -1604,6 +1647,13 @@ impl DbxNativeEngine {
                 let dbs = res.map_err(|e| DbxError::Connection { message: e })?;
                 Ok(format!("OK ({} databases)", dbs.len()))
             }
+            NativeEngineKind::Sqlite => {
+                let path = sqlite_driver::resolve_sqlite_path(&config)
+                    .map_err(|e| DbxError::Connection { message: e })?;
+                sqlite_driver::test_connection(path)
+                    .await
+                    .map_err(|e| DbxError::Connection { message: e })
+            }
             NativeEngineKind::Redis => {
                 let mode = config.redis_mode.unwrap_or(NativeRedisMode::Standalone);
                 match mode {
@@ -1673,6 +1723,9 @@ impl DbxNativeEngine {
                     })
                     .collect())
             }
+            ActivePool::Sqlite(pool) => sqlite_driver::list_databases(pool)
+                .await
+                .map_err(|e| DbxError::Query { message: e }),
             ActivePool::Redis(redis_pool) => {
                 let dbs = match redis_pool {
                     RedisActivePool::Direct(_) => {
@@ -1736,6 +1789,11 @@ impl DbxNativeEngine {
                 pg_driver::list_tables(&p, target_schema)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Sqlite(pool) => {
+                return sqlite_driver::list_tables(pool, &database)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e });
             }
             ActivePool::Redis(_) => {
                 return Err(DbxError::Unsupported {
@@ -2046,6 +2104,11 @@ impl DbxNativeEngine {
                     }
                 }
             }
+            ActivePool::Sqlite(pool) => {
+                objects = sqlite_driver::list_database_objects(pool, &database)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+            }
             ActivePool::Redis(_) => {}
         }
 
@@ -2075,6 +2138,11 @@ impl DbxNativeEngine {
                 pg_driver::get_columns(&p, target_schema, &table)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Sqlite(pool) => {
+                return sqlite_driver::get_columns(pool, &database, &table)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e });
             }
             ActivePool::Redis(_) => return Ok(Vec::new()),
         };
@@ -2117,6 +2185,11 @@ impl DbxNativeEngine {
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
             }
+            ActivePool::Sqlite(pool) => {
+                return sqlite_driver::list_table_indexes(pool, &database, &table)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e });
+            }
             ActivePool::Redis(_) => return Ok(Vec::new()),
         };
 
@@ -2155,6 +2228,11 @@ impl DbxNativeEngine {
                 pg_driver::list_foreign_keys(&p, target_schema, &table)
                     .await
                     .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Sqlite(pool) => {
+                return sqlite_driver::list_table_foreign_keys(pool, &database, &table)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e });
             }
             ActivePool::Redis(_) => return Ok(Vec::new()),
         };
@@ -2329,6 +2407,9 @@ impl DbxNativeEngine {
 
                 Ok(ddl)
             }
+            ActivePool::Sqlite(pool) => sqlite_driver::get_table_ddl(pool, &database, &table)
+                .await
+                .map_err(|e| DbxError::Query { message: e }),
             ActivePool::Redis(_) => Ok(String::new()),
         }
     }
@@ -2441,6 +2522,11 @@ impl DbxNativeEngine {
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 Ok(defs.join("\n\n"))
+            }
+            ActivePool::Sqlite(pool) => {
+                sqlite_driver::get_object_ddl(pool, &database, &object_name, &object_type)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
             }
             ActivePool::Redis(_) => Ok(String::new()),
         }
@@ -2748,6 +2834,9 @@ impl DbxNativeEngine {
                 let _ = guard.disarm();
                 Ok(total_affected)
             }
+            ActivePool::Sqlite(pool) => sqlite_driver::execute_sql_transaction(pool, non_empty)
+                .await
+                .map_err(|e| DbxError::Query { message: e }),
             ActivePool::Redis(_) => Err(DbxError::Unsupported {
                 message: "Transactions via SQL are not supported for Redis".into(),
             }),
@@ -2847,6 +2936,15 @@ impl DbxNativeEngine {
                     cancel_context,
                 }
             }
+            ActivePool::Sqlite(pool) => {
+                let (conn, interrupt_handle) = sqlite_driver::open_tx_connection(pool)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                PinnedTxConn::Sqlite {
+                    conn,
+                    interrupt_handle,
+                }
+            }
             ActivePool::Redis(_) => {
                 return Err(DbxError::Unsupported {
                     message: "Transactions via SQL are not supported for Redis".into(),
@@ -2921,6 +3019,25 @@ impl DbxNativeEngine {
                     false,
                 );
             };
+
+            if let PinnedTxConn::Sqlite {
+                conn,
+                interrupt_handle,
+            } = pinned
+            {
+                let res = sqlite_driver::execute_sql(
+                    conn.clone(),
+                    interrupt_handle.clone(),
+                    sql,
+                    row_limit,
+                    DEFAULT_MAX_RESULT_BYTES,
+                    Some(spawned_token.clone()),
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e });
+                drop(tx_cancel_cleanup);
+                return (Ok(Err(res)), false);
+            }
 
             let outcome = match pinned {
                 PinnedTxConn::MySql(conn) => {
@@ -3001,10 +3118,11 @@ impl DbxNativeEngine {
                         }
                     }
                 }
+                PinnedTxConn::Sqlite { .. } => unreachable!("handled above"),
             };
 
             drop(tx_cancel_cleanup);
-            outcome
+            (outcome.0.map(Ok), outcome.1)
         })
         .await
         .map_err(|e| DbxError::Query {
@@ -3018,17 +3136,21 @@ impl DbxNativeEngine {
             g.completed = true;
         }
 
-        let result = exec_result?;
-        let (rows_json, byte_truncated) =
-            convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
-        Ok(NativeQueryResult {
-            columns: result.columns,
-            column_types: result.column_types,
-            rows_json,
-            affected_rows: result.affected_rows,
-            execution_time_ms: result.execution_time_ms as u64,
-            truncated: result.truncated || byte_truncated,
-        })
+        match exec_result? {
+            Ok(result) => {
+                let (rows_json, byte_truncated) =
+                    convert_rows_with_byte_cap(result.rows, DEFAULT_MAX_RESULT_BYTES);
+                Ok(NativeQueryResult {
+                    columns: result.columns,
+                    column_types: result.column_types,
+                    rows_json,
+                    affected_rows: result.affected_rows,
+                    execution_time_ms: result.execution_time_ms as u64,
+                    truncated: result.truncated || byte_truncated,
+                })
+            }
+            Err(native_res) => native_res,
+        }
     }
 
     /// Commits the pinned transaction session. If `reopen` is true, immediately starts a new transaction on the same pinned connection.
@@ -3114,6 +3236,21 @@ impl DbxNativeEngine {
                     Ok(())
                 }
             }
+            PinnedTxConn::Sqlite { conn, .. } => {
+                if let Err(e) = sqlite_driver::exec_simple(conn.clone(), "COMMIT").await {
+                    must_discard = true;
+                    Err(DbxError::Query { message: e })
+                } else if reopen {
+                    sqlite_driver::exec_simple(conn.clone(), "BEGIN")
+                        .await
+                        .map_err(|e| {
+                            must_discard = true;
+                            DbxError::Query { message: e }
+                        })
+                } else {
+                    Ok(())
+                }
+            }
         };
 
         if must_discard {
@@ -3126,6 +3263,9 @@ impl DbxNativeEngine {
                 }
                 Some(PinnedTxConn::PostgreSql { client, .. }) => {
                     let _ = deadpool_postgres::Object::take(client);
+                }
+                Some(PinnedTxConn::Sqlite { conn, .. }) => {
+                    let _ = sqlite_driver::exec_simple(conn, "ROLLBACK").await;
                 }
                 None => {}
             }
@@ -3216,6 +3356,21 @@ impl DbxNativeEngine {
                     Ok(())
                 }
             }
+            PinnedTxConn::Sqlite { conn, .. } => {
+                if let Err(e) = sqlite_driver::exec_simple(conn.clone(), "ROLLBACK").await {
+                    must_discard = true;
+                    Err(DbxError::Query { message: e })
+                } else if reopen {
+                    sqlite_driver::exec_simple(conn.clone(), "BEGIN")
+                        .await
+                        .map_err(|e| {
+                            must_discard = true;
+                            DbxError::Query { message: e }
+                        })
+                } else {
+                    Ok(())
+                }
+            }
         };
 
         if must_discard {
@@ -3228,6 +3383,9 @@ impl DbxNativeEngine {
                 }
                 Some(PinnedTxConn::PostgreSql { client, .. }) => {
                     let _ = deadpool_postgres::Object::take(client);
+                }
+                Some(PinnedTxConn::Sqlite { conn, .. }) => {
+                    let _ = sqlite_driver::exec_simple(conn, "ROLLBACK").await;
                 }
                 None => {}
             }

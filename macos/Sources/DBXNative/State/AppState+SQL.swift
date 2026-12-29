@@ -1247,9 +1247,17 @@ extension AppState {
             : tab.sqlText
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let stmts = backend.splitSQLStatements(engine: engine(for: tab.connectionID), sql: trimmed)
+        let connEngine = engine(for: tab.connectionID)
+        let stmts = backend.splitSQLStatements(engine: connEngine, sql: trimmed)
         let firstStmt = stmts.first ?? trimmed
-        let explainSQL = firstStmt.uppercased().hasPrefix("EXPLAIN") ? firstStmt : "EXPLAIN \(firstStmt)"
+        let explainSQL: String
+        if firstStmt.uppercased().hasPrefix("EXPLAIN") {
+            explainSQL = firstStmt
+        } else if connEngine == .sqlite {
+            explainSQL = "EXPLAIN QUERY PLAN \(firstStmt)"
+        } else {
+            explainSQL = "EXPLAIN \(firstStmt)"
+        }
         await runCurrentSQL(overrideSQL: explainSQL, bypassSafetyCheck: true)
     }
 
@@ -1767,15 +1775,18 @@ extension AppState {
         row: [String?],
         result: QueryResultSet,
         columns: [ColumnMetadata],
-        isPG: Bool
+        engine: DatabaseEngine
     ) -> (whereSQL: String, needsLimitOne: Bool)? {
+        let isPG = engine == .postgresql
+        let isSQLite = engine == .sqlite
+        let doubleQuotes = engine.usesDoubleQuoteIdentifiers
         let pkColumns = columns.filter(\.isPrimaryKey)
         if !pkColumns.isEmpty {
             let whereClauses: [String] = pkColumns.compactMap { pk in
                 guard let pkIdx = result.columns.firstIndex(of: pk.name), pkIdx < row.count else { return nil }
-                let colName = quoteIdent(pk.name, isPG: isPG)
+                let colName = quoteIdent(pk.name, isPG: doubleQuotes)
                 if let val = row[pkIdx] {
-                    return "\(colName) = \(sqlLiteral(val, isPG: isPG))"
+                    return "\(colName) = \(sqlLiteral(val, isPG: doubleQuotes))"
                 }
                 return "\(colName) IS NULL"
             }
@@ -1789,20 +1800,20 @@ extension AppState {
             return ("ctid = \(sqlLiteral(ctidVal, isPG: true))::tid", false)
         }
 
-        // MySQL / MariaDB 无主键表：按全列原值匹配 + LIMIT 1 兜底
+        // MySQL / MariaDB / SQLite 无主键表：按全列原值匹配（MySQL 追加 LIMIT 1）
         if !isPG {
             var clauses: [String] = []
             for (cIdx, col) in result.columns.enumerated() where col != "__dbx_ctid" {
                 guard cIdx < row.count else { continue }
-                let colIdent = quoteIdent(col, isPG: false)
+                let colIdent = quoteIdent(col, isPG: doubleQuotes)
                 if let val = row[cIdx] {
-                    clauses.append("\(colIdent) = \(sqlLiteral(val, isPG: false))")
+                    clauses.append("\(colIdent) = \(sqlLiteral(val, isPG: doubleQuotes))")
                 } else {
                     clauses.append("\(colIdent) IS NULL")
                 }
             }
             if !clauses.isEmpty {
-                return (clauses.joined(separator: " AND "), true)
+                return (clauses.joined(separator: " AND "), !isSQLite)
             }
         }
 
@@ -1827,7 +1838,8 @@ extension AppState {
         guard !blockIfSQLReadOnly(connID, action: "提交数据修改") else { return }
         let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
         let editsByRow = Dictionary(grouping: edits.keys, by: { $0.row })
         var statements: [String] = []
@@ -1847,7 +1859,7 @@ extension AppState {
                isNonTextSQLDataType(meta.dataType) {
                 return "NULL"
             }
-            return sqlLiteral(val, isPG: isPG)
+            return sqlLiteral(val, isPG: doubleQuotes)
         }
 
         for (rowIdx, coords) in editsByRow.sorted(by: { $0.key < $1.key }) {
@@ -1858,18 +1870,18 @@ extension AppState {
                 guard coord.col < result.columns.count else { return nil }
                 let rawCol = result.columns[coord.col]
                 guard rawCol != "__dbx_ctid" else { return nil }
-                let colName = quoteIdent(rawCol, isPG: isPG)
+                let colName = quoteIdent(rawCol, isPG: doubleQuotes)
                 let newVal = edits[coord] ?? nil
                 return "\(colName) = \(sqlLiteralForCell(newVal, columnName: rawCol))"
             }
             guard !setClauses.isEmpty else { continue }
 
-            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
                 errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法生成安全的 UPDATE 语句。"
                 return
             }
 
-            let limitSuffix = (!isPG && locator.needsLimitOne) ? " LIMIT 1" : ""
+            let limitSuffix = locator.needsLimitOne ? " LIMIT 1" : ""
             statements.append("UPDATE \(target) SET \(setClauses.joined(separator: ", ")) WHERE \(locator.whereSQL)\(limitSuffix);")
             updateCount += 1
         }
@@ -1879,12 +1891,12 @@ extension AppState {
             var valLiterals: [String] = []
             for (colIdx, rawCol) in result.columns.enumerated() where rawCol != "__dbx_ctid" {
                 guard colIdx < draftRow.count, let val = draftRow[colIdx] else { continue }
-                colIdents.append(quoteIdent(rawCol, isPG: isPG))
+                colIdents.append(quoteIdent(rawCol, isPG: doubleQuotes))
                 valLiterals.append(sqlLiteralForCell(val, columnName: rawCol))
             }
             if colIdents.isEmpty {
                 statements.append(
-                    isPG
+                    doubleQuotes
                         ? "INSERT INTO \(target) DEFAULT VALUES;"
                         : "INSERT INTO \(target) () VALUES ();"
                 )
@@ -1992,18 +2004,18 @@ extension AppState {
         guard !blockIfSQLReadOnly(connID, action: "删除数据行") else { return }
         let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
         let row = result.rows[rowIdx]
 
-        guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+        guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
             errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法安全删除该行。"
             return
         }
 
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
-        let finalSQL = isPG
-            ? "DELETE FROM \(target) WHERE \(locator.whereSQL);"
-            : "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
+        let finalSQL = locator.needsLimitOne
+            ? "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
+            : "DELETE FROM \(target) WHERE \(locator.whereSQL);"
 
         let busyToken = beginBusy()
         errorMessage = nil
@@ -2053,21 +2065,21 @@ extension AppState {
         guard !blockIfSQLReadOnly(connID, action: "批量删除数据行") else { return }
         let schema = sqlTabs[idx].effectiveEditableSchema
         let tableColumns = sqlTabs[idx].columns
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
         var statements: [String] = []
 
         for rowIdx in uniqueRows {
             guard rowIdx >= 0, rowIdx < result.rows.count else { continue }
             let row = result.rows[rowIdx]
-            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, isPG: isPG) else {
+            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
                 errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法批量删除。"
                 return
             }
             statements.append(
-                isPG
-                    ? "DELETE FROM \(target) WHERE \(locator.whereSQL);"
-                    : "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
+                locator.needsLimitOne
+                    ? "DELETE FROM \(target) WHERE \(locator.whereSQL) LIMIT 1;"
+                    : "DELETE FROM \(target) WHERE \(locator.whereSQL);"
             )
         }
 

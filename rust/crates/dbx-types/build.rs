@@ -70,7 +70,7 @@ fn generate_connection_type_registry(connection_types_dir: &Path, out_dir: &Path
             full_manifest
                 || matches!(
                     descriptor.db_type.as_str(),
-                    "mysql" | "mariadb" | "postgres" | "redis"
+                    "mysql" | "mariadb" | "postgres" | "sqlite" | "redis"
                 )
         })
         .map(|(_, descriptor)| descriptor.clone())

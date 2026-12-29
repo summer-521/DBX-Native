@@ -141,7 +141,7 @@ struct SidebarPanelView: View {
                     Task { await appState.deleteConnection(profile) }
                 }
             } message: { profile in
-                Text("将移除连接配置「\(profile.name)」（\(profile.host):\(profile.port)）及其保存在钥匙串中的密码/密钥，不会影响远程数据库本身。此操作不可撤销。")
+                Text("将移除连接配置「\(profile.name)」（\(profile.displayAddress)）及其保存在钥匙串中的密码/密钥，不会影响数据库本身。此操作不可撤销。")
             }
     }
 
@@ -430,12 +430,17 @@ struct SidebarPanelView: View {
                     dropTargetConnectionID = nil
                 }
             }
-            .help("\(profile.engine.displayName) · \(profile.host):\(profile.port)")
+            .help("\(profile.engine.displayName) · \(profile.displayAddress)")
             .contextMenu {
                 Button("刷新数据库") {
                     Task { await appState.selectAndConnect(profile: profile) }
                 }
-                if profile.engine.isSQL && isConnected {
+                if !profile.engine.isLocalFile {
+                    Button("显示数据库…") {
+                        appState.visibleDatabasesTarget = profile
+                    }
+                }
+                if profile.engine.isSQL && !profile.engine.isLocalFile && isConnected {
                     Button("新建数据库…") {
                         appState.createDatabaseTarget = profile
                     }
@@ -446,8 +451,10 @@ struct SidebarPanelView: View {
                 Button("克隆连接") {
                     appState.cloneConnection(profile)
                 }
-                Button("活动进程监控…") {
-                    appState.processMonitorConnection = profile
+                if !profile.engine.isLocalFile {
+                    Button("活动进程监控…") {
+                        appState.processMonitorConnection = profile
+                    }
                 }
                 if !appState.connectionGroups.isEmpty || profile.groupID != nil {
                     Menu("移动到分组") {
@@ -484,7 +491,11 @@ struct SidebarPanelView: View {
             if isExpanded {
                 let dbs = appState.databases(for: profile.id)
                 if dbs.isEmpty {
-                    emptyCategoryLeaf(isConnected ? "暂无匹配数据库" : "正在连接…", depth: depth + 1)
+                    let hasHidden = isConnected && !(appState.databasesByConnection[profile.id] ?? []).isEmpty
+                    emptyCategoryLeaf(
+                        hasHidden ? "已隐藏全部数据库（右键连接选择显示）" : (isConnected ? "暂无匹配数据库" : "正在连接…"),
+                        depth: depth + 1
+                    )
                 } else {
                     ForEach(dbs) { db in
                         databaseTreeNode(profile: profile, db: db, depth: depth + 1)
@@ -574,15 +585,17 @@ struct SidebarPanelView: View {
                             Task { await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name) }
                         }
                     }
-                    Divider()
-                    Button("新建数据库…") {
-                        appState.createDatabaseTarget = profile
-                    }
-                    Button("编辑数据库…") {
-                        appState.editDatabaseTarget = EditDatabaseTarget(connection: profile, database: db.name)
-                    }
-                    Button("删除数据库 (DROP)", role: .destructive) {
-                        appState.requestDropDatabase(connection: profile, database: db.name)
+                    if !profile.engine.isLocalFile {
+                        Divider()
+                        Button("新建数据库…") {
+                            appState.createDatabaseTarget = profile
+                        }
+                        Button("编辑数据库…") {
+                            appState.editDatabaseTarget = EditDatabaseTarget(connection: profile, database: db.name)
+                        }
+                        Button("删除数据库 (DROP)", role: .destructive) {
+                            appState.requestDropDatabase(connection: profile, database: db.name)
+                        }
                     }
                     Divider()
                     Button("新建表") {

@@ -408,6 +408,10 @@ struct ProcessMonitorSheet: View {
                             info: "cmd=\(kv["cmd"] ?? "") age=\(kv["age"] ?? "0")s idle=\(kv["idle"] ?? "0")s"
                         )
                     }
+            case .sqlite:
+                entries = []
+                statusText = "SQLite 为本地嵌入式数据库，无远程进程列表"
+                return
             }
             statusText = "已刷新 · 共 \(entries.count) 个连接"
         } catch {
@@ -425,7 +429,7 @@ struct ProcessMonitorSheet: View {
                 killSQL = "KILL \(pid)"
             case .postgresql:
                 killSQL = "SELECT pg_terminate_backend(\(pid))"
-            case .redis:
+            case .sqlite, .redis:
                 return
             }
             _ = try await appState.backend.executeSQL(

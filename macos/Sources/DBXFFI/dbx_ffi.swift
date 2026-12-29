@@ -3123,6 +3123,7 @@ public enum NativeEngineKind {
     case mySql
     case mariaDb
     case postgreSql
+    case sqlite
     case redis
 }
 
@@ -3147,7 +3148,9 @@ public struct FfiConverterTypeNativeEngineKind: FfiConverterRustBuffer {
         
         case 3: return .postgreSql
         
-        case 4: return .redis
+        case 4: return .sqlite
+        
+        case 5: return .redis
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -3169,8 +3172,12 @@ public struct FfiConverterTypeNativeEngineKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(3))
         
         
-        case .redis:
+        case .sqlite:
             writeInt(&buf, Int32(4))
+        
+        
+        case .redis:
+            writeInt(&buf, Int32(5))
         
         }
     }
