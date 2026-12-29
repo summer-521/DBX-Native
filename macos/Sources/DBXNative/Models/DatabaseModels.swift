@@ -915,6 +915,11 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var autoCompletionEnabled: Bool = true
     var appearance: AppAppearanceMode = .system
     var gridSingleClickToEdit: Bool = true
+    var autoClosePairs: Bool = true
+    var autoSpaceAfterCompletion: Bool = true
+    var functionCompletionWithParams: Bool = true
+    var autoAddTableAlias: Bool = false
+    var preferredTableAlias: String = ""
 
     enum CodingKeys: String, CodingKey {
         case editorFontSize
@@ -922,6 +927,11 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoCompletionEnabled
         case appearance
         case gridSingleClickToEdit
+        case autoClosePairs
+        case autoSpaceAfterCompletion
+        case functionCompletionWithParams
+        case autoAddTableAlias
+        case preferredTableAlias
     }
 
     init(
@@ -929,13 +939,23 @@ struct AppPreferences: Codable, Equatable, Sendable {
         defaultPageSize: Int = 1000,
         autoCompletionEnabled: Bool = true,
         appearance: AppAppearanceMode = .system,
-        gridSingleClickToEdit: Bool = true
+        gridSingleClickToEdit: Bool = true,
+        autoClosePairs: Bool = true,
+        autoSpaceAfterCompletion: Bool = true,
+        functionCompletionWithParams: Bool = true,
+        autoAddTableAlias: Bool = false,
+        preferredTableAlias: String = ""
     ) {
         self.editorFontSize = editorFontSize
         self.defaultPageSize = defaultPageSize
         self.autoCompletionEnabled = autoCompletionEnabled
         self.appearance = appearance
         self.gridSingleClickToEdit = gridSingleClickToEdit
+        self.autoClosePairs = autoClosePairs
+        self.autoSpaceAfterCompletion = autoSpaceAfterCompletion
+        self.functionCompletionWithParams = functionCompletionWithParams
+        self.autoAddTableAlias = autoAddTableAlias
+        self.preferredTableAlias = preferredTableAlias
     }
 
     init(from decoder: Decoder) throws {
@@ -945,6 +965,11 @@ struct AppPreferences: Codable, Equatable, Sendable {
         autoCompletionEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCompletionEnabled) ?? true
         appearance = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearance) ?? .system
         gridSingleClickToEdit = try c.decodeIfPresent(Bool.self, forKey: .gridSingleClickToEdit) ?? true
+        autoClosePairs = try c.decodeIfPresent(Bool.self, forKey: .autoClosePairs) ?? true
+        autoSpaceAfterCompletion = try c.decodeIfPresent(Bool.self, forKey: .autoSpaceAfterCompletion) ?? true
+        functionCompletionWithParams = try c.decodeIfPresent(Bool.self, forKey: .functionCompletionWithParams) ?? true
+        autoAddTableAlias = try c.decodeIfPresent(Bool.self, forKey: .autoAddTableAlias) ?? false
+        preferredTableAlias = try c.decodeIfPresent(String.self, forKey: .preferredTableAlias) ?? ""
     }
 }
 

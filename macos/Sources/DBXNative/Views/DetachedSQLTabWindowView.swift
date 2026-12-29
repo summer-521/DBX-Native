@@ -62,6 +62,11 @@ struct DetachedSQLTabWindowView: View {
                                     controller: editorController,
                                     fontSize: CGFloat(appState.preferences.editorFontSize),
                                     autoCompletionEnabled: appState.preferences.autoCompletionEnabled,
+                                    autoClosePairs: appState.preferences.autoClosePairs,
+                                    autoSpaceAfterCompletion: appState.preferences.autoSpaceAfterCompletion,
+                                    functionCompletionWithParams: appState.preferences.functionCompletionWithParams,
+                                    autoAddTableAlias: appState.preferences.autoAddTableAlias,
+                                    preferredTableAlias: appState.preferences.preferredTableAlias,
                                     completionItems: appState.sqlCompletionItems,
                                     columnsByTable: appState.columnsByTableForCurrentContext,
                                     onRequestTableColumns: { tableName in

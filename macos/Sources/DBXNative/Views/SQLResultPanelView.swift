@@ -1415,57 +1415,49 @@ struct SQLResultPanelView: View {
                 }
 
                 let isFilteringRowsBar = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                HStack(spacing: 2) {
+                Menu {
                     Button {
                         appState.appendEmptyDraftRow()
                     } label: {
-                        Label("新增行", systemImage: "plus")
+                        Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .font(barFont)
                     .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
-                    .help(isFilteringRowsBar ? "请先取消「仅显示筛选行」后再在表格底部新增草稿行" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交）")
 
-                    Menu {
-                        Button {
-                            appState.appendEmptyDraftRow()
-                        } label: {
-                            Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
-                        }
-                        .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
-
-                        Button {
-                            if let sel = appState.selectedRowIndex {
-                                appState.duplicateRowsAsDraft(at: [sourceRowIndex(forDisplayRow: sel)])
-                            }
-                        } label: {
-                            Label("复制选中行为新行（克隆到底部）", systemImage: "doc.on.doc")
-                        }
-                        .disabled(
-                            !appState.canEditCurrentGrid
-                            || isFilteringRowsBar
-                            || appState.selectedRowIndex == nil
-                            || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
-                        )
-
-                        Divider()
-
-                        Button {
-                            appState.showInsertRowSheet = true
-                        } label: {
-                            Label("表单弹窗新增…", systemImage: "plus.square.on.square")
+                    Button {
+                        if let sel = appState.selectedRowIndex {
+                            appState.duplicateRowsAsDraft(at: [sourceRowIndex(forDisplayRow: sel)])
                         }
                     } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .frame(width: 14, height: 14)
+                        Label("复制选中行为新行（克隆到底部）", systemImage: "doc.on.doc")
                     }
-                    .menuStyle(.borderedButton)
-                    .menuIndicator(.hidden)
-                    .controlSize(.small)
-                    .help("更多新增行方式")
+                    .disabled(
+                        !appState.canEditCurrentGrid
+                        || isFilteringRowsBar
+                        || appState.selectedRowIndex == nil
+                        || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
+                    )
+
+                    Divider()
+
+                    Button {
+                        appState.showInsertRowSheet = true
+                    } label: {
+                        Label("表单弹窗新增…", systemImage: "plus.square.on.square")
+                    }
+                } label: {
+                    Label("新增行", systemImage: "plus")
+                } primaryAction: {
+                    if !appState.canEditCurrentGrid || isFilteringRowsBar {
+                        appState.showInsertRowSheet = true
+                    } else {
+                        appState.appendEmptyDraftRow()
+                    }
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .font(barFont)
+                .fixedSize()
+                .help(isFilteringRowsBar ? "当前处于「仅显示筛选行」，点击将打开表单弹窗新增，点击箭头展开更多方式" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交），点击箭头展开更多方式")
 
                 Button {
                     Task { await appState.refreshCurrentTableData() }

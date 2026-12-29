@@ -30,7 +30,7 @@ struct AppSettingsView: View {
                     Label("关于", systemImage: "info.circle")
                 }
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 580, height: 540)
     }
 
     private var generalTab: some View {
@@ -59,6 +59,45 @@ struct AppSettingsView: View {
                     }
                 }
                 Toggle("启用实时 SQL 自动补全联想", isOn: $appState.preferences.autoCompletionEnabled)
+                Toggle(isOn: $appState.preferences.autoClosePairs) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动成对补全")
+                        Text("输入左括号或左引号时自动补全对应的右括号或右引号")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $appState.preferences.autoSpaceAfterCompletion) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("补全后自动添加空格")
+                        Text("选择关键字、表名或列名补全后，在后续字符允许时自动追加空格")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $appState.preferences.functionCompletionWithParams) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("函数补全带参数示例")
+                        Text("开启后在括号内附带参数占位示例并自动选中；关闭后仅补全括号并将光标置于括号内")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $appState.preferences.autoAddTableAlias) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动添加表别名")
+                        Text("补全 FROM 或 JOIN 表名时自动添加别名")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if appState.preferences.autoAddTableAlias {
+                    TextField(
+                        "首选表别名",
+                        text: $appState.preferences.preferredTableAlias,
+                        prompt: Text("留空按表名首字母生成，重名时自动加数字")
+                    )
+                }
             }
 
             Section("数据浏览") {
@@ -535,6 +574,6 @@ private struct ThirdPartyImportPreviewSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 580, height: 540)
     }
 }

@@ -11,6 +11,11 @@ struct SQLTextEditor: NSViewRepresentable {
     var controller: SQLEditorController? = nil
     var fontSize: CGFloat = 12
     var autoCompletionEnabled: Bool = true
+    var autoClosePairs: Bool = true
+    var autoSpaceAfterCompletion: Bool = true
+    var functionCompletionWithParams: Bool = true
+    var autoAddTableAlias: Bool = false
+    var preferredTableAlias: String = ""
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
     var onRequestTableColumns: ((String) -> Void)? = nil
@@ -41,6 +46,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         let textView = ExecutableSQLTextView(frame: .zero)
         textView.delegate = context.coordinator
+        textView.autoClosePairsEnabled = autoClosePairs
         wireCallbacks(for: textView, coordinator: context.coordinator)
 
         textView.isEditable = true
@@ -127,6 +133,7 @@ struct SQLTextEditor: NSViewRepresentable {
         guard let textView = context.coordinator.textView else { return }
         let fontChanged = context.coordinator.parent.fontSize != fontSize
         context.coordinator.parent = self
+        textView.autoClosePairsEnabled = autoClosePairs
         controller?.textView = textView
         wireCallbacks(for: textView, coordinator: context.coordinator)
 
@@ -257,6 +264,7 @@ struct SQLTextEditor: NSViewRepresentable {
     }
 
     final class ExecutableSQLTextView: NSTextView {
+        var autoClosePairsEnabled: Bool = true
         var onExecuteSelectedOrAll: (() -> Void)?
         var onExecuteCurrentStatement: (() -> Void)?
         var onExecuteAll: (() -> Void)?
@@ -424,6 +432,110 @@ struct SQLTextEditor: NSViewRepresentable {
             }
 
             super.keyDown(with: event)
+        }
+
+        private static let autoPairMap: [Character: Character] = [
+            "(": ")",
+            "[": "]",
+            "{": "}",
+            "'": "'",
+            "\"": "\"",
+            "`": "`",
+        ]
+        private static let closingPairChars: Set<Character> = [")", "]", "}", "'", "\"", "`"]
+
+        override func insertText(_ string: Any, replacementRange: NSRange) {
+            guard autoClosePairsEnabled,
+                  !hasMarkedText(),
+                  let text = (string as? String) ?? (string as? NSAttributedString)?.string,
+                  text.count == 1,
+                  let ch = text.first
+            else {
+                super.insertText(string, replacementRange: replacementRange)
+                return
+            }
+
+            let nsString = self.string as NSString
+            let sel = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
+            guard sel.location <= nsString.length, NSMaxRange(sel) <= nsString.length else {
+                super.insertText(string, replacementRange: replacementRange)
+                return
+            }
+
+            // 1. 选中内容时输入左括号/引号：自动包裹选中文本
+            if sel.length > 0, let closing = Self.autoPairMap[ch] {
+                let selectedText = nsString.substring(with: sel)
+                let wrapped = "\(ch)\(selectedText)\(closing)"
+                if shouldChangeText(in: sel, replacementString: wrapped) {
+                    replaceCharacters(in: sel, with: wrapped)
+                    didChangeText()
+                    setSelectedRange(NSRange(location: sel.location + 1, length: (selectedText as NSString).length))
+                }
+                return
+            }
+
+            // 2. 无选区时输入右括号/右引号且紧随其后正是相同字符：直接越过（overtype）
+            if sel.length == 0, Self.closingPairChars.contains(ch), sel.location < nsString.length {
+                let nextChar = Character(UnicodeScalar(nsString.character(at: sel.location)) ?? " ")
+                if nextChar == ch {
+                    // 对于引号，仅当左侧不是反斜杠转义时越过
+                    let escaped = sel.location > 0 && nsString.character(at: sel.location - 1) == 92
+                    if !escaped {
+                        setSelectedRange(NSRange(location: sel.location + 1, length: 0))
+                        return
+                    }
+                }
+            }
+
+            // 3. 无选区时输入左括号/左引号：自动插入成对字符并将光标置于中间
+            if sel.length == 0, let closing = Self.autoPairMap[ch] {
+                let isQuote = (ch == "'" || ch == "\"" || ch == "`")
+                let prevIsWord: Bool = {
+                    guard sel.location > 0 else { return false }
+                    let u = nsString.character(at: sel.location - 1)
+                    return (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 95
+                }()
+                let nextAllowsPair: Bool = {
+                    guard sel.location < nsString.length else { return true }
+                    let u = nsString.character(at: sel.location)
+                    if u == 32 || u == 9 || u == 10 || u == 13 { return true } // whitespace
+                    if u == 41 || u == 93 || u == 125 || u == 44 || u == 59 { return true } // ) ] } , ;
+                    return false
+                }()
+                if (!isQuote || !prevIsWord) && nextAllowsPair {
+                    let pair = "\(ch)\(closing)"
+                    if shouldChangeText(in: sel, replacementString: pair) {
+                        replaceCharacters(in: sel, with: pair)
+                        didChangeText()
+                        setSelectedRange(NSRange(location: sel.location + 1, length: 0))
+                    }
+                    return
+                }
+            }
+
+            super.insertText(string, replacementRange: replacementRange)
+        }
+
+        override func deleteBackward(_ sender: Any?) {
+            if autoClosePairsEnabled, !hasMarkedText() {
+                let sel = selectedRange()
+                let nsString = self.string as NSString
+                if sel.length == 0, sel.location > 0, sel.location < nsString.length {
+                    let prevScalar = UnicodeScalar(nsString.character(at: sel.location - 1))
+                    let nextScalar = UnicodeScalar(nsString.character(at: sel.location))
+                    if let p = prevScalar, let n = nextScalar,
+                       Self.autoPairMap[Character(p)] == Character(n) {
+                        let pairRange = NSRange(location: sel.location - 1, length: 2)
+                        if shouldChangeText(in: pairRange, replacementString: "") {
+                            replaceCharacters(in: pairRange, with: "")
+                            didChangeText()
+                            setSelectedRange(NSRange(location: pairRange.location, length: 0))
+                            return
+                        }
+                    }
+                }
+            }
+            super.deleteBackward(sender)
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
@@ -1416,6 +1528,121 @@ struct SQLTextEditor: NSViewRepresentable {
             return true
         }
 
+        private static let sqlFunctionParamExamples: [String: String] = [
+            "ABS()": "num",
+            "AVG()": "col",
+            "CAST()": "expr AS type",
+            "CEIL()": "num",
+            "COALESCE()": "val1, val2",
+            "CONCAT()": "str1, str2",
+            "CONCAT_WS()": "',', str1, str2",
+            "COUNT()": "*",
+            "DATE()": "expr",
+            "DATE_ADD()": "date, INTERVAL 1 DAY",
+            "DATE_FORMAT()": "date, '%Y-%m-%d'",
+            "DATE_SUB()": "date, INTERVAL 1 DAY",
+            "DATEDIFF()": "date1, date2",
+            "FLOOR()": "num",
+            "GROUP_CONCAT()": "col",
+            "IF()": "cond, true_val, false_val",
+            "IFNULL()": "expr, default_val",
+            "JSON_EXTRACT()": "doc, '$.key'",
+            "LEFT()": "str, len",
+            "LENGTH()": "str",
+            "LOWER()": "str",
+            "MAX()": "col",
+            "MD5()": "str",
+            "MIN()": "col",
+            "REPLACE()": "str, old, new",
+            "RIGHT()": "str, len",
+            "ROUND()": "num, 2",
+            "SUBSTRING()": "str, start, len",
+            "SUM()": "col",
+            "TRIM()": "str",
+            "UPPER()": "str",
+        ]
+
+        private static let aliasReservedKeywords: Set<String> = [
+            "as", "on", "in", "is", "or", "by", "to", "do", "if", "no", "of",
+            "and", "not", "set", "end", "for", "all", "any", "asc", "sum", "avg",
+            "min", "max", "from", "join", "left", "full", "into", "where", "order",
+            "group", "limit", "union", "inner", "outer", "cross", "right", "using",
+        ]
+
+        private func isAfterFromOrJoin(in nsString: NSString, before location: Int) -> Bool {
+            let prefixLen = min(location, nsString.length)
+            guard prefixLen > 0 else { return false }
+            let windowStart = max(0, prefixLen - 160)
+            var prefix = nsString.substring(with: NSRange(location: windowStart, length: prefixLen - windowStart))
+            // 去掉可能的 `schema.` / `db.` 前缀
+            while let lastDot = prefix.lastIndex(of: ".") {
+                let afterDot = prefix[prefix.index(after: lastDot)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if afterDot.isEmpty {
+                    let beforeDot = String(prefix[..<lastDot]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    // 去掉紧贴点号前的库/模式名
+                    let trimmedIdent = beforeDot.replacingOccurrences(
+                        of: #"(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)$"#,
+                        with: "",
+                        options: .regularExpression
+                    )
+                    prefix = trimmedIdent
+                    continue
+                }
+                break
+            }
+            let tokens = prefix
+                .components(separatedBy: CharacterSet.whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+            guard let lastToken = tokens.last?.uppercased() else { return false }
+            return lastToken == "FROM" || lastToken == "JOIN"
+        }
+
+        private static let aliasScanRegex = try? NSRegularExpression(
+            pattern: #"\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)(?:\s+(?:AS\s+)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+))?"#,
+            options: [.caseInsensitive]
+        )
+
+        private func generateUniqueTableAlias(for tableName: String, in fullSQL: String) -> String {
+            let preferred = parent.preferredTableAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base: String = {
+                if !preferred.isEmpty {
+                    return preferred
+                }
+                let cleaned = tableName.trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                let parts = cleaned.split(separator: "_").filter { !$0.isEmpty }
+                if parts.count >= 2 {
+                    let initials = parts.prefix(4).compactMap { $0.first.map { String($0).lowercased() } }.joined()
+                    if !initials.isEmpty { return initials }
+                }
+                if let first = cleaned.first {
+                    return String(first).lowercased()
+                }
+                return "t"
+            }()
+
+            // 收集当前 SQL 中已出现的表别名
+            var used = Set<String>()
+            if let regex = Self.aliasScanRegex {
+                let ns = fullSQL as NSString
+                let matches = regex.matches(in: fullSQL, range: NSRange(location: 0, length: ns.length))
+                for m in matches {
+                    if m.numberOfRanges > 3, m.range(at: 3).location != NSNotFound {
+                        let existing = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: CharacterSet(charactersIn: "`\""))
+                        used.insert(existing.lowercased())
+                    }
+                }
+            }
+
+            if !used.contains(base.lowercased()) && !Self.aliasReservedKeywords.contains(base.lowercased()) {
+                return base
+            }
+            var suffix = 2
+            while used.contains("\(base)\(suffix)".lowercased()) {
+                suffix += 1
+            }
+            return "\(base)\(suffix)"
+        }
+
         private func insertCompletion(_ item: SQLCompletionItem, in textView: NSTextView) {
             let nsString = textView.string as NSString
             guard currentReplacementRange.location != NSNotFound,
@@ -1425,16 +1652,54 @@ struct SQLTextEditor: NSViewRepresentable {
                 return
             }
 
+            let afterEnd = NSMaxRange(currentReplacementRange)
+            let nextChar: unichar? = afterEnd < nsString.length ? nsString.character(at: afterEnd) : nil
+            let nextAllowsSpace: Bool = {
+                guard let u = nextChar else { return true }
+                if u == 32 || u == 9 || u == 10 || u == 13 { return false } // already whitespace
+                if u == 44 || u == 59 || u == 46 || u == 41 || u == 93 || u == 125 { return false } // , ; . ) ] }
+                return true
+            }()
+
+            var replacement = item.text
+            var selectedRangeAfterInsert: NSRange? = nil
+
+            if item.kind == .function && replacement.hasSuffix("()") {
+                let upperKey = replacement.uppercased()
+                if parent.functionCompletionWithParams,
+                   let paramHint = Self.sqlFunctionParamExamples[upperKey] {
+                    let prefix = String(replacement.dropLast(2))
+                    replacement = "\(prefix)(\(paramHint))"
+                    let paramStart = currentReplacementRange.location + (prefix as NSString).length + 1
+                    selectedRangeAfterInsert = NSRange(location: paramStart, length: (paramHint as NSString).length)
+                } else if upperKey != "NOW()" && upperKey != "CURDATE()" {
+                    let cursorPos = currentReplacementRange.location + (replacement as NSString).length - 1
+                    selectedRangeAfterInsert = NSRange(location: cursorPos, length: 0)
+                }
+            } else {
+                if parent.autoAddTableAlias,
+                   (item.kind == .table || item.kind == .view),
+                   isAfterFromOrJoin(in: nsString, before: currentReplacementRange.location) {
+                    let alias = generateUniqueTableAlias(for: item.text, in: textView.string)
+                    replacement += " \(alias)"
+                }
+                if parent.autoSpaceAfterCompletion,
+                   (item.kind == .keyword || item.kind == .table || item.kind == .view || item.kind == .column),
+                   nextAllowsSpace {
+                    replacement += " "
+                }
+            }
+
             isProgrammaticEdit = true
-            let replacement = item.text
             if textView.shouldChangeText(in: currentReplacementRange, replacementString: replacement) {
                 textView.replaceCharacters(in: currentReplacementRange, with: replacement)
                 textView.didChangeText()
-                var newCursor = currentReplacementRange.location + (replacement as NSString).length
-                if replacement.hasSuffix("()") {
-                    newCursor -= 1
+                if let customSel = selectedRangeAfterInsert {
+                    textView.setSelectedRange(customSel)
+                } else {
+                    let newCursor = currentReplacementRange.location + (replacement as NSString).length
+                    textView.setSelectedRange(NSRange(location: newCursor, length: 0))
                 }
-                textView.setSelectedRange(NSRange(location: newCursor, length: 0))
             }
             isProgrammaticEdit = false
             pendingDotQualifier = nil
