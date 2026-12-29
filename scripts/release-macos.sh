@@ -10,6 +10,7 @@ usage() {
 选项:
   --version <ver>           应用版本号（如 0.1.6，默认 0.1.0 或 $DBX_VERSION）
   --build-number <num>      构建号（默认按 major*10000+minor*100+patch 自动计算，如 0.1.6 -> 106；也可用 $DBX_BUILD_NUMBER）
+  --arch <arm64|x86_64>     指定单一目标架构（用于 arm64 / x86_64 分开发布，默认本机架构）
   --universal               编译 arm64 + x86_64 通用二进制（默认仅本机架构）
   --skip-rust               跳过 Rust XCFramework 编译（复用已有 macos/Frameworks/dbx_ffi.xcframework）
   --skip-appcast            跳过 Sparkle EdDSA 签名与 appcast.xml 生成
@@ -45,6 +46,7 @@ EOF
 
 APP_VERSION="${DBX_VERSION:-0.1.0}"
 APP_BUILD="${DBX_BUILD_NUMBER:-}"
+TARGET_ARCH=""
 UNIVERSAL=0
 SKIP_RUST=0
 SKIP_APPCAST=0
@@ -57,6 +59,8 @@ PUBLISH=0
 IS_DRAFT=0
 IS_PRERELEASE=0
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -65,6 +69,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --build-number)
       APP_BUILD="$2"
+      shift 2
+      ;;
+    --arch)
+      TARGET_ARCH="${2:-}"
+      if [ "$TARGET_ARCH" != "arm64" ] && [ "$TARGET_ARCH" != "x86_64" ]; then
+        echo "Error: --arch 仅支持 arm64 或 x86_64（收到: $TARGET_ARCH）" >&2
+        exit 2
+      fi
       shift 2
       ;;
     --universal)
@@ -157,7 +169,7 @@ PY
 )"
 fi
 
-ARCH_LABEL="$(uname -m)"
+ARCH_LABEL="${TARGET_ARCH:-$(uname -m)}"
 if [ "$UNIVERSAL" -eq 1 ]; then
   ARCH_LABEL="universal"
 fi
@@ -167,6 +179,8 @@ if [ "$SKIP_RUST" -eq 0 ]; then
   XCFW_ARGS=(release)
   if [ "$UNIVERSAL" -eq 1 ]; then
     XCFW_ARGS+=(--universal)
+  elif [ -n "$TARGET_ARCH" ]; then
+    XCFW_ARGS+=(--arch "$TARGET_ARCH")
   fi
   "$ROOT_DIR/scripts/build-xcframework.sh" "${XCFW_ARGS[@]}"
 fi
@@ -196,6 +210,8 @@ ARCHIVE_CMD=(
 
 if [ "$UNIVERSAL" -eq 1 ]; then
   ARCHIVE_CMD+=("ARCHS=arm64 x86_64" "ONLY_ACTIVE_ARCH=NO")
+elif [ -n "$TARGET_ARCH" ]; then
+  ARCHIVE_CMD+=("ARCHS=$TARGET_ARCH" "ONLY_ACTIVE_ARCH=NO")
 fi
 
 if [ -n "$TEAM_ID" ]; then
@@ -327,8 +343,12 @@ fi
 
 (cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
 
-# 4.5 生成 Sparkle appcast.xml（EdDSA 签名 ZIP 更新包）
-APPCAST_PATH="$DIST_DIR/appcast.xml"
+# 4.5 生成 Sparkle appcast（arm64/universal -> appcast.xml；x86_64 -> appcast-x86_64.xml）
+if [ "$ARCH_LABEL" = "x86_64" ]; then
+  APPCAST_PATH="$DIST_DIR/appcast-x86_64.xml"
+else
+  APPCAST_PATH="$DIST_DIR/appcast.xml"
+fi
 HAS_APPCAST=0
 rm -f "$APPCAST_PATH"
 
@@ -414,7 +434,7 @@ xml = f'''<?xml version="1.0" encoding="utf-8"?>
       <pubDate>{pub_date}</pubDate>
       <sparkle:version>{html.escape(build)}</sparkle:version>
       <sparkle:shortVersionString>{html.escape(version)}</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
       <description><![CDATA[
 {desc_html}
       ]]></description>
@@ -459,29 +479,38 @@ if [ "$PUBLISH" -eq 1 ]; then
   fi
 
   TAG_NAME="v${APP_VERSION}"
-  GH_ARGS=(
-    release create "$TAG_NAME"
+  UPLOAD_FILES=(
     "$ZIP_PATH" "$ZIP_SHA_PATH"
     "$DMG_PATH" "$DMG_SHA_PATH"
   )
   if [ "$HAS_APPCAST" -eq 1 ]; then
-    GH_ARGS+=("$APPCAST_PATH")
-  fi
-  GH_ARGS+=(--title "DBX Native ${TAG_NAME}")
-  if [ -n "$NOTES_FILE" ]; then
-    GH_ARGS+=(--notes-file "$NOTES_FILE")
-  else
-    GH_ARGS+=(--generate-notes)
-  fi
-  if [ "$IS_DRAFT" -eq 1 ]; then
-    GH_ARGS+=(--draft)
-  fi
-  if [ "$IS_PRERELEASE" -eq 1 ]; then
-    GH_ARGS+=(--prerelease)
+    UPLOAD_FILES+=("$APPCAST_PATH")
   fi
 
-  echo "==> Publishing GitHub Release ${TAG_NAME}..."
-  gh "${GH_ARGS[@]}"
+  if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+    echo "==> Uploading ${ARCH_LABEL} assets to existing GitHub Release ${TAG_NAME}..."
+    gh release upload "$TAG_NAME" "${UPLOAD_FILES[@]}" --clobber
+  else
+    GH_ARGS=(
+      release create "$TAG_NAME"
+      "${UPLOAD_FILES[@]}"
+      --title "DBX Native ${TAG_NAME}"
+    )
+    if [ -n "$NOTES_FILE" ]; then
+      GH_ARGS+=(--notes-file "$NOTES_FILE")
+    else
+      GH_ARGS+=(--generate-notes)
+    fi
+    if [ "$IS_DRAFT" -eq 1 ]; then
+      GH_ARGS+=(--draft)
+    fi
+    if [ "$IS_PRERELEASE" -eq 1 ]; then
+      GH_ARGS+=(--prerelease)
+    fi
+
+    echo "==> Publishing GitHub Release ${TAG_NAME}..."
+    gh "${GH_ARGS[@]}"
+  fi
 fi
 
 echo "==> Release finished successfully!"

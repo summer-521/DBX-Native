@@ -43,15 +43,28 @@ final class AppUpdater {
     }
 
     #if canImport(Sparkle)
+    private final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
+        func feedURLString(for updater: SPUUpdater) -> String? {
+            #if arch(x86_64)
+            return "https://github.com/summer-521/DBX-Native/releases/latest/download/appcast-x86_64.xml"
+            #else
+            return nil
+            #endif
+        }
+    }
+
+    private var updaterDelegate: UpdaterDelegate?
     private var updaterController: SPUStandardUpdaterController?
     private var canCheckObservation: NSKeyValueObservation?
     #endif
 
     private init() {
         #if canImport(Sparkle)
+        let delegate = UpdaterDelegate()
+        self.updaterDelegate = delegate
         let controller = SPUStandardUpdaterController(
             startingUpdater: true,
-            updaterDelegate: nil,
+            updaterDelegate: delegate,
             userDriverDelegate: nil
         )
         self.updaterController = controller

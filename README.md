@@ -4,21 +4,20 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
 
 ## 已实现的功能
 
-- 支持 **MySQL、MariaDB、PostgreSQL 和 Redis** 连接。
-- 保存连接配置和分组；密码及 SSH 凭据存入 macOS Keychain。
-- 支持 TLS / SSL 与 SSH 跳板机隧道。
-- SQL 工作区：SQL 编辑器（语法高亮与上下文智能补全）、语句拆分与执行、事务执行、风险检查、格式化、查询历史与已保存查询。
-- 数据浏览与编辑：带序号列与多选的虚拟化结果表格、行详情/结构/DDL 检查器、条件筛选与排序、插入/更新/批量删除行、DBeaver 风格生成 SQL、`CSV / Excel (.xlsx) / JSON / SQL INSERT` 导出及 6 步向导式导入（支持主键 UUID 生成、自增列跳过与当前时间策略）。
-- 对象管理：紧凑树形目录浏览、数据库与 Schema 浏览、表结构、索引、DDL 查看与表设计器。
-- Redis 工作区：多库页签与快照秒切、冒号层级树形浏览与搜索、TTL 格式化与临期提醒、String/Hash/List/Set/ZSet 编辑、常用解码器（GZip / Zlib / Deflate / Base64 / URL / Unicode / Protobuf / Msgpack / PHP Serialize）、命令行与慢日志。
+- 支持 **MySQL、MariaDB、PostgreSQL、SQLite（本地单文件与 `:memory:`，支持拖放 `.db/.sqlite/.sqlite3` 打开）和 Redis（单机 / 集群 / 哨兵）** 连接。
+- 连接管理：分组、环境标识（DEV/TEST/PROD）、只读保护、侧边栏「显示数据库」按连接筛选与系统库隐藏、支持从 Navicat / TablePlus / DBeaver 导入与加密备份；密码及 SSH 凭据存入 macOS Keychain。
+- 支持 TLS / SSL（`require` / `verify-ca` / `verify-full` / 自签名）与 SSH 跳板机隧道（含 `~/.ssh/config` 读取、SSH Agent 与主机指纹校验）。
+- SQL 工作区：原生 AppKit SQL 编辑器（语法高亮、上下文智能补全、自动成对补全、补全自动空格、函数参数示例、自动表别名）、语句拆分与多语句执行、手动事务会话、风险检查、格式化、`EXPLAIN` 计划、查询历史、已保存查询与自定义代码片段；支持将查询 Tab / ER 图拆出为独立窗口。
+- 数据浏览与编辑：支持左侧冻结列的虚拟化结果表格、行详情（含 JSON 树 / Hex 预览）/结构/DDL 检查器、条件筛选与排序、外键 `⌘+点击` 跳转、插入/更新/批量删除行、结果快照固定（Pin）与结果集/行级 Diff、DBeaver 风格生成 SQL、`CSV / Excel (.xlsx) / JSON / SQL INSERT` 导出与 6 步向导式导入。
+- 架构与数据工具：紧凑树形目录与对象浏览器、表设计器、可视化 ER 关系图（支持多表选择、Dagre 分层布局、智能推断逻辑关联与自定义关联）、跨连接数据传输、Mock 测试数据生成器、数据库文档导出（Markdown / HTML）、逻辑备份与活动进程监控。
+- Redis 工作区：多库页签与快照秒切、冒号层级树形浏览与搜索、TTL 格式化与临期提醒、String/Hash/List/Set/ZSet/Stream 编辑、常用解码器（GZip / Zlib / Deflate / Base64 / URL / Unicode / Protobuf / Msgpack / PHP Serialize）、Pub/Sub、命令行与慢日志。
 
 > 本项目在 Rust 驱动层复用了 [t8y2/dbx](https://github.com/t8y2/dbx) 的代码，并为其实现了独立的 SwiftUI 原生界面，并非上游官方仓库。上游项目及其贡献者的署名与许可信息见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 
 ## 环境要求
 
-- macOS 26 或更高版本
-- Swift 6.2 或更高版本（Xcode / Command Line Tools）
-- Rust 工具链（`cargo`、`rustc`）
+- **运行环境**：**macOS 14.0 (Sonoma) 或更高版本**，提供 **Apple Silicon (`arm64`)** 与 **Intel (`x86_64`)** 独立安装包（macOS 26 自动启用 Liquid Glass 视觉效果）
+- **开发编译**：Swift 6.2 或更高版本（Xcode / Command Line Tools）、Rust 工具链（`cargo`、`rustc`；跨架构编译 Intel 包需安装 `rustup` 并添加 `x86_64-apple-darwin` target）
 
 ## 构建与运行
 
@@ -91,19 +90,32 @@ DBX Native 是一个面向 macOS 的原生数据库客户端。界面使用 Swif
 
 前提：本机登录钥匙串已导入 `Developer ID Application` 证书与 Sparkle EdDSA 私钥（用于签名 `appcast.xml` 更新包）。
 
-- **命令行一键签名、公证、生成 `appcast.xml` 与发布**（需先用 `xcrun notarytool store-credentials "DBX-Notary" ...` 存入公证凭证）：
+- **命令行一键签名、公证、生成 Sparkle appcast 与分架构发布**（需先用 `xcrun notarytool store-credentials "DBX-Notary" ...` 存入公证凭证）：
 
   ```bash
+  # 1. 发布 Apple Silicon (arm64) 包 + appcast.xml
   ./scripts/release-macos.sh \
     --version 0.2.0 \
+    --arch arm64 \
+    --team-id "<你的TeamID>" \
+    --notary-profile "DBX-Notary" \
+    --notes-file ./CHANGELOG.md \
+    --publish
+
+  # 2. 追加发布 Intel (x86_64) 包 + appcast-x86_64.xml 到同一个 GitHub Release
+  # （需先安装 rustup 并执行 rustup target add x86_64-apple-darwin）
+  ./scripts/release-macos.sh \
+    --version 0.2.0 \
+    --arch x86_64 \
     --team-id "<你的TeamID>" \
     --notary-profile "DBX-Notary" \
     --notes-file ./CHANGELOG.md \
     --publish
   ```
 
-  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE`、`DBX_NOTES_FILE` 省略参数；未传 `--build-number` 时按 `major*10000 + minor*100 + patch` 自动计算递增构建号；不传 `--notes-file`（或 `--changelog`）时自动生成 Release Notes；不加 `--publish` 时仅本地打包验收并输出到 `dist/`（含 `.zip`、`.dmg`、`.sha256` 与 `appcast.xml`）。
-  - 传入 `--universal` 可同时编译 `arm64 + x86_64` 双架构通用包（需先执行 `rustup target add x86_64-apple-darwin`）。
+  - 支持通过环境变量 `DBX_TEAM_ID`、`DBX_NOTARY_PROFILE`、`DBX_NOTES_FILE` 省略参数；未传 `--build-number` 时按 `major*10000 + minor*100 + patch` 自动计算递增构建号；不传 `--notes-file`（或 `--changelog`）时自动生成 Release Notes；不加 `--publish` 时仅本地打包验收并输出到 `dist/`。
+  - 若同一个 Release Tag 已存在，第二次 `--publish` 会自动以 `--clobber` 追加上传另一架构产物，实现 Apple Silicon（`appcast.xml`）与 Intel（`appcast-x86_64.xml`）分架构独立安装包与自动更新。
+  - 如需打双架构合包，也可传入 `--universal`。
 
 - **Xcode 界面方式**：先执行 `./scripts/build-xcframework.sh release`，打开 `macos/DBXNative.xcodeproj` 并在 `DBXNative` Target 的 **Signing & Capabilities** 选择自己的 Team，再执行 **Product → Archive → Distribute App → Direct Distribution**，等待公证完成后点击 **Export** 导出成品。
 

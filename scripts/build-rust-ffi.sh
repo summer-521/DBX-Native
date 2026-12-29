@@ -6,8 +6,10 @@ RUST_DIR="$ROOT_DIR/rust"
 GEN_DIR="$ROOT_DIR/macos/Generated"
 PROFILE="${1:-debug}"
 
-if ! command -v cargo >/dev/null 2>&1; then
-  export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+if [ -x "$HOME/.cargo/bin/cargo" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+elif ! command -v cargo >/dev/null 2>&1; then
+  export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -15,7 +17,9 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Building dbx-ffi ($PROFILE)..."
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
+echo "==> Building dbx-ffi ($PROFILE, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
 cd "$RUST_DIR"
 if [ "$PROFILE" = "release" ]; then
   cargo build --release -p dbx-ffi

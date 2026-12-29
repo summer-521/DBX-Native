@@ -365,7 +365,22 @@ struct ContentView: View {
             Text("可将 .db / .sqlite / .sqlite3 文件直接拖入窗口快速打开")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
-            GlassEffectContainer(spacing: 12) {
+            if #available(macOS 26, *) {
+                GlassEffectContainer(spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button {
+                            appState.beginCreateConnection()
+                        } label: {
+                            Label("新建连接", systemImage: "plus")
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                }
+                .padding(.top, 4)
+            } else {
                 HStack(spacing: 12) {
                     Button {
                         appState.beginCreateConnection()
@@ -373,12 +388,16 @@ struct ContentView: View {
                         Label("新建连接", systemImage: "plus")
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+                            )
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .capsule)
                 }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

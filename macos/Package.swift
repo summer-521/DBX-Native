@@ -20,7 +20,7 @@ func rustLinkerFlags(for profile: String) -> [String] {
 let package = Package(
     name: "DBXNative",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v14)
     ],
     products: [
         .executable(name: "DBXNative", targets: ["DBXNative"])
