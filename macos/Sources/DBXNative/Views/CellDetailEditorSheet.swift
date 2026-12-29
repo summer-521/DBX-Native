@@ -26,6 +26,7 @@ struct CellDetailEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     let request: CellDetailRequest
     var onSave: (String?) -> Void
+    var onSaveExpression: ((String) -> Void)? = nil
 
     @State private var text: String = ""
     @State private var isNull: Bool = false
@@ -37,10 +38,19 @@ struct CellDetailEditorSheet: View {
     @State private var cachedJSONNodes: [JSONTreeNode]? = nil
     @State private var cachedTimestampInfo: UnixTimestampInfo? = nil
     @State private var cachedBinaryPayload: BinaryPayloadInfo? = nil
+    @State private var stagedBinaryExpression: String? = nil
     @State private var inspectDebounceTask: Task<Void, Never>? = nil
 
     private var looksLikeJSON: Bool {
         SmartValueInspector.looksLikeJSON(text)
+            || request.columnType.lowercased().contains("json")
+    }
+
+    private var jsonValidationResult: (isValid: Bool, errorMessage: String?)? {
+        guard !isNull && looksLikeJSON && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return SmartValueInspector.validateJSON(text)
     }
 
     private var parsedJSONNodes: [JSONTreeNode]? {
@@ -56,6 +66,18 @@ struct CellDetailEditorSheet: View {
             forColumnType: request.columnType,
             isPostgreSQL: request.isPostgreSQL
         )
+    }
+
+    private var setOptions: [String]? {
+        SmartValueInspector.setOptions(forColumnType: request.columnType)
+    }
+
+    private var isBinaryColumn: Bool {
+        SmartValueInspector.isBinaryColumnType(request.columnType)
+    }
+
+    private var spatialInfo: String? {
+        isNull ? nil : SmartValueInspector.detectSpatialInfo(text, columnType: request.columnType)
     }
 
     private var binaryPayload: BinaryPayloadInfo? {
@@ -116,6 +138,11 @@ struct CellDetailEditorSheet: View {
                         } else {
                             Text("· \(text.count) 字符 (\(text.utf8.count) B)")
                         }
+                        if let jsonVal = jsonValidationResult {
+                            Label(jsonVal.isValid ? "JSON 有效" : "JSON 语法错误", systemImage: jsonVal.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(jsonVal.isValid ? .green : .red)
+                                .help(jsonVal.errorMessage ?? "JSON 语法校验通过")
+                        }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -132,6 +159,17 @@ struct CellDetailEditorSheet: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .frame(maxWidth: CGFloat(availableModes.count * 76))
+                }
+
+                if request.isEditable && (isBinaryColumn || binaryPayload != nil) {
+                    Button {
+                        loadBinaryFromFile()
+                    } label: {
+                        Label("上传文件…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("从本地文件读取二进制内容并按十六进制写入 BLOB/BYTEA 字段")
                 }
 
                 if !isNull && viewMode == .text && looksLikeJSON {
@@ -256,6 +294,78 @@ struct CellDetailEditorSheet: View {
                 .background(.bar.opacity(0.5))
             }
 
+            // MySQL SET(...) 多选选择器
+            if let options = setOptions, !isNull {
+                let selectedSet = Set(
+                    text.split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                )
+                Divider()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Label("SET 多选", systemImage: "checklist.checked")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        ForEach(options, id: \.self) { opt in
+                            let isSelected = selectedSet.contains(opt)
+                            Button {
+                                guard request.isEditable else { return }
+                                var next = selectedSet
+                                if isSelected {
+                                    next.remove(opt)
+                                } else {
+                                    next.insert(opt)
+                                }
+                                text = options.filter { next.contains($0) }.joined(separator: ",")
+                                stagedBinaryExpression = nil
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                        .font(.caption2)
+                                    Text(opt)
+                                        .font(.caption)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!request.isEditable)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                .background(.bar.opacity(0.5))
+            }
+
+            // WKT / EWKB 空间数据提示条
+            if let spatial = spatialInfo {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "map.fill")
+                        .foregroundStyle(.teal)
+                    Text("空间几何数据：\(spatial)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button("复制几何文本") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        formatNotice = "已复制空间数据"
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.teal.opacity(0.07))
+            }
+
             Divider()
 
             // 主内容区
@@ -316,7 +426,11 @@ struct CellDetailEditorSheet: View {
 
                 if request.isEditable {
                     Button("应用修改") {
-                        onSave(isNull ? nil : text)
+                        if !isNull, let expr = stagedBinaryExpression, let onSaveExpression {
+                            onSaveExpression(expr)
+                        } else {
+                            onSave(isNull ? nil : text)
+                        }
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
@@ -330,9 +444,8 @@ struct CellDetailEditorSheet: View {
         .onAppear {
             if let val = request.initialValue {
                 isNull = false
-                let formatted = prettyJSONIfValid(val) ?? val
-                text = formatted
-                refreshSmartInspectors(for: formatted)
+                text = val
+                refreshSmartInspectors(for: val)
                 if let bin = cachedBinaryPayload {
                     viewMode = bin.isImage ? .image : .hex
                 } else if cachedJSONNodes != nil {
@@ -531,6 +644,38 @@ struct CellDetailEditorSheet: View {
                 description: Text("请切换到「Hex 视图」查看原始字节。")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func loadBinaryFromFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "载入二进制文件"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            if data.count > 16 * 1024 * 1024 {
+                formatNotice = "文件超过 16 MB 限制，请使用 SQL 导入"
+                return
+            }
+            let hex = data.map { String(format: "%02x", $0) }.joined()
+            isNull = false
+            if request.isPostgreSQL {
+                text = "\\x\(hex)"
+                stagedBinaryExpression = "decode('\(hex)', 'hex')"
+            } else {
+                text = "0x\(hex)"
+                stagedBinaryExpression = "X'\(hex)'"
+            }
+            refreshSmartInspectors(for: text)
+            if let bin = cachedBinaryPayload {
+                viewMode = bin.isImage ? .image : .hex
+            }
+            formatNotice = "已载入 \(url.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file))），点击「应用修改」将按十六进制表达式写入"
+        } catch {
+            formatNotice = "读取文件失败：\(error.localizedDescription)"
         }
     }
 

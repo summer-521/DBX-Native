@@ -20,6 +20,20 @@ struct PendingGridDiscardPrompt {
     let onDiscard: @MainActor () async -> Void
 }
 
+struct PendingTransactionPrompt {
+    let title: String
+    let message: String
+    let actionName: String
+    let onCommitAndProceed: @MainActor () async -> Void
+    let onRollbackAndProceed: @MainActor () async -> Void
+}
+
+struct PendingRowDeletePrompt {
+    let title: String
+    let message: String
+    let onConfirm: @MainActor () async -> Void
+}
+
 struct RunningTabQuery {
     let runID: UUID
     let queryID: String
@@ -153,11 +167,107 @@ final class AppState {
     var pendingSSHHostKeyPrompt: SSHHostKeyPrompt?
     var pendingSSHHostKeyRetry: (@MainActor () async -> Void)?
     var pendingGridDiscardPrompt: PendingGridDiscardPrompt?
+    var pendingTransactionPrompt: PendingTransactionPrompt?
+    var pendingRowDeletePrompt: PendingRowDeletePrompt?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
     var errorMessage: String?
 
     var showInspector: Bool = false
     var showQuickSwitcher: Bool = false
+    var showBackgroundTasksPopover: Bool = false
+    var backgroundTasks: [BackgroundTaskItem] = []
+    @ObservationIgnored var backgroundTaskHandles: [UUID: Task<Void, Never>] = [:]
+    var activeBackgroundTaskCount: Int {
+        backgroundTasks.filter { $0.status == .running }.count
+    }
+
+    @discardableResult
+    func registerTrackedTask(
+        id: UUID = UUID(),
+        title: String,
+        kind: String,
+        detail: String = "准备中…",
+        task: Task<Void, Never>? = nil
+    ) -> UUID {
+        let item = BackgroundTaskItem(
+            id: id,
+            title: title,
+            kind: kind,
+            status: .running,
+            progress: nil,
+            detail: detail,
+            logs: ["[\(Self.taskLogTime())] 开始任务：\(title)"],
+            startedAt: Date(),
+            finishedAt: nil
+        )
+        backgroundTasks.insert(item, at: 0)
+        if backgroundTasks.count > 50 {
+            backgroundTasks.removeLast(backgroundTasks.count - 50)
+        }
+        if let task {
+            backgroundTaskHandles[id] = task
+        }
+        return id
+    }
+
+    func attachHandle(_ task: Task<Void, Never>, toBackgroundTask id: UUID) {
+        backgroundTaskHandles[id] = task
+    }
+
+    func updateBackgroundTask(_ id: UUID, progress: Double? = nil, detail: String? = nil, appendLog: String? = nil) {
+        guard let idx = backgroundTasks.firstIndex(where: { $0.id == id }) else { return }
+        if let progress {
+            backgroundTasks[idx].progress = min(1.0, max(0.0, progress))
+        }
+        if let detail {
+            backgroundTasks[idx].detail = detail
+        }
+        if let appendLog, !appendLog.isEmpty {
+            backgroundTasks[idx].logs.append("[\(Self.taskLogTime())] \(appendLog)")
+            if backgroundTasks[idx].logs.count > 300 {
+                backgroundTasks[idx].logs.removeFirst(backgroundTasks[idx].logs.count - 300)
+            }
+        }
+    }
+
+    func finishBackgroundTask(_ id: UUID, status: BackgroundTaskStatus, detail: String) {
+        backgroundTaskHandles.removeValue(forKey: id)
+        guard let idx = backgroundTasks.firstIndex(where: { $0.id == id }) else { return }
+        backgroundTasks[idx].status = status
+        backgroundTasks[idx].detail = detail
+        if status == .completed {
+            backgroundTasks[idx].progress = 1.0
+        }
+        backgroundTasks[idx].finishedAt = Date()
+        backgroundTasks[idx].logs.append("[\(Self.taskLogTime())] \(status.rawValue)：\(detail)")
+    }
+
+    func cancelBackgroundTask(_ id: UUID) {
+        if let handle = backgroundTaskHandles.removeValue(forKey: id) {
+            handle.cancel()
+        }
+        if let idx = backgroundTasks.firstIndex(where: { $0.id == id }), backgroundTasks[idx].status == .running {
+            backgroundTasks[idx].status = .cancelled
+            backgroundTasks[idx].detail = "已由用户取消"
+            backgroundTasks[idx].finishedAt = Date()
+            backgroundTasks[idx].logs.append("[\(Self.taskLogTime())] 已取消")
+        }
+    }
+
+    func clearFinishedBackgroundTasks() {
+        backgroundTasks.removeAll { $0.status != .running }
+    }
+
+    private static let taskLogTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    private static func taskLogTime() -> String {
+        taskLogTimeFormatter.string(from: Date())
+    }
+
     var processMonitorConnection: ConnectionProfile?
     var showConnectionSheet: Bool = false
     var showInsertRowSheet: Bool = false
@@ -170,6 +280,35 @@ final class AppState {
     var detachedTabIDs: Set<UUID> = []
     var queryHistory: [QueryHistoryItem] = []
     var savedQueries: [SavedQueryItem] = []
+
+    // M2-03: DML Dry-Run Preview Sheet state
+    var showDMLPreviewSheet: Bool = false
+    var dmlPreviewOriginalSQL: String = ""
+    var dmlPreviewGeneratedSQL: String = ""
+    var dmlPreviewOperation: String = ""
+    var dmlPreviewTargetTable: String? = nil
+    var dmlPreviewResult: QueryResultSet? = nil
+    var dmlPreviewError: String? = nil
+    var isLoadingDMLPreview: Bool = false
+
+    // M2-03: Jump to Error Location signal (observed by SQLWorkspacePanelView / DetachedSQLTabWindowView)
+    var errorJumpToken: Int = 0
+    var errorJumpTabID: UUID? = nil
+    var errorJumpLocation: SQLErrorLocation? = nil
+
+    // M2-08: Remembered SQL parameter values keyed by normalized query hash
+    struct RememberedParamValue: Sendable {
+        var value: String
+        var rawMode: Bool
+        var isNull: Bool
+    }
+    var rememberedQueryParameters: [String: [String: RememberedParamValue]] = [:]
+
+    func requestJumpToError(tabID: UUID, location: SQLErrorLocation) {
+        errorJumpTabID = tabID
+        errorJumpLocation = location
+        errorJumpToken &+= 1
+    }
 
     init(backend: DBXBackend = RustFFIBackend()) {
         self.backend = backend
@@ -287,12 +426,16 @@ final class AppState {
     }
 
     var hasPendingGridChanges: Bool {
-        !pendingEdits.isEmpty || !pendingInserts.isEmpty
+        activeTab?.hasAnyPendingGridChanges == true
     }
 
     var canEditCurrentGrid: Bool {
-        guard let tab = activeTab,
-              let tableName = tab.effectiveEditableTableName,
+        guard let tab = activeTab else { return false }
+        return canEditGrid(for: tab)
+    }
+
+    func canEditGrid(for tab: SQLWorkspaceTab) -> Bool {
+        guard let tableName = tab.effectiveEditableTableName,
               let result = tab.result,
               let db = tab.effectiveEditableDatabase,
               !result.columns.isEmpty
@@ -312,6 +455,9 @@ final class AppState {
         }
         if isPostgreSQL(connectionID: tab.connectionID) {
             return result.columns.contains("__dbx_ctid")
+        }
+        if isSQLite(connectionID: tab.connectionID) {
+            return result.columns.contains("__dbx_rowid") || (tab.tableName != nil && !result.columns.isEmpty)
         }
         return tab.tableName != nil && !result.columns.isEmpty
     }
@@ -378,7 +524,9 @@ final class AppState {
             redisNodes: source.redisNodes,
             redisSentinelMaster: source.redisSentinelMaster,
             tlsMode: source.tlsMode,
-            tlsInsecure: source.tlsInsecure
+            tlsInsecure: source.tlsInsecure,
+            visibleDatabases: source.visibleDatabases,
+            showSystemDatabases: source.showSystemDatabases
         )
         let pwd = KeychainService.loadPassword(account: source.id)
         if !pwd.isEmpty {
@@ -461,6 +609,19 @@ final class AppState {
         sqlSnippets.append(SQLSnippet(trigger: t, title: n.isEmpty ? t : n, body: b))
         persistSQLSnippets()
         statusMessage = "已添加代码片段「\(t)」"
+    }
+
+    func updateSQLSnippet(id: UUID, trigger: String, title: String, body: String) {
+        let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !b.isEmpty,
+              let idx = sqlSnippets.firstIndex(where: { $0.id == id }) else { return }
+        sqlSnippets[idx].trigger = t
+        sqlSnippets[idx].title = n.isEmpty ? t : n
+        sqlSnippets[idx].body = b
+        persistSQLSnippets()
+        statusMessage = "已更新代码片段「\(t)」"
     }
 
     func deleteSQLSnippet(_ id: UUID) {
@@ -1135,15 +1296,70 @@ final class AppState {
         return map
     }
 
-    func ensureColumnsLoadedForCompletion(tableName: String) async {
+    func sqlCompletionItems(for tab: SQLWorkspaceTab) -> [SQLCompletionItem] {
+        let connID = tab.connectionID
+        let db = tab.database
+        let schema = tab.schema
+        let activeCols = tab.columns
+
+        var items: [SQLCompletionItem] = []
+        if let dbs = databasesByConnection[connID] {
+            for dbItem in dbs {
+                items.append(SQLCompletionItem(text: dbItem.name, kind: .database, detail: "数据库"))
+            }
+        }
+        if let db {
+            let scopePrefix = objectCacheKey(connectionID: connID, database: db, schema: schema)
+            let objs = objectsByDatabase[scopePrefix] ?? []
+            for obj in objs {
+                if obj.kind == .table {
+                    items.append(SQLCompletionItem(text: obj.name, kind: .table, detail: obj.comment ?? "表"))
+                } else if obj.kind == .view {
+                    items.append(SQLCompletionItem(text: obj.name, kind: .view, detail: obj.comment ?? "视图"))
+                }
+            }
+            for col in activeCols {
+                let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = (comment?.isEmpty == false) ? comment! : (tab.tableName ?? "字段")
+                items.append(SQLCompletionItem(text: col.name, kind: .column, detail: detail))
+            }
+            let cachePrefix = "\(scopePrefix)::"
+            for (key, cols) in columnsByTable where key.hasPrefix(cachePrefix) {
+                let tblName = String(key.dropFirst(cachePrefix.count))
+                for col in cols {
+                    let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let detail = (comment?.isEmpty == false) ? comment! : tblName
+                    items.append(SQLCompletionItem(text: col.name, kind: .column, detail: detail))
+                }
+            }
+        }
+        return items
+    }
+
+    func columnsByTable(for tab: SQLWorkspaceTab) -> [String: [ColumnMetadata]] {
+        guard let db = tab.database else { return [:] }
+        let scopePrefix = objectCacheKey(connectionID: tab.connectionID, database: db, schema: tab.schema) + "::"
+        var map: [String: [ColumnMetadata]] = [:]
+        for (key, cols) in columnsByTable where key.hasPrefix(scopePrefix) {
+            let tableName = String(key.dropFirst(scopePrefix.count))
+            map[tableName] = cols
+        }
+        if let activeTbl = tab.tableName, !tab.columns.isEmpty {
+            map[activeTbl.lowercased()] = tab.columns
+        }
+        return map
+    }
+
+    func ensureColumnsLoadedForCompletion(tableName: String, tabID: UUID? = nil) async {
         let trimmed = tableName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTab = tabID.flatMap { id in sqlTabs.first(where: { $0.id == id }) } ?? activeTab
         guard !trimmed.isEmpty,
-              let connID = activeTab?.connectionID ?? selectedProfileID,
-              let db = activeTab?.database ?? selectedDatabase,
+              let connID = targetTab?.connectionID ?? selectedProfileID,
+              let db = targetTab?.database ?? selectedDatabase,
               engine(for: connID).isSQL
         else { return }
 
-        let schema = activeTab?.schema ?? selectedSchema
+        let schema = targetTab?.schema ?? selectedSchema
         let key = tableCacheKey(connectionID: connID, database: db, schema: schema, table: trimmed)
         if columnsByTable[key] != nil {
             return
@@ -1286,10 +1502,20 @@ final class AppState {
 
     func refreshConnectedSidebar() async {
         let targets = profiles.filter { connectedIDs.contains($0.id) }
-        for profile in targets {
-            await selectAndConnect(profile: profile)
+        guard !targets.isEmpty else {
+            statusMessage = "已刷新"
+            return
         }
-        statusMessage = targets.isEmpty ? "已刷新" : "已刷新 \(targets.count) 个已打开连接"
+        let busyToken = beginBusy()
+        defer { endBusy(busyToken) }
+        var refreshed = 0
+        for profile in targets {
+            if let dbs = try? await backend.listDatabases(connectionId: profile.id) {
+                databasesByConnection[profile.id] = dbs
+                refreshed += 1
+            }
+        }
+        statusMessage = "已刷新 \(refreshed) 个已打开连接"
     }
 
     private static func loadSavedProfiles() -> [ConnectionProfile] {
@@ -1315,7 +1541,15 @@ final class AppState {
         ) ?? []
     }
 
-    func recordHistory(sql: String, database: String?, durationMs: UInt64, rowCount: Int, error: String?) {
+    func recordHistory(
+        sql: String,
+        connectionID: String? = nil,
+        database: String?,
+        schema: String? = nil,
+        durationMs: UInt64,
+        rowCount: Int,
+        error: String?
+    ) {
         let maxHistorySQLChars = 16_384
         let storedSQL: String
         if sql.count > maxHistorySQLChars {
@@ -1325,7 +1559,9 @@ final class AppState {
         }
         let item = QueryHistoryItem(
             sql: storedSQL,
+            connectionID: connectionID ?? activeTab?.connectionID ?? selectedProfileID,
             database: database,
+            schema: schema ?? activeTab?.schema,
             executedAt: Date(),
             durationMs: durationMs,
             rowCount: rowCount,
@@ -1333,8 +1569,8 @@ final class AppState {
             errorMessage: error
         )
         queryHistory.insert(item, at: 0)
-        if queryHistory.count > 100 {
-            queryHistory = Array(queryHistory.prefix(100))
+        if queryHistory.count > 1000 {
+            queryHistory = Array(queryHistory.prefix(1000))
         }
         AppStorageFiles.saveJSONAsync(queryHistory, filename: Self.queryHistoryFile)
     }
@@ -1345,12 +1581,31 @@ final class AppState {
     }
 
     func loadHistoryIntoEditor(_ item: QueryHistoryItem) {
-        if activeTab == nil, let connID = selectedProfileID {
-            openNewQuery(connectionID: connID, database: item.database ?? selectedDatabase ?? "", schema: selectedSchema)
+        if activeTab == nil || activeTab?.tableName != nil {
+            loadHistoryIntoNewTab(item)
+            return
         }
         showingObjectBrowser = false
         activeDesignerID = nil
         sqlText = item.sql
+    }
+
+    func loadHistoryIntoNewTab(_ item: QueryHistoryItem) {
+        let connID = item.connectionID ?? activeTab?.connectionID ?? selectedProfileID ?? profiles.first(where: { $0.engine.isSQL })?.id
+        guard let connID else { return }
+        openNewQuery(
+            connectionID: connID,
+            database: item.database ?? selectedDatabase ?? "",
+            schema: item.schema ?? selectedSchema
+        )
+        sqlText = item.sql
+    }
+
+    func renameSQLTab(tabID: UUID, newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = tabIndex(for: tabID) else { return }
+        sqlTabs[idx].title = trimmed
+        schedulePersistSessionTabs()
     }
 
     private static func loadSavedQueries() -> [SavedQueryItem] {
@@ -1373,19 +1628,41 @@ final class AppState {
         }
     }
 
-    func saveCurrentQuery(name: String) {
+    func saveCurrentQuery(name: String, folder: String? = nil) {
         guard let tab = activeTab else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let cleanFolder = folder?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedFolder = (cleanFolder?.isEmpty == false) ? cleanFolder : nil
+
+        if let existingID = tab.savedQueryID,
+           let existingIdx = savedQueries.firstIndex(where: { $0.id == existingID }) {
+            savedQueries[existingIdx].name = trimmed
+            savedQueries[existingIdx].sql = tab.sqlText
+            savedQueries[existingIdx].database = tab.database ?? selectedDatabase
+            savedQueries[existingIdx].schema = tab.schema ?? selectedSchema
+            savedQueries[existingIdx].folder = normalizedFolder
+            savedQueries[existingIdx].updatedAt = Date()
+            tab.title = trimmed
+            tab.savedSQLSnapshot = tab.sqlText
+            persistSavedQueries()
+            statusMessage = "已更新保存的查询「\(trimmed)」"
+            return
+        }
+
         let item = SavedQueryItem(
             name: trimmed,
             connectionID: tab.connectionID,
             database: tab.database ?? selectedDatabase,
             schema: tab.schema ?? selectedSchema,
             sql: tab.sqlText,
-            updatedAt: Date()
+            updatedAt: Date(),
+            folder: normalizedFolder
         )
         savedQueries.insert(item, at: 0)
+        tab.savedQueryID = item.id
+        tab.savedSQLSnapshot = tab.sqlText
+        tab.title = trimmed
         persistSavedQueries()
         statusMessage = "已保存查询「\(trimmed)」"
     }
@@ -1394,6 +1671,12 @@ final class AppState {
         selectedProfileID = item.connectionID
         if let db = item.database { selectedDatabase = db }
         if let sch = item.schema { selectedSchema = sch }
+        if let existing = sqlTabs.first(where: { $0.savedQueryID == item.id }) {
+            activeTabID = existing.id
+            activeDesignerID = nil
+            showingObjectBrowser = false
+            return
+        }
         let tab = SQLWorkspaceTab(
             title: item.name,
             connectionID: item.connectionID,
@@ -1403,6 +1686,8 @@ final class AppState {
             sqlText: item.sql,
             statusMessage: "已打开保存的查询：\(item.name)"
         )
+        tab.savedQueryID = item.id
+        tab.savedSQLSnapshot = item.sql
         sqlTabs.append(tab)
         activeTabID = tab.id
         activeDesignerID = nil
@@ -1413,6 +1698,33 @@ final class AppState {
         savedQueries.removeAll { $0.id == item.id }
         persistSavedQueries()
         statusMessage = "已删除保存的查询「\(item.name)」"
+    }
+
+    @discardableResult
+    func openSQLInNewTab(
+        title: String,
+        sql: String,
+        connectionID: String? = nil,
+        database: String? = nil,
+        schema: String? = nil
+    ) -> UUID {
+        let connID = connectionID ?? selectedProfileID
+        let db = database ?? selectedDatabase
+        let sc = schema ?? selectedSchema
+        let tab = SQLWorkspaceTab(
+            title: title,
+            connectionID: connID,
+            database: db,
+            schema: sc,
+            sqlText: sql,
+            statusMessage: "就绪"
+        )
+        sqlTabs.append(tab)
+        activeTabID = tab.id
+        activeDesignerID = nil
+        showingObjectBrowser = false
+        scheduleSaveSessionTabs()
+        return tab.id
     }
 
     // MARK: - 连接与树形展开
@@ -1469,9 +1781,57 @@ final class AppState {
                 statusMessage = "等待确认 SSH 主机指纹"
                 return
             }
+            if !connectedIDs.contains(profile.id) {
+                expandedConnectionIDs.remove(profile.id)
+            }
             errorMessage = formatError(error)
             statusMessage = "连接失败"
         }
+    }
+
+    func requestDisconnect(profile: ConnectionProfile) {
+        let openTxTabs = sqlTabs.filter { $0.connectionID == profile.id && $0.manualTransactionMode && $0.hasOpenTransaction }
+        if !openTxTabs.isEmpty {
+            let names = openTxTabs.prefix(3).map(\.title).joined(separator: "、")
+            let suffix = openTxTabs.count > 3 ? " 等 \(openTxTabs.count) 个标签页" : ""
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "连接「\(profile.name)」下（\(names)\(suffix)）仍有未提交的手动事务。断开连接前请选择提交或回滚这些事务：",
+                actionName: "断开连接",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        let ok = await self.commitTransaction(tabID: tab.id, reopen: false)
+                        if !ok { return }
+                    }
+                    await self.disconnect(profile: profile)
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        await self.rollbackTransaction(tabID: tab.id, reopen: false)
+                    }
+                    await self.disconnect(profile: profile)
+                }
+            )
+            return
+        }
+        let dirtyGridTabs = sqlTabs.filter { $0.connectionID == profile.id && (!$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty) }
+        let dirtyDesigners = designerTabs.filter { $0.connectionID == profile.id && $0.hasUnsavedChanges }
+        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty {
+            var parts: [String] = []
+            if !dirtyGridTabs.isEmpty { parts.append("\(dirtyGridTabs.count) 个表格修改") }
+            if !dirtyDesigners.isEmpty { parts.append("\(dirtyDesigners.count) 个表设计器修改") }
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "断开连接",
+                message: "连接「\(profile.name)」存在未保存的\(parts.joined(separator: "、"))，断开后这些修改将被丢弃。",
+                onDiscard: { [weak self] in
+                    await self?.disconnect(profile: profile)
+                }
+            )
+            return
+        }
+        Task { await disconnect(profile: profile) }
     }
 
     func disconnect(profile: ConnectionProfile) async {
@@ -1556,6 +1916,14 @@ final class AppState {
         autoConnect: Bool = true
     ) async {
         creatingConnectionGroupID = nil
+        let oldPassword = KeychainService.loadPassword(account: profile.id)
+        let oldSSHPassword = KeychainService.loadPassword(account: "\(profile.id)::ssh")
+        let oldSSHPassphrase = KeychainService.loadPassword(account: "\(profile.id)::ssh_passphrase")
+        let oldSentinelPassword = KeychainService.loadPassword(account: "\(profile.id)::redis_sentinel")
+        let credentialsChanged = oldPassword != password
+            || (profile.sshTunnel?.enabled == true && (oldSSHPassword != sshPassword || oldSSHPassphrase != sshPassphrase))
+            || (profile.engine == .redis && profile.redisMode == .sentinel && oldSentinelPassword != redisSentinelPassword)
+
         var keychainFailed = false
         if !KeychainService.savePassword(password, account: profile.id) {
             keychainFailed = true
@@ -1593,7 +1961,7 @@ final class AppState {
                 || oldProfile.redisMode != profile.redisMode
                 || oldProfile.redisNodes != profile.redisNodes
                 || oldProfile.redisSentinelMaster != profile.redisSentinelMaster
-            if autoConnect || endpointChanged {
+            if autoConnect || endpointChanged || credentialsChanged {
                 await disconnect(profile: oldProfile)
             }
             profiles[idx] = profile
@@ -1754,6 +2122,54 @@ final class AppState {
             selectedSchema = nil
             await loadDatabaseObjects(connectionID: connectionID, database: database)
         }
+    }
+
+    func requestCloseDatabase(connectionID: String, database: String) {
+        let openTxTabs = sqlTabs.filter {
+            $0.connectionID == connectionID && $0.database == database && $0.manualTransactionMode && $0.hasOpenTransaction
+        }
+        if !openTxTabs.isEmpty {
+            let names = openTxTabs.prefix(3).map(\.title).joined(separator: "、")
+            let suffix = openTxTabs.count > 3 ? " 等 \(openTxTabs.count) 个标签页" : ""
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "数据库「\(database)」下（\(names)\(suffix)）仍有未提交的手动事务。关闭数据库前请选择提交或回滚：",
+                actionName: "关闭数据库",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        let ok = await self.commitTransaction(tabID: tab.id, reopen: false)
+                        if !ok { return }
+                    }
+                    self.closeDatabase(connectionID: connectionID, database: database)
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        await self.rollbackTransaction(tabID: tab.id, reopen: false)
+                    }
+                    self.closeDatabase(connectionID: connectionID, database: database)
+                }
+            )
+            return
+        }
+        let dirtyGridTabs = sqlTabs.filter {
+            $0.connectionID == connectionID && $0.database == database && (!$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty)
+        }
+        let dirtyDesigners = designerTabs.filter {
+            $0.connectionID == connectionID && $0.database == database && $0.hasUnsavedChanges
+        }
+        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty {
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "关闭数据库",
+                message: "数据库「\(database)」存在未保存的表格或表设计器修改，关闭后这些修改将被丢弃。",
+                onDiscard: { [weak self] in
+                    self?.closeDatabase(connectionID: connectionID, database: database)
+                }
+            )
+            return
+        }
+        closeDatabase(connectionID: connectionID, database: database)
     }
 
     func closeDatabase(connectionID: String, database: String) {

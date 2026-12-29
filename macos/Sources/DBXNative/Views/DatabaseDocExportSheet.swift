@@ -38,6 +38,7 @@ struct DatabaseDocTableSnapshot: Sendable {
     let comment: String?
     let columns: [ColumnMetadata]
     let indexes: [IndexMetadata]
+    let foreignKeys: [ForeignKeyMetadata]
     let ddl: String?
 }
 
@@ -81,6 +82,34 @@ enum DatabaseDocRenderer {
         }
         lines.append("")
 
+        // 1.5 内嵌 Mermaid ERD（存在外键或表数 <= 30 时自动生成）
+        let allFKs = tables.flatMap { t in t.foreignKeys.map { (table: t.name, fk: $0) } }
+        if !allFKs.isEmpty || tables.count <= 30 {
+            let safeID: (String) -> String = { raw in
+                let cleaned = raw.map { ($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) ? $0 : "_" }
+                return String(cleaned)
+            }
+            lines.append("## 实体关系图 (Mermaid ERD)")
+            lines.append("")
+            lines.append("```mermaid")
+            lines.append("erDiagram")
+            for t in tables {
+                lines.append("    \(safeID(t.name)) {")
+                for col in t.columns.prefix(20) {
+                    let typ = safeID(col.dataType.split(separator: "(").first.map(String.init) ?? col.dataType)
+                    let pkFlag = col.isPrimaryKey ? " PK" : ""
+                    lines.append("        \(typ.isEmpty ? "string" : typ) \(safeID(col.name))\(pkFlag)")
+                }
+                lines.append("    }")
+            }
+            for item in allFKs {
+                let label = "\(item.fk.columns.joined(separator: ",")) -> \(item.fk.referencedColumns.joined(separator: ","))"
+                lines.append("    \(safeID(item.table)) }o--|| \(safeID(item.fk.referencedTable)) : \"\(label)\"")
+            }
+            lines.append("```")
+            lines.append("")
+        }
+
         // 2. 逐表详细定义
         for (idx, t) in tables.enumerated() {
             lines.append("---")
@@ -113,6 +142,18 @@ enum DatabaseDocRenderer {
                 lines.append("| \(cIdx + 1) | `\(escMD(col.name))` | `\(escMD(col.dataType))` | \(pk) | \(nullable) | \(defVal) | \(extra) | \(comment) |")
             }
             lines.append("")
+
+            if !t.foreignKeys.isEmpty {
+                lines.append("### 外键关系")
+                lines.append("")
+                lines.append("| 约束名 | 本表列 | 引用表 | 引用列 | ON DELETE | ON UPDATE |")
+                lines.append("| --- | --- | --- | --- | --- | --- |")
+                for fk in t.foreignKeys {
+                    let refTable = (fk.referencedSchema?.isEmpty == false) ? "\(fk.referencedSchema!).\(fk.referencedTable)" : fk.referencedTable
+                    lines.append("| `\(escMD(fk.name))` | `\(escMD(fk.columns.joined(separator: ", ")))` | `\(escMD(refTable))` | `\(escMD(fk.referencedColumns.joined(separator: ", ")))` | \(escMD(fk.onDelete)) | \(escMD(fk.onUpdate)) |")
+                }
+                lines.append("")
+            }
 
             if includeIndexes && !t.indexes.isEmpty {
                 lines.append("### 索引信息")
@@ -709,6 +750,12 @@ struct DatabaseDocExportSheet: View {
                                     table: item.name
                                 )) ?? [])
                                 : []
+                            async let fksTask: [ForeignKeyMetadata] = (try? await backend.listTableForeignKeys(
+                                connectionId: connID,
+                                database: dbName,
+                                schema: schemaName,
+                                table: item.name
+                            )) ?? []
                             async let ddlTask: String? = withDDL
                                 ? (try? await backend.getTableDDL(
                                     connectionId: connID,
@@ -718,7 +765,7 @@ struct DatabaseDocExportSheet: View {
                                 ))
                                 : nil
 
-                            let (cols, indexes, ddl) = try await (colsTask, indexesTask, ddlTask)
+                            let (cols, indexes, fks, ddl) = try await (colsTask, indexesTask, fksTask, ddlTask)
                             let snapshot = DatabaseDocTableSnapshot(
                                 name: item.name,
                                 engine: item.engine,
@@ -727,6 +774,7 @@ struct DatabaseDocExportSheet: View {
                                 comment: item.comment,
                                 columns: cols,
                                 indexes: indexes,
+                                foreignKeys: fks,
                                 ddl: ddl
                             )
                             return (idx, snapshot)

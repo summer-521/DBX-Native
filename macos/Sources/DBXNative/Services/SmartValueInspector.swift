@@ -142,6 +142,71 @@ enum SmartValueInspector {
         return nil
     }
 
+    /// 返回 MySQL / MariaDB SET('a','b','c') 列的多选可选项
+    static func setOptions(forColumnType rawType: String) -> [String]? {
+        let trimmed = rawType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("set("),
+              let openIdx = trimmed.firstIndex(of: "("),
+              let closeIdx = trimmed.lastIndex(of: ")"),
+              openIdx < closeIdx
+        else { return nil }
+        let inner = String(trimmed[trimmed.index(after: openIdx)..<closeIdx])
+        let parsed = parseSQLEnumValues(inner)
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    /// 校验 JSON 文本语法并返回错误信息
+    static func validateJSON(_ raw: String) -> (isValid: Bool, errorMessage: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return (false, "内容为空")
+        }
+        do {
+            _ = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+            return (true, nil)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    /// 检测 WKT / EWKT / EWKB 空间数据并生成可读摘要
+    static func detectSpatialInfo(_ raw: String, columnType: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let upper = trimmed.uppercased()
+        let wktPrefixes = [
+            "POINT", "LINESTRING", "POLYGON", "MULTIPOINT",
+            "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"
+        ]
+        var body = upper
+        var sridPrefix = ""
+        if body.hasPrefix("SRID="), let semi = body.firstIndex(of: ";") {
+            sridPrefix = String(body[..<semi]) + " · "
+            body = String(body[body.index(after: semi)...]).trimmingCharacters(in: .whitespaces)
+        }
+        for prefix in wktPrefixes {
+            if body.hasPrefix(prefix + "(") || body.hasPrefix(prefix + " (") || body.hasPrefix(prefix + " Z") || body.hasPrefix(prefix + " EMPTY") {
+                return "\(sridPrefix)WKT \(prefix)"
+            }
+        }
+        let lowerType = columnType.lowercased()
+        let isSpatialCol = lowerType.contains("geometry") || lowerType.contains("geography")
+            || lowerType.contains("point") || lowerType.contains("polygon") || lowerType.contains("linestring")
+        if isSpatialCol {
+            let hex = trimmed.hasPrefix("\\x") || trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X")
+                ? String(trimmed.dropFirst(2))
+                : trimmed
+            if hex.count >= 18 && hex.count % 2 == 0 && hex.allSatisfy({ $0.isHexDigit }) {
+                let endian = hex.prefix(2)
+                if endian == "01" || endian == "00" {
+                    return "EWKB 十六进制空间数据 (\(hex.count / 2) 字节)"
+                }
+            }
+        }
+        return nil
+    }
+
     private static func parseSQLEnumValues(_ inner: String) -> [String] {
         var values: [String] = []
         var current = ""

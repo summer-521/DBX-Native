@@ -199,6 +199,7 @@ struct ImportDataSheet: View {
     @State private var isParsingFile: Bool = false
     @State private var importError: String?
     @State private var isImporting: Bool = false
+    @State private var importTask: Task<Void, Never>?
     @State private var importSucceeded: Bool = false
     @State private var importedRowCount: Int = 0
     @State private var importDurationSeconds: Double = 0
@@ -279,8 +280,13 @@ struct ImportDataSheet: View {
         }
     }
 
+    private var isReadOnlyTarget: Bool {
+        appState.isReadOnlyConnection(target.connectionID)
+    }
+
     private var canStartImport: Bool {
-        guard !isImporting,
+        guard !isReadOnlyTarget,
+              !isImporting,
               !isParsingFile,
               fileURL != nil,
               parseError == nil,
@@ -295,6 +301,19 @@ struct ImportDataSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if isReadOnlyTarget {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(.orange)
+                    Text("当前连接已开启「只读保护模式」，无法向目标表导入数据。")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.1))
+            }
             Divider()
 
             Group {
@@ -334,6 +353,8 @@ struct ImportDataSheet: View {
         .onDisappear {
             parseTask?.cancel()
             parseTask = nil
+            importTask?.cancel()
+            importTask = nil
         }
     }
 
@@ -952,8 +973,10 @@ struct ImportDataSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("关闭") { dismiss() }
-                        .disabled(true)
+                    Button("取消导入", role: .destructive) {
+                        importTask?.cancel()
+                    }
+                    .buttonStyle(.bordered)
                 } else if importSucceeded {
                     Spacer()
                     Button("关闭") { dismiss() }
@@ -975,6 +998,10 @@ struct ImportDataSheet: View {
                          : "正在事务导入 \(parsedRows.count) 行数据…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Button("取消导入", role: .destructive) {
+                        importTask?.cancel()
+                    }
+                    .buttonStyle(.bordered)
                 } else {
                     Button("取消") { dismiss() }
                         .keyboardShortcut(.cancelAction)
@@ -1003,7 +1030,8 @@ struct ImportDataSheet: View {
                 .disabled(isImporting || !canProceedNext || currentStepPos >= activeSteps.count - 1)
 
                 Button("开始") {
-                    Task { await executeImport() }
+                    importTask?.cancel()
+                    importTask = Task { await executeImport() }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canStartImport)
@@ -1442,6 +1470,7 @@ struct ImportDataSheet: View {
 
         defer {
             isImporting = false
+            importTask = nil
             importDurationSeconds = Date().timeIntervalSince(startTime)
         }
 
@@ -1535,6 +1564,15 @@ struct ImportDataSheet: View {
             importSucceeded = true
             let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
             appendLog("导入成功：共处理 \(count) 行，事务已提交，耗时 \(elapsed) 秒。")
+        } catch is CancellationError {
+            importError = "导入已由用户取消。"
+            importSucceeded = false
+            let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
+            if importedRowCount > 0 {
+                appendLog("导入已取消（前 \(importedRowCount) 行已提交，当前批次已回滚，耗时 \(elapsed) 秒）。")
+            } else {
+                appendLog("导入已取消（未提交任何记录，耗时 \(elapsed) 秒）。")
+            }
         } catch {
             let errText = appState.formatError(error)
             importError = errText

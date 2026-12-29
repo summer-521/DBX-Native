@@ -8,16 +8,21 @@ import SwiftUI
 /// - Execute selected SQL only when text is selected (`⌘↩`)
 struct SQLTextEditor: NSViewRepresentable {
     @Binding var text: String
+    var tabID: UUID? = nil
+    var engine: DatabaseEngine = .mysql
     var controller: SQLEditorController? = nil
     var fontSize: CGFloat = 12
+    var wordWrapEnabled: Bool = true
     var autoCompletionEnabled: Bool = true
     var autoClosePairs: Bool = true
     var autoSpaceAfterCompletion: Bool = true
     var functionCompletionWithParams: Bool = true
     var autoAddTableAlias: Bool = false
     var preferredTableAlias: String = ""
+    var snippets: [SQLSnippet] = []
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
+    var onAnalyzeDiagnostics: ((String) -> [SQLDiagnostic])? = nil
     var onRequestTableColumns: ((String) -> Void)? = nil
     var onSelectionChange: ((String) -> Void)? = nil
     var onExecuteAll: (() -> Void)? = nil
@@ -35,7 +40,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
+        scrollView.hasHorizontalScroller = !wordWrapEnabled
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
@@ -47,6 +52,9 @@ struct SQLTextEditor: NSViewRepresentable {
         let textView = ExecutableSQLTextView(frame: .zero)
         textView.delegate = context.coordinator
         textView.autoClosePairsEnabled = autoClosePairs
+        if let tabID, let controller {
+            textView.customUndoManager = controller.undoManager(for: tabID)
+        }
         wireCallbacks(for: textView, coordinator: context.coordinator)
 
         textView.isEditable = true
@@ -70,11 +78,8 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.minSize = NSSize(width: 0, height: 120)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width, .height]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
+        applyWordWrap(wordWrapEnabled, to: textView, scrollView: scrollView)
         textView.postsFrameChangedNotifications = true
 
         textView.string = text
@@ -82,16 +87,18 @@ struct SQLTextEditor: NSViewRepresentable {
         context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
 
         let gutterView = LineNumberGutterView(textView: textView, scrollView: scrollView)
+        gutterView.editorFontSize = fontSize
         gutterView.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(gutterView)
         container.addSubview(scrollView)
 
+        let gutterWidthConstraint = gutterView.widthAnchor.constraint(equalToConstant: gutterView.requiredWidth())
         NSLayoutConstraint.activate([
             gutterView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             gutterView.topAnchor.constraint(equalTo: container.topAnchor),
             gutterView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            gutterView.widthAnchor.constraint(equalToConstant: 36),
+            gutterWidthConstraint,
 
             scrollView.leadingAnchor.constraint(equalTo: gutterView.trailingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -101,7 +108,11 @@ struct SQLTextEditor: NSViewRepresentable {
 
         context.coordinator.textView = textView
         context.coordinator.gutterView = gutterView
+        context.coordinator.gutterWidthConstraint = gutterWidthConstraint
+        context.coordinator.activeTabID = tabID
         controller?.textView = textView
+        controller?.isPostgreSQL = (engine == .postgresql)
+        controller?.wordWrapEnabled = wordWrapEnabled
 
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
@@ -117,10 +128,20 @@ struct SQLTextEditor: NSViewRepresentable {
             object: textView
         )
 
+        if let tabID {
+            controller?.restoreTabState(for: tabID, into: textView)
+        } else {
+            controller?.updateSelection(from: textView)
+        }
+        context.coordinator.scheduleDiagnosticsUpdate(for: textView)
+
         return container
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        if let tabID = coordinator.activeTabID, let tv = coordinator.textView {
+            coordinator.parent.controller?.saveTabState(for: tabID, from: tv)
+        }
         coordinator.cancelPendingWork()
         coordinator.dismissCompletion()
         NotificationCenter.default.removeObserver(coordinator)
@@ -129,13 +150,45 @@ struct SQLTextEditor: NSViewRepresentable {
         }
     }
 
+    private func applyWordWrap(_ wrap: Bool, to textView: NSTextView, scrollView: NSScrollView) {
+        scrollView.hasHorizontalScroller = !wrap
+        if wrap {
+            textView.isHorizontallyResizable = false
+            textView.autoresizingMask = [.width, .height]
+            textView.textContainer?.widthTracksTextView = true
+            let width = max(200, scrollView.contentSize.width)
+            textView.textContainer?.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        } else {
+            textView.isHorizontallyResizable = true
+            textView.autoresizingMask = [.height]
+            textView.textContainer?.widthTracksTextView = false
+            textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        }
+    }
+
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
         let fontChanged = context.coordinator.parent.fontSize != fontSize
+        let wrapChanged = context.coordinator.parent.wordWrapEnabled != wordWrapEnabled
+        let engineChanged = context.coordinator.parent.engine != engine
+        let previousTabID = context.coordinator.activeTabID
+        let tabSwitched = (tabID != nil && tabID != previousTabID)
+
+        if tabSwitched, let oldTabID = previousTabID {
+            controller?.saveTabState(for: oldTabID, from: textView)
+        }
+
         context.coordinator.parent = self
         textView.autoClosePairsEnabled = autoClosePairs
         controller?.textView = textView
+        controller?.isPostgreSQL = (engine == .postgresql)
+        controller?.wordWrapEnabled = wordWrapEnabled
         wireCallbacks(for: textView, coordinator: context.coordinator)
+
+        if wrapChanged, let sv = textView.enclosingScrollView {
+            applyWordWrap(wordWrapEnabled, to: textView, scrollView: sv)
+            context.coordinator.gutterView?.needsDisplay = true
+        }
 
         if fontChanged {
             let newFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -144,6 +197,8 @@ struct SQLTextEditor: NSViewRepresentable {
                 .font: newFont,
                 .foregroundColor: NSColor.labelColor,
             ]
+            context.coordinator.gutterView?.editorFontSize = fontSize
+            context.coordinator.updateGutterWidthIfNeeded()
             context.coordinator.invalidateHighlightRange()
             context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
             context.coordinator.gutterView?.needsDisplay = true
@@ -153,10 +208,30 @@ struct SQLTextEditor: NSViewRepresentable {
             context.coordinator.dismissCompletion()
         }
 
-        if textView.string != text {
+        if tabSwitched, let newTabID = tabID {
+            context.coordinator.activeTabID = newTabID
+            context.coordinator.dismissCompletion()
+            if let controller {
+                textView.customUndoManager = controller.undoManager(for: newTabID)
+            }
+            if textView.string != text {
+                textView.string = text
+            }
+            context.coordinator.gutterView?.invalidateLineOffsets()
+            context.coordinator.updateGutterWidthIfNeeded()
+            context.coordinator.invalidateHighlightRange()
+            context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
+            controller?.restoreTabState(for: newTabID, into: textView)
+            context.coordinator.gutterView?.needsDisplay = true
+            if controller?.isFindBarVisible == true {
+                controller?.recomputeMatches(selectNearest: false)
+            }
+            context.coordinator.scheduleDiagnosticsUpdate(for: textView)
+        } else if textView.string != text {
             let selected = textView.selectedRange()
             textView.string = text
             context.coordinator.gutterView?.invalidateLineOffsets()
+            context.coordinator.updateGutterWidthIfNeeded()
             context.coordinator.invalidateHighlightRange()
             context.coordinator.applySQLHighlighting(to: textView, visibleOnly: true)
             let clamped = NSRange(
@@ -169,6 +244,9 @@ struct SQLTextEditor: NSViewRepresentable {
             if controller?.isFindBarVisible == true {
                 controller?.recomputeMatches(selectNearest: false)
             }
+            context.coordinator.scheduleDiagnosticsUpdate(for: textView)
+        } else if engineChanged {
+            context.coordinator.scheduleDiagnosticsUpdate(for: textView)
         }
 
         context.coordinator.refreshCompletionIfPending(for: textView)
@@ -238,11 +316,33 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.onOpenFind = { [weak controller] showReplace in
             controller?.openFind(showReplace: showReplace)
         }
+        textView.onOpenGoToLine = { [weak controller] in
+            controller?.openGoToLine()
+        }
         textView.onFindNext = { [weak controller] in
             controller?.findNext()
         }
         textView.onFindPrevious = { [weak controller] in
             controller?.findPrevious()
+        }
+        textView.onTabIndent = { [weak controller, weak coordinator] outdent in
+            if !outdent {
+                if controller?.advanceTabstopIfAvailable() == true {
+                    return true
+                }
+                if coordinator?.tryExpandSnippetTriggerAtCursor() == true {
+                    return true
+                }
+            }
+            return controller?.indentSelection(outdent: outdent) ?? false
+        }
+        textView.onEscape = { [weak controller] in
+            controller?.clearTabstops()
+            if controller?.isGoToLineVisible == true {
+                controller?.closeGoToLine()
+            } else if controller?.isFindBarVisible == true {
+                controller?.closeFind()
+            }
         }
         textView.isCompletionVisible = { [weak coordinator] in
             coordinator?.isCompletionVisible ?? false
@@ -265,6 +365,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
     final class ExecutableSQLTextView: NSTextView {
         var autoClosePairsEnabled: Bool = true
+        var customUndoManager: UndoManager?
         var onExecuteSelectedOrAll: (() -> Void)?
         var onExecuteCurrentStatement: (() -> Void)?
         var onExecuteAll: (() -> Void)?
@@ -273,13 +374,20 @@ struct SQLTextEditor: NSViewRepresentable {
         var onToggleComment: (() -> Void)?
         var onTransformCase: ((Bool) -> Void)?
         var onOpenFind: ((Bool) -> Void)?
+        var onOpenGoToLine: (() -> Void)?
         var onFindNext: (() -> Void)?
         var onFindPrevious: (() -> Void)?
+        var onTabIndent: ((Bool) -> Bool)?
+        var onEscape: (() -> Void)?
         var isCompletionVisible: (() -> Bool)?
         var onMoveCompletion: ((Int) -> Void)?
         var onAcceptCompletion: (() -> Bool)?
         var onDismissCompletion: (() -> Void)?
         var onTriggerCompletion: (() -> Void)?
+
+        override var undoManager: UndoManager? {
+            customUndoManager ?? super.undoManager
+        }
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard window?.firstResponder === self else {
@@ -300,8 +408,14 @@ struct SQLTextEditor: NSViewRepresentable {
                 onOpenFind?(true)
                 return true
             }
-            // Shift + Cmd + F -> Format SQL
-            if flags == [.shift, .command] && chars == "f" {
+            // Cmd + L -> Go to Line
+            if flags == .command && chars == "l" {
+                onDismissCompletion?()
+                onOpenGoToLine?()
+                return true
+            }
+            // Shift + Option + F -> Format SQL (avoids Shift+Cmd+F conflict with Find in Results)
+            if flags == [.shift, .option] && chars == "f" {
                 onDismissCompletion?()
                 onFormatSQL?()
                 return true
@@ -339,20 +453,21 @@ struct SQLTextEditor: NSViewRepresentable {
                 onExplain?()
                 return true
             }
+            let isReturnKey = event.keyCode == 36 || event.keyCode == 76
             // Shift + Cmd + Return -> Execute ALL SQL
-            if flags == [.shift, .command] && event.keyCode == 36 {
+            if flags == [.shift, .command] && isReturnKey {
                 onDismissCompletion?()
                 onExecuteAll?()
                 return true
             }
             // Option + Cmd + Return -> Execute current statement at cursor
-            if flags == [.option, .command] && event.keyCode == 36 {
+            if flags == [.option, .command] && isReturnKey {
                 onDismissCompletion?()
                 onExecuteCurrentStatement?()
                 return true
             }
             // Cmd + Return -> Execute selected SQL (or all if no selection)
-            if flags == .command && event.keyCode == 36 {
+            if flags == .command && isReturnKey {
                 onDismissCompletion?()
                 onExecuteSelectedOrAll?()
                 return true
@@ -384,21 +499,22 @@ struct SQLTextEditor: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isReturnKey = event.keyCode == 36 || event.keyCode == 76
 
             // Shift + Cmd + Return -> Execute ALL
-            if flags == [.shift, .command], event.keyCode == 36 {
+            if flags == [.shift, .command], isReturnKey {
                 onDismissCompletion?()
                 onExecuteAll?()
                 return
             }
             // Option + Cmd + Return -> Execute current statement
-            if flags == [.option, .command], event.keyCode == 36 {
+            if flags == [.option, .command], isReturnKey {
                 onDismissCompletion?()
                 onExecuteCurrentStatement?()
                 return
             }
             // Cmd + Return -> Execute SQL (or selected SQL)
-            if flags.contains(.command), event.keyCode == 36 {
+            if flags.contains(.command), isReturnKey {
                 onDismissCompletion?()
                 onExecuteSelectedOrAll?()
                 return
@@ -419,7 +535,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 case 126: // Up arrow
                     onMoveCompletion?(-1)
                     return
-                case 36, 48: // Return or Tab
+                case 36, 76, 48: // Return or Tab
                     if onAcceptCompletion?() == true {
                         return
                     }
@@ -431,7 +547,67 @@ struct SQLTextEditor: NSViewRepresentable {
                 }
             }
 
+            // Escape when completion is closed -> clear tabstops / close inline bars
+            if event.keyCode == 53 && flags.isEmpty {
+                onEscape?()
+                return
+            }
+
+            // Tab / Shift+Tab -> Tabstop jump / Snippet expansion / Block indent & outdent
+            if event.keyCode == 48 && !hasMarkedText() {
+                let isOutdent = flags.contains(.shift)
+                if flags.isEmpty || flags == .shift {
+                    if onTabIndent?(isOutdent) == true {
+                        return
+                    }
+                }
+            }
+
+            // Plain Return -> Auto-indent matching current line indentation
+            if isReturnKey && flags.isEmpty && !hasMarkedText() {
+                if handleAutoIndentReturn() {
+                    return
+                }
+            }
+
             super.keyDown(with: event)
+        }
+
+        private func handleAutoIndentReturn() -> Bool {
+            let sel = selectedRange()
+            let nsString = self.string as NSString
+            guard sel.location <= nsString.length else { return false }
+            let lineRange = nsString.lineRange(for: NSRange(location: sel.location, length: 0))
+            let prefixLen = max(0, sel.location - lineRange.location)
+            let beforeCursor = nsString.substring(with: NSRange(location: lineRange.location, length: prefixLen))
+
+            var indent = ""
+            for ch in beforeCursor {
+                if ch == " " || ch == "\t" {
+                    indent.append(ch)
+                } else {
+                    break
+                }
+            }
+            let trimmedBefore = beforeCursor.trimmingCharacters(in: .whitespaces)
+            let upperBefore = trimmedBefore.uppercased()
+            let needsExtraIndent = trimmedBefore.hasSuffix("(")
+                || upperBefore.hasSuffix("BEGIN")
+                || upperBefore.hasSuffix("CASE")
+                || upperBefore.hasSuffix("THEN")
+            if needsExtraIndent {
+                indent += "  "
+            }
+            guard !indent.isEmpty else { return false }
+
+            let insertion = "\n" + indent
+            if shouldChangeText(in: sel, replacementString: insertion) {
+                replaceCharacters(in: sel, with: insertion)
+                didChangeText()
+                setSelectedRange(NSRange(location: sel.location + (insertion as NSString).length, length: 0))
+                return true
+            }
+            return false
         }
 
         private static let autoPairMap: [Character: Character] = [
@@ -846,7 +1022,18 @@ struct SQLTextEditor: NSViewRepresentable {
     final class LineNumberGutterView: NSView {
         weak var textView: NSTextView?
         weak var scrollView: NSScrollView?
-        private let lineFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        var editorFontSize: CGFloat = 12 {
+            didSet {
+                lineFont = NSFont.monospacedDigitSystemFont(ofSize: max(9.5, editorFontSize - 1.5), weight: .regular)
+            }
+        }
+        var diagnosticsByLine: [Int: [SQLDiagnostic]] = [:] {
+            didSet {
+                updateGutterTooltip()
+                needsDisplay = true
+            }
+        }
+        private var lineFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         private var lineStartOffsets: [Int] = [0]
         private var isLineOffsetsDirty = true
 
@@ -867,6 +1054,33 @@ struct SQLTextEditor: NSViewRepresentable {
 
         func invalidateLineOffsets() {
             isLineOffsetsDirty = true
+        }
+
+        func requiredWidth() -> CGFloat {
+            if let tv = textView {
+                rebuildLineOffsetsIfNeeded(for: tv.string as NSString)
+            }
+            let totalLines = max(1, lineStartOffsets.count)
+            let digits = max(2, String(totalLines).count)
+            let sample = String(repeating: "8", count: digits) as NSString
+            let width = sample.size(withAttributes: [.font: lineFont]).width
+            return max(38, ceil(width) + 22)
+        }
+
+        private func updateGutterTooltip() {
+            if diagnosticsByLine.isEmpty {
+                toolTip = nil
+                return
+            }
+            let summary = diagnosticsByLine
+                .sorted { $0.key < $1.key }
+                .prefix(8)
+                .map { line, diags -> String in
+                    let msgs = diags.map { ($0.isError ? "错误" : "警告") + ": " + $0.message }.joined(separator: "; ")
+                    return "第 \(line) 行 — \(msgs)"
+                }
+                .joined(separator: "\n")
+            toolTip = summary
         }
 
         private func rebuildLineOffsetsIfNeeded(for nsString: NSString) {
@@ -928,10 +1142,17 @@ struct SQLTextEditor: NSViewRepresentable {
             let nsString = textView.string as NSString
             rebuildLineOffsetsIfNeeded(for: nsString)
             var lineNumber = charRange.location > 0 ? lineNumber(forCharOffset: min(charRange.location, nsString.length)) : 1
+            let activeLine = nsString.length > 0
+                ? self.lineNumber(forCharOffset: min(textView.selectedRange().location, nsString.length))
+                : 1
 
-            let attrs: [NSAttributedString.Key: Any] = [
+            let normalAttrs: [NSAttributedString.Key: Any] = [
                 .font: lineFont,
-                .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.7),
+                .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.68),
+            ]
+            let activeAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: lineFont.pointSize, weight: .semibold),
+                .foregroundColor: NSColor.labelColor.withAlphaComponent(0.88),
             ]
 
             let yOffset = textView.textContainerInset.height - visibleRect.origin.y
@@ -940,9 +1161,19 @@ struct SQLTextEditor: NSViewRepresentable {
 
             if nsString.length == 0 {
                 let label = "1" as NSString
-                let size = label.size(withAttributes: attrs)
-                label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: yOffset), withAttributes: attrs)
+                let size = label.size(withAttributes: activeAttrs)
+                label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: yOffset), withAttributes: activeAttrs)
                 return
+            }
+
+            func drawLineIndicator(for ln: Int, midY: CGFloat) {
+                guard let diags = diagnosticsByLine[ln], !diags.isEmpty else { return }
+                let hasError = diags.contains(where: \.isError)
+                let dotColor: NSColor = hasError ? .systemRed : .systemOrange
+                let dotSize: CGFloat = 6
+                let dotRect = NSRect(x: 4, y: midY - dotSize / 2, width: dotSize, height: dotSize)
+                dotColor.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
             }
 
             while index <= end && index <= nsString.length {
@@ -950,10 +1181,12 @@ struct SQLTextEditor: NSViewRepresentable {
                     if nsString.length > 0 && nsString.character(at: nsString.length - 1) == 10 {
                         let extraRect = layoutManager.extraLineFragmentRect
                         if extraRect.height > 0 {
+                            let attrs = (lineNumber == activeLine) ? activeAttrs : normalAttrs
                             let label = "\(lineNumber)" as NSString
                             let size = label.size(withAttributes: attrs)
                             let y = yOffset + extraRect.minY + (extraRect.height - size.height) / 2
                             label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: y), withAttributes: attrs)
+                            drawLineIndicator(for: lineNumber, midY: yOffset + extraRect.midY)
                         }
                     }
                     break
@@ -963,11 +1196,13 @@ struct SQLTextEditor: NSViewRepresentable {
                 let lineGlyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
                 if lineGlyphRange.location != NSNotFound && lineGlyphRange.location < layoutManager.numberOfGlyphs {
                     let lineRect = layoutManager.lineFragmentRect(forGlyphAt: lineGlyphRange.location, effectiveRange: nil, withoutAdditionalLayout: true)
+                    let attrs = (lineNumber == activeLine) ? activeAttrs : normalAttrs
                     let label = "\(lineNumber)" as NSString
                     let size = label.size(withAttributes: attrs)
                     let y = yOffset + lineRect.minY + (lineRect.height - size.height) / 2
                     if y + size.height >= 0 && y <= bounds.height {
                         label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: y), withAttributes: attrs)
+                        drawLineIndicator(for: lineNumber, midY: yOffset + lineRect.midY)
                     }
                 }
 
@@ -1355,6 +1590,8 @@ struct SQLTextEditor: NSViewRepresentable {
         var parent: SQLTextEditor
         weak var textView: ExecutableSQLTextView?
         weak var gutterView: LineNumberGutterView?
+        weak var gutterWidthConstraint: NSLayoutConstraint?
+        var activeTabID: UUID?
 
         private let popup = SQLCompletionPopupController()
         private var currentReplacementRange: NSRange = NSRange(location: NSNotFound, length: 0)
@@ -1368,6 +1605,7 @@ struct SQLTextEditor: NSViewRepresentable {
         private var completionDebounceTask: Task<Void, Never>?
         private var completionComputeTask: Task<Void, Never>?
         private var completionGeneration: UInt64 = 0
+        private var diagnosticsDebounceTask: Task<Void, Never>?
         private var lastHighlightedRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private static let largeDocumentHighlightThreshold = 12_000
         private static let asyncHighlightLengthThreshold = 4_000
@@ -1402,50 +1640,112 @@ struct SQLTextEditor: NSViewRepresentable {
             "ILIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "PRIMARY",
             "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "EXISTS", "TRUNCATE",
             "DATABASE", "SCHEMA", "COMMENT", "WITH", "RETURNING", "ON CONFLICT",
+            "OVER", "PARTITION BY", "WINDOW", "FILTER", "LATERAL", "FETCH", "FIRST",
         ]
 
-        private static let sqlFunctions: [(name: String, desc: String)] = [
+        private static let commonSQLFunctions: [(name: String, desc: String)] = [
             ("ABS()", "返回绝对值"),
             ("AVG()", "聚合平均值"),
             ("CAST()", "类型转换"),
             ("CEIL()", "向上取整"),
             ("COALESCE()", "返回首个非空值"),
-            ("CONCAT()", "拼接字符串"),
-            ("CONCAT_WS()", "带分隔符拼接"),
             ("COUNT()", "统计行数"),
-            ("CURDATE()", "当前日期"),
             ("CURRENT_TIMESTAMP", "当前时间戳"),
-            ("DATE()", "提取日期"),
-            ("DATE_ADD()", "日期加法"),
-            ("DATE_FORMAT()", "格式化日期"),
-            ("DATE_SUB()", "日期减法"),
-            ("DATEDIFF()", "日期差值"),
+            ("DENSE_RANK()", "窗口函数：连续排名"),
+            ("FIRST_VALUE()", "窗口函数：首行值"),
             ("FLOOR()", "向下取整"),
-            ("GROUP_CONCAT()", "分组拼接字符串"),
-            ("IF()", "条件表达式"),
-            ("IFNULL()", "空值替换"),
-            ("JSON_EXTRACT()", "提取 JSON 字段"),
-            ("LEFT()", "左侧截取"),
+            ("LAG()", "窗口函数：前 N 行值"),
+            ("LAST_VALUE()", "窗口函数：末行值"),
+            ("LEAD()", "窗口函数：后 N 行值"),
             ("LENGTH()", "字符串长度"),
             ("LOWER()", "转小写"),
             ("MAX()", "最大值"),
-            ("MD5()", "MD5 哈希"),
             ("MIN()", "最小值"),
-            ("NOW()", "当前日期时间"),
+            ("NULLIF()", "相等时返回 NULL"),
+            ("RANK()", "窗口函数：跳跃排名"),
             ("REPLACE()", "字符串替换"),
-            ("RIGHT()", "右侧截取"),
             ("ROUND()", "四舍五入"),
+            ("ROW_NUMBER()", "窗口函数：行号"),
             ("SUBSTRING()", "截取子串"),
             ("SUM()", "求和"),
             ("TRIM()", "去除首尾空格"),
             ("UPPER()", "转大写"),
         ]
 
-        private static let builtInCompletionItems: [SQLCompletionItem] = {
+        private static let mysqlFunctions: [(name: String, desc: String)] = [
+            ("CONCAT()", "拼接字符串"),
+            ("CONCAT_WS()", "带分隔符拼接"),
+            ("CURDATE()", "当前日期"),
+            ("DATE()", "提取日期"),
+            ("DATE_ADD()", "日期加法"),
+            ("DATE_FORMAT()", "格式化日期"),
+            ("DATE_SUB()", "日期减法"),
+            ("DATEDIFF()", "日期差值"),
+            ("GROUP_CONCAT()", "分组拼接字符串"),
+            ("IF()", "条件表达式"),
+            ("IFNULL()", "空值替换"),
+            ("JSON_EXTRACT()", "提取 JSON 字段"),
+            ("JSON_OBJECT()", "构造 JSON 对象"),
+            ("LEFT()", "左侧截取"),
+            ("MD5()", "MD5 哈希"),
+            ("NOW()", "当前日期时间"),
+            ("RIGHT()", "右侧截取"),
+        ]
+
+        private static let postgresFunctions: [(name: String, desc: String)] = [
+            ("ARRAY_AGG()", "聚合为数组 (PG)"),
+            ("CONCAT()", "拼接字符串"),
+            ("CONCAT_WS()", "带分隔符拼接"),
+            ("DATE_TRUNC()", "截断时间精度 (PG)"),
+            ("EXTRACT()", "提取日期时间字段 (PG)"),
+            ("GENERATE_SERIES()", "生成连续序列 (PG)"),
+            ("JSONB_AGG()", "聚合为 JSONB 数组 (PG)"),
+            ("JSONB_BUILD_OBJECT()", "构造 JSONB 对象 (PG)"),
+            ("JSONB_EXTRACT_PATH_TEXT()", "提取 JSONB 路径文本 (PG)"),
+            ("NOW()", "当前事务时间 (PG)"),
+            ("REGEXP_REPLACE()", "正则替换 (PG)"),
+            ("SPLIT_PART()", "按分隔符取第 N 段 (PG)"),
+            ("STRING_AGG()", "分组拼接字符串 (PG)"),
+            ("TO_CHAR()", "格式化日期/数字 (PG)"),
+            ("TO_TIMESTAMP()", "转时间戳 (PG)"),
+            ("UNNEST()", "展开数组为行 (PG)"),
+        ]
+
+        private static let sqliteFunctions: [(name: String, desc: String)] = [
+            ("CHANGES()", "上一语句影响行数 (SQLite)"),
+            ("DATE()", "格式化日期 (SQLite)"),
+            ("DATETIME()", "格式化日期时间 (SQLite)"),
+            ("GROUP_CONCAT()", "分组拼接字符串 (SQLite)"),
+            ("IFNULL()", "空值替换 (SQLite)"),
+            ("IIF()", "三元条件表达式 (SQLite)"),
+            ("INSTR()", "查找子串位置 (SQLite)"),
+            ("JSON_EXTRACT()", "提取 JSON 字段 (SQLite)"),
+            ("JSON_GROUP_ARRAY()", "聚合为 JSON 数组 (SQLite)"),
+            ("JSON_OBJECT()", "构造 JSON 对象 (SQLite)"),
+            ("JULIANDAY()", "儒略日数值 (SQLite)"),
+            ("LAST_INSERT_ROWID()", "最后插入的 rowid (SQLite)"),
+            ("PRINTF()", "格式化字符串 (SQLite)"),
+            ("STRFTIME()", "格式化时间戳 (SQLite)"),
+            ("TYPEOF()", "返回值的存储类型 (SQLite)"),
+        ]
+
+        private static func builtInCompletionItems(for engine: DatabaseEngine, snippets: [SQLSnippet]) -> [SQLCompletionItem] {
             let kws = sqlKeywords.map { SQLCompletionItem(text: $0, kind: .keyword, detail: "关键字") }
-            let fns = sqlFunctions.map { SQLCompletionItem(text: $0.name, kind: .function, detail: $0.desc) }
-            return kws + fns
-        }()
+            let engineFns: [(name: String, desc: String)]
+            switch engine {
+            case .postgresql:
+                engineFns = commonSQLFunctions + postgresFunctions
+            case .sqlite:
+                engineFns = commonSQLFunctions + sqliteFunctions
+            case .mysql, .mariadb, .redis:
+                engineFns = commonSQLFunctions + mysqlFunctions
+            }
+            let fns = engineFns.map { SQLCompletionItem(text: $0.name, kind: .function, detail: $0.desc) }
+            let snips = snippets
+                .filter { !$0.trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { SQLCompletionItem(text: $0.trigger, kind: .keyword, detail: "片段 · \($0.title)") }
+            return snips + kws + fns
+        }
 
         init(_ parent: SQLTextEditor) {
             self.parent = parent
@@ -1462,6 +1762,7 @@ struct SQLTextEditor: NSViewRepresentable {
             scrollHighlightTask?.cancel()
             completionDebounceTask?.cancel()
             completionComputeTask?.cancel()
+            diagnosticsDebounceTask?.cancel()
             NotificationCenter.default.removeObserver(self)
         }
 
@@ -1476,6 +1777,67 @@ struct SQLTextEditor: NSViewRepresentable {
             completionDebounceTask = nil
             completionComputeTask?.cancel()
             completionComputeTask = nil
+            diagnosticsDebounceTask?.cancel()
+            diagnosticsDebounceTask = nil
+        }
+
+        func updateGutterWidthIfNeeded() {
+            guard let gutterView, let constraint = gutterWidthConstraint else { return }
+            let needed = gutterView.requiredWidth()
+            if abs(constraint.constant - needed) > 0.5 {
+                constraint.constant = needed
+            }
+        }
+
+        func scheduleDiagnosticsUpdate(for textView: NSTextView) {
+            diagnosticsDebounceTask?.cancel()
+            guard let analyzer = parent.onAnalyzeDiagnostics else {
+                gutterView?.diagnosticsByLine = [:]
+                parent.controller?.setDiagnostics([])
+                return
+            }
+            let sqlSnapshot = textView.string
+            guard !sqlSnapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  sqlSnapshot.utf16.count <= 80_000 else {
+                gutterView?.diagnosticsByLine = [:]
+                parent.controller?.setDiagnostics([])
+                return
+            }
+            diagnosticsDebounceTask = Task { @MainActor [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(320))
+                guard !Task.isCancelled, let self, let tv = textView, tv.string == sqlSnapshot else { return }
+                let diags = await Task.detached(priority: .utility) {
+                    analyzer(sqlSnapshot)
+                }.value
+                guard !Task.isCancelled, tv.string == sqlSnapshot else { return }
+                let grouped = Dictionary(grouping: diags, by: \.startLine)
+                self.gutterView?.diagnosticsByLine = grouped
+                self.parent.controller?.setDiagnostics(diags)
+            }
+        }
+
+        func tryExpandSnippetTriggerAtCursor() -> Bool {
+            guard let tv = textView, !parent.snippets.isEmpty else { return false }
+            let sel = tv.selectedRange()
+            guard sel.length == 0 else { return false }
+            let nsText = tv.string as NSString
+            guard sel.location > 0, sel.location <= nsText.length else { return false }
+            var wordStart = sel.location
+            while wordStart > 0 {
+                let c = nsText.character(at: wordStart - 1)
+                let isIdent = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+                if !isIdent { break }
+                wordStart -= 1
+            }
+            guard wordStart < sel.location else { return false }
+            let wordRange = NSRange(location: wordStart, length: sel.location - wordStart)
+            let token = nsText.substring(with: wordRange)
+            guard let matched = parent.snippets.first(where: { $0.trigger.caseInsensitiveCompare(token) == .orderedSame }) else {
+                return false
+            }
+            parent.controller?.insertSnippet(matched.body, inRange: wordRange)
+            parent.text = tv.string
+            return true
         }
 
         func invalidateHighlightRange() {
@@ -1664,6 +2026,24 @@ struct SQLTextEditor: NSViewRepresentable {
             var replacement = item.text
             var selectedRangeAfterInsert: NSRange? = nil
 
+            // Snippet trigger completion -> expand with tabstops
+            if item.detail.hasPrefix("片段 · "),
+               let matchedSnippet = parent.snippets.first(where: { $0.trigger.caseInsensitiveCompare(item.text) == .orderedSame }) {
+                isProgrammaticEdit = true
+                parent.controller?.insertSnippet(matchedSnippet.body, inRange: currentReplacementRange)
+                isProgrammaticEdit = false
+                pendingDotQualifier = nil
+                popup.hide()
+                parent.text = textView.string
+                gutterView?.invalidateLineOffsets()
+                updateGutterWidthIfNeeded()
+                invalidateHighlightRange()
+                applySQLHighlighting(to: textView, visibleOnly: true)
+                gutterView?.needsDisplay = true
+                scheduleDiagnosticsUpdate(for: textView)
+                return
+            }
+
             if item.kind == .function && replacement.hasSuffix("()") {
                 let upperKey = replacement.uppercased()
                 if parent.functionCompletionWithParams,
@@ -1706,6 +2086,7 @@ struct SQLTextEditor: NSViewRepresentable {
             popup.hide()
             parent.text = textView.string
             gutterView?.invalidateLineOffsets()
+            updateGutterWidthIfNeeded()
             invalidateHighlightRange()
             applySQLHighlighting(to: textView, visibleOnly: true)
             gutterView?.needsDisplay = true
@@ -1714,7 +2095,9 @@ struct SQLTextEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
+            parent.controller?.clearErrorHighlight()
             gutterView?.invalidateLineOffsets()
+            updateGutterWidthIfNeeded()
             invalidateHighlightRange()
             highlightDebounceTask?.cancel()
             highlightDebounceTask = nil
@@ -1748,6 +2131,7 @@ struct SQLTextEditor: NSViewRepresentable {
             if parent.controller?.isFindBarVisible == true {
                 parent.controller?.recomputeMatches(selectNearest: false)
             }
+            scheduleDiagnosticsUpdate(for: textView)
 
             if !isProgrammaticEdit {
                 scheduleCompletionUpdate(for: textView)
@@ -1772,26 +2156,21 @@ struct SQLTextEditor: NSViewRepresentable {
             }
         }
 
-        private var lastBracketRanges: [NSRange] = []
-
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.controller?.updateSelection(from: textView)
             parent.onSelectionChange?(parent.controller?.selectedText ?? "")
+            gutterView?.needsDisplay = true
             updateBracketMatching(in: textView)
         }
 
         private func updateBracketMatching(in textView: NSTextView) {
-            guard let layoutManager = textView.layoutManager else { return }
             let totalLen = (textView.string as NSString).length
-
-            for range in lastBracketRanges where range.location + range.length <= totalLen {
-                layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
-            }
-            lastBracketRanges.removeAll(keepingCapacity: true)
-
             let sel = textView.selectedRange()
-            guard sel.length == 0, totalLen > 0, totalLen <= 200_000 else { return }
+            guard sel.length == 0, totalLen > 0, totalLen <= 200_000 else {
+                parent.controller?.setBracketHighlightRanges([])
+                return
+            }
 
             let nsText = textView.string as NSString
             let n = nsText.length
@@ -1811,7 +2190,10 @@ struct SQLTextEditor: NSViewRepresentable {
                 return nil
             }()
 
-            guard let pos = candidatePos else { return }
+            guard let pos = candidatePos else {
+                parent.controller?.setBracketHighlightRanges([])
+                return
+            }
             let target = nsText.character(at: pos)
 
             let matchPos: Int?
@@ -1848,13 +2230,13 @@ struct SQLTextEditor: NSViewRepresentable {
                 matchPos = nil
             }
 
-            guard let partner = matchPos else { return }
+            guard let partner = matchPos else {
+                parent.controller?.setBracketHighlightRanges([])
+                return
+            }
             let r1 = NSRange(location: pos, length: 1)
             let r2 = NSRange(location: partner, length: 1)
-            let bg = NSColor.controlAccentColor.withAlphaComponent(0.26)
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: bg, forCharacterRange: r1)
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: bg, forCharacterRange: r2)
-            lastBracketRanges = [r1, r2]
+            parent.controller?.setBracketHighlightRanges([r1, r2])
         }
 
         func refreshCompletionIfPending(for textView: NSTextView) {
@@ -1898,7 +2280,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
             let completionItems = parent.completionItems
             let columnsByTable = parent.columnsByTable
-            let builtInItems = Self.builtInCompletionItems
+            let builtInItems = Self.builtInCompletionItems(for: parent.engine, snippets: parent.snippets)
 
             completionComputeTask = Task { @MainActor [weak self, weak textView] in
                 let bgTask = Task.detached(priority: .userInitiated) {
@@ -2573,6 +2955,19 @@ private enum SQLBackgroundEngine {
         var seen = Set<String>()
         var prefixMatches: [SQLCompletionItem] = []
         var containsMatches: [SQLCompletionItem] = []
+        var fuzzyMatches: [SQLCompletionItem] = []
+
+        func isSubsequence(_ needle: String, of haystack: String) -> Bool {
+            var nIdx = needle.startIndex
+            var hIdx = haystack.startIndex
+            while nIdx < needle.endIndex && hIdx < haystack.endIndex {
+                if needle[nIdx] == haystack[hIdx] {
+                    nIdx = needle.index(after: nIdx)
+                }
+                hIdx = haystack.index(after: hIdx)
+            }
+            return nIdx == needle.endIndex
+        }
 
         for item in candidates {
             guard seen.insert(item.id).inserted else { continue }
@@ -2585,20 +2980,29 @@ private enum SQLBackgroundEngine {
                     prefixMatches.append(item)
                 } else if lower.contains(query) {
                     containsMatches.append(item)
+                } else if query.count >= 2 && isSubsequence(query, of: lower) {
+                    fuzzyMatches.append(item)
                 }
             }
         }
 
-        return Array((prefixMatches + containsMatches).prefix(60))
+        return Array((prefixMatches + containsMatches + fuzzyMatches).prefix(60))
     }
 }
 
-/// 轻量级 SQL 格式化器（保留字符串字面量、引号标识符与注释原样）
+/// 缩进式 SQL 格式化器（支持 CTE/子查询/CASE/JOIN/CREATE TABLE，保留字符串字面量、引号标识符与注释原样）
 enum SQLFormatter {
     private static let majorClauses = [
-        "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN",
-        "ORDER BY", "GROUP BY", "UNION ALL", "INSERT INTO", "DELETE FROM",
-        "SELECT", "FROM", "WHERE", "HAVING", "LIMIT", "OFFSET", "VALUES", "SET", "JOIN", "UNION",
+        "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "FULL OUTER JOIN",
+        "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN",
+        "ORDER BY", "GROUP BY", "PARTITION BY", "UNION ALL", "INSERT INTO", "DELETE FROM",
+        "ON CONFLICT", "DO UPDATE SET", "CREATE TABLE", "ALTER TABLE",
+        "SELECT", "FROM", "WHERE", "HAVING", "LIMIT", "OFFSET", "VALUES", "SET",
+        "JOIN", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "WITH", "UPDATE",
+    ]
+
+    private static let indentedSubClauses = [
+        "AND", "OR", "ON", "WHEN", "THEN", "ELSE",
     ]
 
     private enum Token {
@@ -2610,24 +3014,110 @@ enum SQLFormatter {
     static func format(_ raw: String, isPostgreSQL: Bool = false) -> String {
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return raw }
         let tokens = tokenize(raw, isPostgreSQL: isPostgreSQL)
-        var out = ""
-        out.reserveCapacity(raw.count + 32)
+        var rawFormatted = ""
+        rawFormatted.reserveCapacity(raw.count + 64)
 
         for token in tokens {
             switch token {
             case .literal(let s):
-                out.append(s)
+                rawFormatted.append(s)
             case .comment(let s):
-                out.append(s)
+                rawFormatted.append(s)
             case .code(let s):
-                out.append(formatCodeSegment(s, atStart: out.isEmpty))
+                rawFormatted.append(formatCodeSegment(s, atStart: rawFormatted.isEmpty))
             }
         }
-        return out.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+
+        // Apply structural indentation based on parentheses & CASE/END nesting depth
+        let lines = rawFormatted.components(separatedBy: "\n")
+        var indented: [String] = []
+        indented.reserveCapacity(lines.count)
+        var depth = 0
+        var inWhereOrHaving = false
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if indented.last?.isEmpty == false {
+                    indented.append("")
+                }
+                continue
+            }
+
+            let upper = trimmed.uppercased()
+            // Decrease depth before printing closing ')' or END
+            if trimmed.hasPrefix(")") || upper == "END" || upper.hasPrefix("END ") || upper.hasPrefix("END,") || upper.hasPrefix("END;") {
+                depth = max(0, depth - 1)
+            }
+
+            let isSubClause = upper.hasPrefix("AND ") || upper.hasPrefix("OR ")
+                || upper.hasPrefix("ON ") || upper.hasPrefix("WHEN ")
+                || upper.hasPrefix("THEN ") || upper.hasPrefix("ELSE")
+            let isMajorReset = upper.hasPrefix("SELECT") || upper.hasPrefix("FROM")
+                || upper.hasPrefix("WHERE") || upper.hasPrefix("GROUP BY")
+                || upper.hasPrefix("ORDER BY") || upper.hasPrefix("HAVING")
+                || upper.hasPrefix("LIMIT") || upper.hasPrefix("UNION")
+                || upper.hasPrefix("LEFT ") || upper.hasPrefix("RIGHT ")
+                || upper.hasPrefix("INNER ") || upper.hasPrefix("JOIN ")
+
+            if upper.hasPrefix("WHERE") || upper.hasPrefix("HAVING") {
+                inWhereOrHaving = true
+            } else if isMajorReset {
+                inWhereOrHaving = false
+            }
+
+            let extraIndent = (isSubClause && (inWhereOrHaving || upper.hasPrefix("ON ") || upper.hasPrefix("WHEN ") || upper.hasPrefix("THEN ") || upper.hasPrefix("ELSE"))) ? 1 : 0
+            let prefix = String(repeating: "  ", count: max(0, depth + extraIndent))
+            indented.append(prefix + trimmed)
+
+            // Update depth for next line (count unbalanced parens outside literals on this line)
+            let delta = netParenDelta(in: trimmed)
+            if delta > 0 {
+                depth += delta
+            } else if delta < 0 && !trimmed.hasPrefix(")") {
+                depth = max(0, depth + delta)
+            }
+            if upper.contains("CASE ") || upper == "CASE" {
+                if !upper.contains(" END") && !upper.hasSuffix("END") {
+                    depth += 1
+                }
+            }
+            if trimmed.hasSuffix(";") {
+                depth = 0
+                inWhereOrHaving = false
+            }
+        }
+
+        return indented.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    private static func netParenDelta(in line: String) -> Int {
+        var delta = 0
+        var inSingle = false
+        var inDouble = false
+        var prev: Character = "\0"
+        for ch in line {
+            if ch == "'" && !inDouble && prev != "\\" {
+                inSingle.toggle()
+            } else if ch == "\"" && !inSingle && prev != "\\" {
+                inDouble.toggle()
+            } else if !inSingle && !inDouble {
+                if ch == "(" { delta += 1 }
+                else if ch == ")" { delta -= 1 }
+            }
+            prev = ch
+        }
+        return delta
     }
 
     private static let majorClauseRegexes: [(clause: String, regex: NSRegularExpression)] = majorClauses.compactMap { clause in
         let pattern = "(?i)(^|\\s+)\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (clause, regex)
+    }
+
+    private static let subClauseRegexes: [(clause: String, regex: NSRegularExpression)] = indentedSubClauses.compactMap { clause in
+        let pattern = "(?i)(\\s+)\\b(\(NSRegularExpression.escapedPattern(for: clause)))\\b"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         return (clause, regex)
     }
@@ -2654,6 +3144,18 @@ enum SQLFormatter {
                 withTemplate: "\n\(item.clause)"
             )
         }
+
+        for item in subClauseRegexes {
+            let range = NSRange(location: 0, length: (collapsed as NSString).length)
+            collapsed = item.regex.stringByReplacingMatches(
+                in: collapsed,
+                range: range,
+                withTemplate: "\n\(item.clause)"
+            )
+        }
+
+        // Break semicolons onto their own statement block
+        collapsed = collapsed.replacingOccurrences(of: "; ", with: ";\n\n")
 
         if atStart, collapsed.hasPrefix("\n") {
             collapsed.removeFirst()

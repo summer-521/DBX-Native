@@ -586,8 +586,9 @@ struct MockDataGeneratorSheet: View {
         insertedRows = 0
         errorMessage = nil
         statusMessage = "正在生成并写入数据 (0/\(total))…"
+        let bgTaskID = appState.registerTrackedTask(title: "Mock 生成 \(tbl) (\(total) 行)", kind: "Mock生成", detail: "准备写入…")
 
-        generateTask = Task {
+        let task = Task {
             let started = Date()
             do {
                 var offset = 0
@@ -599,17 +600,32 @@ struct MockDataGeneratorSheet: View {
                     let insertSQL = await Task.detached(priority: .userInitiated) {
                         var tuples: [String] = []
                         tuples.reserveCapacity(count)
+                        let dateFmt = DateFormatter()
+                        dateFmt.locale = Locale(identifier: "en_US_POSIX")
+                        dateFmt.dateFormat = "yyyy-MM-dd"
+                        let tsFmt = DateFormatter()
+                        tsFmt.locale = Locale(identifier: "en_US_POSIX")
+                        tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
                         for i in 0..<count {
                             let row = Self.generateRow(
                                 index: startIdx + i,
                                 configs: cols,
                                 fkPools: pools,
-                                nullRatePercent: nullRate
+                                nullRatePercent: nullRate,
+                                engine: dstEngine,
+                                dateFmt: dateFmt,
+                                tsFmt: tsFmt
                             )
                             let literals = row.map { SQLBuilder.sqlLiteral($0, engine: dstEngine) }.joined(separator: ", ")
                             tuples.append("(\(literals))")
                         }
-                        return "INSERT INTO \(qualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))"
+                        if dstEngine == .postgresql {
+                            return "INSERT INTO \(qualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", ")) ON CONFLICT DO NOTHING"
+                        } else if dstEngine == .sqlite {
+                            return "INSERT OR IGNORE INTO \(qualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))"
+                        } else {
+                            return "INSERT IGNORE INTO \(qualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))"
+                        }
                     }.value
 
                     _ = try await backend.executeSQL(
@@ -622,22 +638,31 @@ struct MockDataGeneratorSheet: View {
                     )
                     offset += count
                     insertedRows = offset
-                    statusMessage = "已写入 \(offset) / \(total) 行…"
+                    let msg = "已写入 \(offset) / \(total) 行…"
+                    statusMessage = msg
+                    appState.updateBackgroundTask(bgTaskID, progress: Double(offset) / Double(max(1, total)), detail: msg)
                 }
 
                 let elapsed = String(format: "%.2f", Date().timeIntervalSince(started))
                 isRunning = false
-                statusMessage = "成功生成并写入 \(insertedRows) 行测试数据到 \(tbl)（耗时 \(elapsed)s）。"
+                let doneMsg = "成功生成并写入 \(insertedRows) 行测试数据到 \(tbl)（耗时 \(elapsed)s）。"
+                statusMessage = doneMsg
                 appState.statusMessage = "Mock 数据生成完成：\(tbl) 新增 \(insertedRows) 行"
+                appState.finishBackgroundTask(bgTaskID, status: .completed, detail: doneMsg)
                 await appState.loadDatabaseObjects(connectionID: connID, database: db, schema: sch, forceRefresh: true)
             } catch is CancellationError {
                 isRunning = false
                 statusMessage = "已中止写入（已提交 \(insertedRows) 行）。"
+                appState.finishBackgroundTask(bgTaskID, status: .cancelled, detail: "已中止（已提交 \(insertedRows) 行）")
             } catch {
                 isRunning = false
-                errorMessage = "写入失败（已提交 \(insertedRows) 行）：\(appState.formatError(error))"
+                let err = appState.formatError(error)
+                errorMessage = "写入失败（已提交 \(insertedRows) 行）：\(err)"
+                appState.finishBackgroundTask(bgTaskID, status: .failed, detail: err)
             }
         }
+        generateTask = task
+        appState.attachHandle(task, toBackgroundTask: bgTaskID)
     }
 
     // MARK: - 字段规则智能推断与值生成器
@@ -787,15 +812,12 @@ struct MockDataGeneratorSheet: View {
         index: Int,
         configs: [MockColumnConfig],
         fkPools: [String: [String]],
-        nullRatePercent: Int
+        nullRatePercent: Int,
+        engine: DatabaseEngine,
+        dateFmt: DateFormatter,
+        tsFmt: DateFormatter
     ) -> [String?] {
         let now = Date()
-        let dateFmt = DateFormatter()
-        dateFmt.locale = Locale(identifier: "en_US_POSIX")
-        dateFmt.dateFormat = "yyyy-MM-dd"
-        let tsFmt = DateFormatter()
-        tsFmt.locale = Locale(identifier: "en_US_POSIX")
-        tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
 
         return configs.map { cfg in
             if cfg.column.isNullable && !cfg.column.isPrimaryKey && nullRatePercent > 0 {
@@ -824,7 +846,11 @@ struct MockDataGeneratorSheet: View {
                 let val = Double.random(in: lo...max(lo + 0.01, hi))
                 raw = String(format: "%.\(cfg.decimalScale)f", val)
             case .boolean:
-                raw = Bool.random() ? "true" : "false"
+                if engine == .postgresql {
+                    raw = Bool.random() ? "true" : "false"
+                } else {
+                    raw = Bool.random() ? "1" : "0"
+                }
             case .chineseName:
                 raw = (surnames.randomElement() ?? "张") + (givenNames.randomElement() ?? "明")
             case .username:

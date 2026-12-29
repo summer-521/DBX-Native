@@ -678,7 +678,19 @@ fn execute_sql_on_conn_sync(
     let columns: Vec<String> = (0..col_count)
         .map(|i| stmt.column_name(i).unwrap_or("").to_string())
         .collect();
-    let mut column_types: Vec<String> = vec![String::new(); col_count];
+    let mut column_types: Vec<String> = stmt
+        .columns()
+        .into_iter()
+        .map(|c| {
+            c.decl_type()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        })
+        .collect();
+    if column_types.len() < col_count {
+        column_types.resize(col_count, String::new());
+    }
 
     let mut rows_out: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes: usize = 0;
@@ -826,6 +838,7 @@ pub async fn open_tx_connection(
     let path = pool.path.clone();
     tokio::task::spawn_blocking(move || {
         let conn = open_connection_sync(&path)?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
         let ih = Arc::new(conn.get_interrupt_handle());
         Ok((Arc::new(Mutex::new(conn)), ih))

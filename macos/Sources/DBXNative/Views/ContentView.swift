@@ -148,6 +148,24 @@ struct ContentView: View {
                 }
 
                 Button {
+                    appState.showBackgroundTasksPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        if appState.activeBackgroundTaskCount > 0 {
+                            ProgressView().controlSize(.mini)
+                            Text("\(appState.activeBackgroundTaskCount)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        } else {
+                            Image(systemName: "tray.and.arrow.down")
+                        }
+                    }
+                }
+                .help("后台任务中心（查看进度、取消任务与日志回看）")
+                .popover(isPresented: $appState.showBackgroundTasksPopover, arrowEdge: .bottom) {
+                    BackgroundTaskCenterPopover(appState: appState)
+                }
+
+                Button {
                     appState.showQuickSwitcher.toggle()
                 } label: {
                     Label("快速跳转", systemImage: "magnifyingglass")
@@ -247,6 +265,11 @@ struct ContentView: View {
             Button("取消", role: .cancel) {
                 appState.cancelDangerousSQL()
             }
+            Button("预览变更 (Dry-Run)") {
+                let sqlToPreview = snapshot.sql
+                appState.cancelDangerousSQL()
+                Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview) }
+            }
             Button("确认执行", role: .destructive) {
                 Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
             }
@@ -291,6 +314,49 @@ struct ContentView: View {
             Button("放弃修改并\(prompt.actionName)", role: .destructive) {
                 let action = prompt.onDiscard
                 appState.pendingGridDiscardPrompt = nil
+                Task { await action() }
+            }
+        } message: { prompt in
+            Text(prompt.message)
+        }
+        .alert(
+            appState.pendingTransactionPrompt?.title ?? "存在未提交的手动事务",
+            isPresented: Binding(
+                get: { appState.pendingTransactionPrompt != nil },
+                set: { if !$0 { appState.pendingTransactionPrompt = nil } }
+            ),
+            presenting: appState.pendingTransactionPrompt
+        ) { prompt in
+            Button("提交事务并\(prompt.actionName)") {
+                let action = prompt.onCommitAndProceed
+                appState.pendingTransactionPrompt = nil
+                Task { await action() }
+            }
+            Button("回滚事务并\(prompt.actionName)", role: .destructive) {
+                let action = prompt.onRollbackAndProceed
+                appState.pendingTransactionPrompt = nil
+                Task { await action() }
+            }
+            Button("取消", role: .cancel) {
+                appState.pendingTransactionPrompt = nil
+            }
+        } message: { prompt in
+            Text(prompt.message)
+        }
+        .alert(
+            appState.pendingRowDeletePrompt?.title ?? "确认删除数据行？",
+            isPresented: Binding(
+                get: { appState.pendingRowDeletePrompt != nil },
+                set: { if !$0 { appState.pendingRowDeletePrompt = nil } }
+            ),
+            presenting: appState.pendingRowDeletePrompt
+        ) { prompt in
+            Button("取消", role: .cancel) {
+                appState.pendingRowDeletePrompt = nil
+            }
+            Button("确认删除", role: .destructive) {
+                let action = prompt.onConfirm
+                appState.pendingRowDeletePrompt = nil
                 Task { await action() }
             }
         } message: { prompt in
@@ -415,6 +481,12 @@ struct ContentView: View {
                 }()
                 guard let url, url.isFileURL else { return }
                 let ext = url.pathExtension.lowercased()
+                if ext == "sql" {
+                    Task { @MainActor in
+                        appState.openSQLFile(at: url)
+                    }
+                    return
+                }
                 guard Self.sqliteFileExtensions.contains(ext) else { return }
                 Task { @MainActor in
                     await appState.openSQLiteFile(url: url)
@@ -438,7 +510,7 @@ private struct SQLRunToolbarButton: View {
             Label(isSelectionRun ? "执行选中" : "执行", systemImage: "play.fill")
         }
         .keyboardShortcut(.return, modifiers: .command)
-        .disabled(appState.isBusy || appState.activeTab == nil || appState.activeTab?.tableName != nil)
+        .disabled(appState.isQueryRunning || appState.activeTab == nil || appState.activeTab?.tableName != nil)
         .help(isSelectionRun ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
     }
 }

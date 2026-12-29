@@ -28,7 +28,11 @@ struct DetachedSQLTabWindowView: View {
             },
             set: { newValue in
                 if let idx = appState.sqlTabs.firstIndex(where: { $0.id == tabID }) {
+                    guard appState.sqlTabs[idx].sqlText != newValue else { return }
                     appState.sqlTabs[idx].sqlText = newValue
+                    if appState.sqlTabs[idx].tableName == nil {
+                        appState.schedulePersistSessionTabs()
+                    }
                 }
             }
         )
@@ -51,26 +55,38 @@ struct DetachedSQLTabWindowView: View {
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
+                        let tabEngine = appState.engine(for: tab.connectionID)
                         VSplitView {
                             VStack(spacing: 0) {
                                 if editorController.isFindBarVisible {
                                     SQLFindReplaceBar(controller: editorController)
                                     Divider()
                                 }
+                                if editorController.isGoToLineVisible {
+                                    SQLGoToLineBar(controller: editorController)
+                                    Divider()
+                                }
                                 SQLTextEditor(
                                     text: sqlTextBinding,
+                                    tabID: tab.id,
+                                    engine: tabEngine,
                                     controller: editorController,
                                     fontSize: CGFloat(appState.preferences.editorFontSize),
+                                    wordWrapEnabled: appState.preferences.editorWordWrap,
                                     autoCompletionEnabled: appState.preferences.autoCompletionEnabled,
                                     autoClosePairs: appState.preferences.autoClosePairs,
                                     autoSpaceAfterCompletion: appState.preferences.autoSpaceAfterCompletion,
                                     functionCompletionWithParams: appState.preferences.functionCompletionWithParams,
                                     autoAddTableAlias: appState.preferences.autoAddTableAlias,
                                     preferredTableAlias: appState.preferences.preferredTableAlias,
-                                    completionItems: appState.sqlCompletionItems,
-                                    columnsByTable: appState.columnsByTableForCurrentContext,
+                                    snippets: appState.sqlSnippets,
+                                    completionItems: appState.sqlCompletionItems(for: tab),
+                                    columnsByTable: appState.columnsByTable(for: tab),
+                                    onAnalyzeDiagnostics: { [backend = appState.backend] sql in
+                                        backend.analyzeSQLDiagnostics(engine: tabEngine, sql: sql)
+                                    },
                                     onRequestTableColumns: { tableName in
-                                        Task { await appState.ensureColumnsLoadedForCompletion(tableName: tableName) }
+                                        Task { await appState.ensureColumnsLoadedForCompletion(tableName: tableName, tabID: tab.id) }
                                     },
                                     onSelectionChange: { sel in
                                         editorController.selectedText = sel
@@ -79,7 +95,7 @@ struct DetachedSQLTabWindowView: View {
                                         Task { await appState.runCurrentSQL(overrideSQL: nil, targetTabID: tab.id) }
                                     },
                                     onExplain: { sql in
-                                        Task { await appState.runExplainSQL(overrideSQL: sql) }
+                                        Task { await appState.runExplainSQL(overrideSQL: sql, targetTabID: tab.id) }
                                     },
                                     onExecute: { selectedSQL in
                                         Task { await appState.runCurrentSQL(overrideSQL: selectedSQL, targetTabID: tab.id) }
@@ -89,6 +105,16 @@ struct DetachedSQLTabWindowView: View {
                                 .frame(maxWidth: .infinity, minHeight: 120, idealHeight: 200)
                             }
                             .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 220)
+                            .onAppear {
+                                editorController.statementAtCursorResolver = { [backend = appState.backend] sql, offset in
+                                    backend.findSQLStatementAtCursor(engine: tabEngine, sql: sql, utf16Offset: offset)
+                                }
+                            }
+                            .onChange(of: appState.errorJumpToken) { _, _ in
+                                if appState.errorJumpTabID == tab.id, let loc = appState.errorJumpLocation {
+                                    editorController.jumpToErrorLocation(loc)
+                                }
+                            }
 
                             SQLResultPanelView(
                                 appState: appState,
@@ -117,6 +143,43 @@ struct DetachedSQLTabWindowView: View {
         }
         .onDisappear {
             appState.reattachTab(id: tabID)
+        }
+        .sheet(item: Binding(
+            get: { appState.pendingSQLParameterRequest?.targetTabID == tabID ? appState.pendingSQLParameterRequest : nil },
+            set: { if $0 == nil && appState.pendingSQLParameterRequest?.targetTabID == tabID { appState.pendingSQLParameterRequest = nil } }
+        )) { req in
+            SQLParameterPromptSheet(
+                request: req,
+                initialValues: appState.lastSQLParameterValues
+            ) { entries, substitutedSQL in
+                for entry in entries {
+                    appState.lastSQLParameterValues[entry.name] = entry.value
+                }
+                Task {
+                    await appState.runCurrentSQL(
+                        overrideSQL: substitutedSQL,
+                        bypassParameterPrompt: true,
+                        targetTabID: req.targetTabID
+                    )
+                }
+            }
+        }
+        .alert(
+            "高危 SQL 操作确认",
+            isPresented: Binding(
+                get: { appState.pendingDangerousSQL != nil && appState.pendingDangerousTabID == tabID },
+                set: { if !$0 && appState.pendingDangerousTabID == tabID { appState.cancelDangerousSQL() } }
+            ),
+            presenting: appState.currentDangerousSQLSnapshot
+        ) { snapshot in
+            Button("取消", role: .cancel) {
+                appState.cancelDangerousSQL()
+            }
+            Button("确认执行", role: .destructive) {
+                Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
+            }
+        } message: { snapshot in
+            Text(snapshot.reason)
         }
     }
 

@@ -63,6 +63,10 @@ struct SQLResultPanelView: View {
     @State private var resultSearchMatches: [CellCoordinate] = []
     @State private var resultSearchMatchIndex: Int = 0
     @State private var resultSearchDebounceTask: Task<Void, Never>? = nil
+    @State private var showPendingSQLPreview: Bool = false
+    @State private var showPageJumpPopover: Bool = false
+    @State private var pageJumpInput: String = ""
+    @State private var showExportOptionsSheet: Bool = false
     @State private var resultSearchComputeTask: Task<Void, Never>? = nil
     @FocusState private var isResultSearchFocused: Bool
     @State private var showColumnManagerPopover: Bool = false
@@ -113,13 +117,13 @@ struct SQLResultPanelView: View {
         guard !resultSearchMatches.isEmpty else { return }
         let count = resultSearchMatches.count
         resultSearchMatchIndex = (resultSearchMatchIndex + delta % count + count) % count
-        if let match = activeResultSearchMatch {
-            appState.selectedRowIndex = match.row
+        if let match = activeResultSearchMatch, let idx = appState.tabIndex(for: tabID) {
+            appState.sqlTabs[idx].selectedRowIndex = match.row
         }
     }
 
     private func sourceRowIndex(forDisplayRow displayRow: Int) -> Int {
-        guard let result = appState.queryResult else { return displayRow }
+        guard let result = rawTabResult else { return displayRow }
         let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard resultSearchFilterRowsOnly,
               !q.isEmpty,
@@ -137,14 +141,14 @@ struct SQLResultPanelView: View {
         resultSearchComputeTask = nil
 
         let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, let result = appState.queryResult else {
+        guard !q.isEmpty, let result = rawTabResult else {
             filteredGridCache = nil
             resultSearchMatches = []
             resultSearchMatchIndex = 0
             return
         }
 
-        let hiddenCols = appState.activeTab?.hiddenColumns ?? []
+        let hiddenCols = currentTab?.hiddenColumns ?? []
         let caseSensitive = resultSearchCaseSensitive
         let filterRowsOnly = resultSearchFilterRowsOnly
         let existingCache = filteredGridCache
@@ -363,9 +367,15 @@ struct SQLResultPanelView: View {
             GeneratedSQLSheet(request: req)
         }
         .sheet(item: $cellDetailRequest) { req in
-            CellDetailEditorSheet(request: req) { newValue in
-                appState.recordCellEdit(row: req.rowIndex, col: req.colIndex, newValue: newValue)
-            }
+            CellDetailEditorSheet(
+                request: req,
+                onSave: { newValue in
+                    appState.recordCellEdit(row: req.rowIndex, col: req.colIndex, newValue: newValue)
+                },
+                onSaveExpression: { expr in
+                    appState.stageCellExpression(row: req.rowIndex, col: req.colIndex, expression: expr)
+                }
+            )
         }
         .sheet(isPresented: $showChartSheet) {
             if let res = activeDisplayResult, let tab = currentTab {
@@ -380,6 +390,48 @@ struct SQLResultPanelView: View {
         }
         .sheet(item: $resultDiffRequest) { req in
             ResultDiffSheet(request: req)
+        }
+        .sheet(isPresented: $showExportOptionsSheet) {
+            if let raw = rawTabResult, let tab = currentTab {
+                let displayRes = activeDisplayResult ?? raw
+                let allUserCols = raw.columns.indices.filter { raw.columns[$0] != "__dbx_ctid" && raw.columns[$0] != "__dbx_rowid" }
+                let pinnedIndices = tab.pinnedColumns.compactMap { name in
+                    allUserCols.first(where: { raw.columns[$0] == name && !tab.hiddenColumns.contains(name) })
+                }
+                let pinnedSet = Set(pinnedIndices)
+                let visibleColIndices = pinnedIndices + allUserCols.filter {
+                    !tab.hiddenColumns.contains(raw.columns[$0]) && !pinnedSet.contains($0)
+                }
+                let filteredRowIndices: [Int]? = {
+                    let q = resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if resultSearchFilterRowsOnly, !q.isEmpty,
+                       let cache = filteredGridCache,
+                       cache.sourceResultID == raw.id,
+                       cache.query == q,
+                       cache.caseSensitive == resultSearchCaseSensitive
+                    {
+                        return cache.sourceRowIndices
+                    }
+                    return nil
+                }()
+                ExportOptionsSheet(
+                    title: tab.title,
+                    totalRowCount: raw.rows.count,
+                    filteredRowCount: displayRes.rows.count,
+                    selectedRowCount: selectedGridRows.count,
+                    totalColumnCount: allUserCols.count,
+                    visibleColumnCount: visibleColIndices.count
+                ) { options in
+                    appState.exportResultWithOptions(
+                        options,
+                        result: raw,
+                        tab: tab,
+                        visibleColumnIndices: visibleColIndices,
+                        filteredRowIndices: filteredRowIndices,
+                        selectedDisplayRowIndices: Set(selectedGridRows)
+                    )
+                }
+            }
         }
     }
 
@@ -407,6 +459,17 @@ struct SQLResultPanelView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.28), lineWidth: 1))
 
                         HStack(spacing: 10) {
+                            if let loc = tab.lastErrorLocation, tab.tableName == nil {
+                                Button {
+                                    appState.requestJumpToError(tabID: tab.id, location: loc)
+                                } label: {
+                                    let posText = loc.line.map { "第 \($0) 行" } ?? "报错位置"
+                                    Label("定位到\(posText)", systemImage: "scope")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+
                             Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(error, forType: .string)
@@ -471,11 +534,31 @@ struct SQLResultPanelView: View {
                             return map
                         }()
                         let isViewingPinned = tab.activePinnedResultID != nil
+                        let tabCanEdit = appState.canEditGrid(for: tab)
+                        let tabSelectedRowBinding = Binding<Int?>(
+                            get: { appState.sqlTabs.first(where: { $0.id == tab.id })?.selectedRowIndex },
+                            set: { newVal in
+                                if let idx = appState.tabIndex(for: tab.id) {
+                                    appState.sqlTabs[idx].selectedRowIndex = newVal
+                                }
+                            }
+                        )
+                        if tab.isTransposeMode {
+                            transposeRecordView(
+                                tab: tab,
+                                result: displayResult,
+                                isEditable: tabCanEdit && !isFilteringRows && !isViewingPinned
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
                         VirtualizedDataGrid(
                             result: displayResult,
-                            pendingEdits: (isFilteringRows || isViewingPinned) ? [:] : appState.pendingEdits,
-                            pendingInserts: (isFilteringRows || isViewingPinned) ? [] : appState.pendingInserts,
-                            isEditable: appState.canEditCurrentGrid && !isFilteringRows && !isViewingPinned,
+                            pendingEdits: (isFilteringRows || isViewingPinned) ? [:] : tab.pendingEdits,
+                            pendingInserts: (isFilteringRows || isViewingPinned) ? [] : tab.pendingInserts,
+                            pendingDeletes: (isFilteringRows || isViewingPinned) ? [] : tab.pendingDeletes,
+                            pendingExpressionCells: (isFilteringRows || isViewingPinned) ? [] : tab.pendingExpressionCells,
+                            rowHeight: appState.preferences.gridDensity.rowHeight,
+                            isEditable: tabCanEdit && !isFilteringRows && !isViewingPinned,
                             editableColumnNames: editableColSet,
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
@@ -489,23 +572,56 @@ struct SQLResultPanelView: View {
                             activeSearchMatch: activeResultSearchMatch,
                             hiddenColumns: tab.hiddenColumns,
                             pinnedColumns: tab.pinnedColumns,
-                            selectedRowIndex: $appState.selectedRowIndex,
+                            selectedRowIndex: tabSelectedRowBinding,
                             onCellEdited: { row, col, newValue in
                                 appState.recordCellEdit(row: row, col: col, newValue: newValue)
                             },
                             onDeleteRows: { rows in
                                 let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
-                                Task { await appState.deleteRows(at: mapped) }
+                                appState.requestDeleteRows(at: mapped, tabID: tab.id)
                             },
+                            onStageDeleteRows: { rows in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                appState.stageDeleteRows(at: mapped, tabID: tab.id)
+                            },
+                            onRevertCellEdit: { row, col in
+                                appState.revertCellEdit(row: sourceRowIndex(forDisplayRow: row), col: col, tabID: tab.id)
+                            },
+                            onRevertRowEdits: { row in
+                                appState.revertRowEdits(row: sourceRowIndex(forDisplayRow: row), tabID: tab.id)
+                            },
+                            onSetCellExpression: { row, col, expr in
+                                appState.stageCellExpression(row: sourceRowIndex(forDisplayRow: row), col: col, expression: expr, tabID: tab.id)
+                            },
+                            onBatchSetColumnValue: { rows, col, val in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                appState.batchEditColumn(rows: mapped, col: col, value: val, tabID: tab.id)
+                            },
+                            onFillDownColumn: { rows, col in
+                                let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }
+                                appState.fillDownColumn(rows: mapped, col: col, tabID: tab.id)
+                            },
+                            onPasteTSV: { row, col, tsv in
+                                appState.pasteTSVIntoGrid(startingAtRow: sourceRowIndex(forDisplayRow: row), col: col, tsv: tsv, tabID: tab.id)
+                            },
+                            onUndoGridEdit: {
+                                appState.undoGridEdit(tabID: tab.id)
+                            },
+                            onRedoGridEdit: {
+                                appState.redoGridEdit(tabID: tab.id)
+                            },
+                            onQuickFilter: tab.tableName != nil ? { col, op, val in
+                                Task { await appState.applyQuickCellFilter(column: col, op: op, value: val, tabID: tab.id) }
+                            } : nil,
                             onGenerateSQL: { kind, rowIndices in
-                                let exportColIndices = displayResult.columns.indices.filter { displayResult.columns[$0] != "__dbx_ctid" }
+                                let exportColIndices = displayResult.columns.indices.filter { displayResult.columns[$0] != "__dbx_ctid" && displayResult.columns[$0] != "__dbx_rowid" }
                                 let selectedRows: [[String?]] = rowIndices.compactMap { rowIdx in
                                     guard rowIdx >= 0, rowIdx < displayResult.rows.count else { return nil }
                                     return exportColIndices.map { colIdx in
                                         let srcRow = sourceRowIndex(forDisplayRow: rowIdx)
                                         let coord = CellCoordinate(row: srcRow, col: colIdx)
-                                        if appState.pendingEdits.keys.contains(coord) {
-                                            return appState.pendingEdits[coord] ?? nil
+                                        if tab.pendingEdits.keys.contains(coord) {
+                                            return tab.pendingEdits[coord] ?? nil
                                         }
                                         return colIdx < displayResult.rows[rowIdx].count ? displayResult.rows[rowIdx][colIdx] : nil
                                     }
@@ -524,9 +640,9 @@ struct SQLResultPanelView: View {
                                     rows: selectedRows
                                 )
                             },
-                            onSortColumn: tab.tableName != nil ? { col in
+                            onSortColumn: { col in
                                 Task { await appState.toggleSort(column: col) }
-                            } : nil,
+                            },
                             onInspectCell: { row, col, colName, colType, value in
                                 let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
                                 let colIsEditable = editableColSet?.contains(colName.lowercased()) ?? true
@@ -538,7 +654,7 @@ struct SQLResultPanelView: View {
                                     columnType: resolvedType,
                                     isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                                     initialValue: value,
-                                    isEditable: appState.canEditCurrentGrid && !isFilteringRows && colIsEditable
+                                    isEditable: tabCanEdit && !isFilteringRows && !isViewingPinned && colIsEditable
                                 )
                             },
                             onSelectionChanged: { rows, col in
@@ -586,6 +702,7 @@ struct SQLResultPanelView: View {
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -642,15 +759,73 @@ struct SQLResultPanelView: View {
             HStack(spacing: 10) {
                 SQLResultStatusLabel(appState: appState, tabHasError: tab.errorMessage != nil)
 
+                if tab.tableName == nil,
+                   !appState.canEditGrid(for: tab),
+                   let reason = tab.editabilityReason,
+                   !reason.isEmpty,
+                   tab.result?.columns.isEmpty == false {
+                    Label(reason, systemImage: "lock.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                        .help("结果集只读原因：\(reason)")
+                }
+
                 Spacer(minLength: 8)
 
-                if appState.hasPendingGridChanges {
-                    let editCount = appState.pendingEdits.count
-                    let insertCount = appState.pendingInserts.count
+                if !tab.gridUndoStack.isEmpty || !tab.gridRedoStack.isEmpty {
+                    HStack(spacing: 4) {
+                        Button {
+                            appState.undoGridEdit(tabID: tab.id)
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(tab.gridUndoStack.isEmpty)
+                        .help("撤销表格编辑 (⌘Z)")
+
+                        Button {
+                            appState.redoGridEdit(tabID: tab.id)
+                        } label: {
+                            Image(systemName: "arrow.uturn.forward")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(tab.gridRedoStack.isEmpty)
+                        .help("重做表格编辑 (⇧⌘Z)")
+                    }
+                    .foregroundStyle(.secondary)
+
+                    Divider().frame(height: 14)
+                }
+
+                let tabHasPending = tab.hasAnyPendingGridChanges
+                if tabHasPending {
+                    let editCount = tab.pendingEdits.count
+                    let insertCount = tab.pendingInserts.count
+                    let deleteCount = tab.pendingDeletes.count
                     let summary = [
                         editCount > 0 ? "改 \(editCount)" : nil,
-                        insertCount > 0 ? "增 \(insertCount)" : nil
+                        insertCount > 0 ? "增 \(insertCount)" : nil,
+                        deleteCount > 0 ? "删 \(deleteCount)" : nil,
                     ].compactMap { $0 }.joined(separator: " · ")
+
+                    Button {
+                        showPendingSQLPreview.toggle()
+                    } label: {
+                        Label("预览 SQL", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("预览即将提交的所有 UPDATE / INSERT / DELETE 语句")
+                    .popover(isPresented: $showPendingSQLPreview, arrowEdge: .top) {
+                        pendingCommitSQLPreviewPopover(tab: tab)
+                    }
 
                     Button {
                         appState.discardPendingEdits()
@@ -666,20 +841,20 @@ struct SQLResultPanelView: View {
                     } label: {
                         Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(insertCount > 0 && editCount == 0 ? .green : .orange)
+                            .foregroundStyle(deleteCount > 0 ? .red : (insertCount > 0 && editCount == 0 ? .green : .orange))
                     }
                     .buttonStyle(.plain)
                 }
 
                 if showExecuteButton {
-                    if appState.hasPendingGridChanges {
+                    if tabHasPending {
                         Divider()
                             .frame(height: 14)
                     }
 
                     Button {
                         let override = editorController.hasSelection ? editorController.selectedText : nil
-                        Task { await appState.runCurrentSQL(overrideSQL: override) }
+                        Task { await appState.runCurrentSQL(overrideSQL: override, targetTabID: tab.id) }
                     } label: {
                         Label(
                             editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
@@ -688,11 +863,191 @@ struct SQLResultPanelView: View {
                         .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.plain)
+                    .disabled(appState.runningQueriesByTab[tab.id] != nil)
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 30)
             .background(.bar)
+        }
+    }
+
+    @ViewBuilder
+    private func pendingCommitSQLPreviewPopover(tab: SQLWorkspaceTab) -> some View {
+        let plan = appState.buildPendingCommitStatements(for: tab)
+        let joinedSQL = plan.statements.joined(separator: "\n")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("待提交变更 SQL 预览", systemImage: "terminal")
+                    .font(.headline)
+                Spacer()
+                Text("\(plan.statements.count) 条语句")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = plan.error {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else {
+                ScrollView {
+                    Text(joinedSQL.isEmpty ? "-- 无变更语句" : joinedSQL)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(width: 520, height: 220)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.2)))
+            }
+
+            HStack {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(joinedSQL, forType: .string)
+                    appState.statusMessage = "已复制待提交 SQL"
+                } label: {
+                    Label("复制全部 SQL", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(joinedSQL.isEmpty)
+
+                Spacer()
+
+                Button("关闭") {
+                    showPendingSQLPreview = false
+                }
+                .controlSize(.small)
+
+                Button("立即提交") {
+                    showPendingSQLPreview = false
+                    Task { await appState.commitPendingEdits() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(plan.error != nil || plan.statements.isEmpty)
+            }
+        }
+        .padding(14)
+    }
+
+    @ViewBuilder
+    private func transposeRecordView(tab: SQLWorkspaceTab, result: QueryResultSet, isEditable: Bool) -> some View {
+        let totalRows = result.rows.count
+        let currentRow = min(max(0, tab.selectedRowIndex ?? 0), max(0, totalRows - 1))
+
+        if totalRows == 0 {
+            ContentUnavailableView(
+                "暂无数据记录",
+                systemImage: "rectangle.split.2x1",
+                description: Text("当前结果集为空，无法展示转置表单。")
+            )
+        } else {
+            let row = result.rows[currentRow]
+            let srcRow = sourceRowIndex(forDisplayRow: currentRow)
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("单条记录转置视图")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("第 \(currentRow + 1) / \(totalRows) 行")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        if let idx = appState.tabIndex(for: tab.id), currentRow > 0 {
+                            appState.sqlTabs[idx].selectedRowIndex = currentRow - 1
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(currentRow <= 0)
+
+                    Button {
+                        if let idx = appState.tabIndex(for: tab.id), currentRow + 1 < totalRows {
+                            appState.sqlTabs[idx].selectedRowIndex = currentRow + 1
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(currentRow + 1 >= totalRows)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(result.columns.enumerated()), id: \.offset) { colIdx, colName in
+                            if colName != "__dbx_ctid" && colName != "__dbx_rowid" && !tab.hiddenColumns.contains(colName) {
+                                let coord = CellCoordinate(row: srcRow, col: colIdx)
+                                let isDirty = tab.pendingEdits.keys.contains(coord)
+                                let val: String? = isDirty
+                                    ? (tab.pendingEdits[coord] ?? nil)
+                                    : (colIdx < row.count ? row[colIdx] : nil)
+                                let colType = colIdx < result.columnTypes.count ? result.columnTypes[colIdx] : ""
+
+                                HStack(alignment: .top, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(colName)
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(isDirty ? .orange : .primary)
+                                        if !colType.isEmpty {
+                                            Text(colType)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    .frame(width: 180, alignment: .leading)
+
+                                    if isEditable {
+                                        TextField(
+                                            "NULL",
+                                            text: Binding(
+                                                get: { val ?? "" },
+                                                set: { newVal in
+                                                    appState.recordCellEdit(row: srcRow, col: colIdx, newValue: newVal)
+                                                }
+                                            )
+                                        )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+
+                                        Button {
+                                            appState.recordCellEdit(row: srcRow, col: colIdx, newValue: nil)
+                                        } label: {
+                                            Text("NULL")
+                                                .font(.caption2.monospaced())
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(val == nil)
+                                    } else {
+                                        Text(val ?? "NULL")
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(val == nil ? .tertiary : .primary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 4)
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
         }
     }
 
@@ -746,7 +1101,7 @@ struct SQLResultPanelView: View {
         var nonNullCount = 0
         var nullCount = 0
         var distinctValues = Set<String>()
-        var numericValues: [Double] = []
+        var decimalValues: [Decimal] = []
 
         for row in validRows {
             let val = col < result.rows[row].count ? result.rows[row][col] : nil
@@ -754,8 +1109,8 @@ struct SQLResultPanelView: View {
                 nonNullCount += 1
                 distinctValues.insert(val)
                 let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, let num = Double(trimmed) {
-                    numericValues.append(num)
+                if !trimmed.isEmpty, let dec = Decimal(string: trimmed) {
+                    decimalValues.append(dec)
                 }
             } else {
                 nullCount += 1
@@ -768,17 +1123,17 @@ struct SQLResultPanelView: View {
         var minVal: Double? = nil
         var maxVal: Double? = nil
 
-        if !numericValues.isEmpty {
-            let s = numericValues.reduce(0, +)
-            sum = s
-            avg = s / Double(numericValues.count)
-            let sorted = numericValues.sorted()
-            minVal = sorted.first
-            maxVal = sorted.last
+        if !decimalValues.isEmpty {
+            let s = decimalValues.reduce(Decimal(0), +)
+            sum = NSDecimalNumber(decimal: s).doubleValue
+            avg = NSDecimalNumber(decimal: s / Decimal(decimalValues.count)).doubleValue
+            let sorted = decimalValues.sorted()
+            minVal = NSDecimalNumber(decimal: sorted.first!).doubleValue
+            maxVal = NSDecimalNumber(decimal: sorted.last!).doubleValue
             let mid = sorted.count / 2
             median = sorted.count.isMultiple(of: 2)
-                ? (sorted[mid - 1] + sorted[mid]) / 2.0
-                : sorted[mid]
+                ? NSDecimalNumber(decimal: (sorted[mid - 1] + sorted[mid]) / Decimal(2)).doubleValue
+                : NSDecimalNumber(decimal: sorted[mid]).doubleValue
         }
 
         return SelectionStatsSummary(
@@ -788,7 +1143,7 @@ struct SQLResultPanelView: View {
             nonNullCount: nonNullCount,
             nullCount: nullCount,
             distinctCount: distinctValues.count,
-            numericCount: numericValues.count,
+            numericCount: decimalValues.count,
             sum: sum,
             avg: avg,
             median: median,
@@ -1084,6 +1439,24 @@ struct SQLResultPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("使用 Swift Charts 将查询结果可视化并导出图片")
+
+                    Button {
+                        showExportOptionsSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 10.5))
+                            Text("导出…")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 23)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("高级导出（CSV 分隔符/BOM/NULL、TSV、JSON、NDJSON、SQL INSERT/UPSERT、Markdown、HTML，遵守可见列与筛选/选中行）")
                 }
 
                 let hiddenCount = tab.hiddenColumns.intersection(Set(allUserColumns)).count
@@ -1356,9 +1729,9 @@ struct SQLResultPanelView: View {
                     TextField(
                         "快速 WHERE 筛选（例如 status = 1）",
                         text: Binding(
-                            get: { appState.activeTab?.filterWhere ?? "" },
+                            get: { appState.sqlTabs.first(where: { $0.id == tab.id })?.filterWhere ?? "" },
                             set: { val in
-                                if let idx = appState.activeTabIndex {
+                                if let idx = appState.tabIndex(for: tab.id) {
                                     appState.sqlTabs[idx].filterWhere = val
                                 }
                             }
@@ -1367,7 +1740,7 @@ struct SQLResultPanelView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5, design: .monospaced))
                     .onSubmit {
-                        Task { await appState.applyTableFilter(appState.activeTab?.filterWhere ?? "") }
+                        Task { await appState.applyTableFilter(tab.filterWhere) }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1377,7 +1750,7 @@ struct SQLResultPanelView: View {
 
                 let activeRuleCount = tab.filterRules.filter(\.isEnabled).count
                 Button {
-                    if let idx = appState.activeTabIndex {
+                    if let idx = appState.tabIndex(for: tab.id) {
                         appState.sqlTabs[idx].showVisualFilterBar.toggle()
                     }
                 } label: {
@@ -1415,26 +1788,27 @@ struct SQLResultPanelView: View {
                 }
 
                 let isFilteringRowsBar = resultSearchFilterRowsOnly && !resultSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let barCanEdit = appState.canEditGrid(for: tab)
                 Menu {
                     Button {
                         appState.appendEmptyDraftRow()
                     } label: {
                         Label("表格底部新增空白行", systemImage: "tablecells.badge.ellipsis")
                     }
-                    .disabled(!appState.canEditCurrentGrid || isFilteringRowsBar)
+                    .disabled(!barCanEdit || isFilteringRowsBar)
 
                     Button {
-                        if let sel = appState.selectedRowIndex {
+                        if let sel = tab.selectedRowIndex {
                             appState.duplicateRowsAsDraft(at: [sourceRowIndex(forDisplayRow: sel)])
                         }
                     } label: {
                         Label("复制选中行为新行（克隆到底部）", systemImage: "doc.on.doc")
                     }
                     .disabled(
-                        !appState.canEditCurrentGrid
+                        !barCanEdit
                         || isFilteringRowsBar
-                        || appState.selectedRowIndex == nil
-                        || (appState.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
+                        || tab.selectedRowIndex == nil
+                        || (tab.selectedRowIndex ?? -1) >= (activeDisplayResult?.rows.count ?? 0)
                     )
 
                     Divider()
@@ -1447,7 +1821,7 @@ struct SQLResultPanelView: View {
                 } label: {
                     Label("新增行", systemImage: "plus")
                 } primaryAction: {
-                    if !appState.canEditCurrentGrid || isFilteringRowsBar {
+                    if !barCanEdit || isFilteringRowsBar {
                         appState.showInsertRowSheet = true
                     } else {
                         appState.appendEmptyDraftRow()
@@ -1458,6 +1832,19 @@ struct SQLResultPanelView: View {
                 .font(barFont)
                 .fixedSize()
                 .help(isFilteringRowsBar ? "当前处于「仅显示筛选行」，点击将打开表单弹窗新增，点击箭头展开更多方式" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交），点击箭头展开更多方式")
+
+                Button {
+                    if let idx = appState.tabIndex(for: tab.id) {
+                        appState.sqlTabs[idx].isTransposeMode.toggle()
+                    }
+                } label: {
+                    Image(systemName: tab.isTransposeMode ? "tablecells" : "rectangle.split.2x1")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .font(barFont)
+                .tint(tab.isTransposeMode ? .accentColor : nil)
+                .help(tab.isTransposeMode ? "切换回表格网格视图" : "切换为单条记录转置表单视图")
 
                 Button {
                     Task { await appState.refreshCurrentTableData() }
@@ -1473,18 +1860,68 @@ struct SQLResultPanelView: View {
                     .frame(height: 16)
 
                 HStack(spacing: 4) {
-                    if let total = tab.totalRowCount {
-                        let totalPages = max(1, Int(ceil(Double(total) / Double(max(1, tab.pageSize)))))
-                        Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.trailing, 4)
-                    } else {
-                        Text("第 \(tab.pageIndex + 1) 页")
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 48)
+                    let totalPages: Int? = tab.totalRowCount.map { max(1, Int(ceil(Double($0) / Double(max(1, tab.pageSize))))) }
+                    let atLastPage: Bool = {
+                        if let total = tab.totalRowCount {
+                            return Int64(tab.pageIndex + 1) * Int64(tab.pageSize) >= total
+                        }
+                        return (tab.result?.rows.count ?? 0) < tab.pageSize
+                    }()
+
+                    Button {
+                        pageJumpInput = "\(tab.pageIndex + 1)"
+                        showPageJumpPopover.toggle()
+                    } label: {
+                        if let total = tab.totalRowCount, let totalPages {
+                            Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("第 \(tab.pageIndex + 1) 页")
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                    .help("点击输入页码快速跳转")
+                    .popover(isPresented: $showPageJumpPopover, arrowEdge: .bottom) {
+                        HStack(spacing: 6) {
+                            Text("跳转到第")
+                                .font(.caption)
+                            TextField("页码", text: $pageJumpInput)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 64)
+                                .onSubmit {
+                                    if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
+                                        showPageJumpPopover = false
+                                        Task { await appState.goToPage(p - 1) }
+                                    }
+                                }
+                            Text("页")
+                                .font(.caption)
+                            Button("跳转") {
+                                if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
+                                    showPageJumpPopover = false
+                                    Task { await appState.goToPage(p - 1) }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                    }
+
+                    Button {
+                        Task { await appState.goToPage(0) }
+                    } label: {
+                        Image(systemName: "chevron.left.to.line")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .font(barFont)
+                    .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
+                    .help("首页")
 
                     Button {
                         Task { await appState.prevPage() }
@@ -1494,7 +1931,8 @@ struct SQLResultPanelView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .font(barFont)
-                    .disabled(tab.pageIndex == 0 || appState.isBusy)
+                    .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
+                    .help("上一页")
 
                     Button {
                         Task { await appState.nextPage() }
@@ -1504,7 +1942,21 @@ struct SQLResultPanelView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .font(barFont)
-                    .disabled(appState.isBusy || (tab.result?.rows.count ?? 0) < tab.pageSize)
+                    .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
+                    .help("下一页")
+
+                    if let totalPages, totalPages > 1 {
+                        Button {
+                            Task { await appState.goToPage(totalPages - 1) }
+                        } label: {
+                            Image(systemName: "chevron.right.to.line")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .font(barFont)
+                        .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
+                        .help("末页（第 \(totalPages) 页）")
+                    }
 
                     Picker("", selection: Binding(
                         get: { tab.pageSize },
@@ -1553,6 +2005,16 @@ struct SQLResultPanelView: View {
                 title: "\(pin.title) (\(pin.result.rows.count) 行)",
                 result: pin.result
             ))
+        }
+        // 跨标签页对比：收集其它已打开 SQL 标签页的结果集
+        for otherTab in appState.sqlTabs where otherTab.id != tab.id {
+            if let otherRes = otherTab.result, !otherRes.columns.isEmpty {
+                sources.append(ResultDiffSource(
+                    id: "tab::\(otherTab.id.uuidString)",
+                    title: "[标签页] \(otherTab.title) (\(otherRes.rows.count) 行)",
+                    result: otherRes
+                ))
+            }
         }
         if sources.isEmpty {
             sources.append(ResultDiffSource(

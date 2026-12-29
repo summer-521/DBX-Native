@@ -13,6 +13,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     let result: QueryResultSet
     let pendingEdits: [CellCoordinate: String?]
     var pendingInserts: [[String?]] = []
+    var pendingDeletes: Set<Int> = []
+    var pendingExpressionCells: Set<CellCoordinate> = []
+    var rowHeight: CGFloat = 25
     let isEditable: Bool
     var editableColumnNames: Set<String>? = nil
     var singleClickToEdit: Bool = true
@@ -30,8 +33,19 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     @Binding var selectedRowIndex: Int?
     var onCellEdited: (Int, Int, String?) -> Void
     var onDeleteRows: ([Int]) -> Void
+    var onStageDeleteRows: (([Int]) -> Void)? = nil
+    var onRevertCellEdit: ((Int, Int) -> Void)? = nil
+    var onRevertRowEdits: ((Int) -> Void)? = nil
+    var onSetCellExpression: ((Int, Int, String) -> Void)? = nil
+    var onBatchSetColumnValue: (([Int], Int, String?) -> Void)? = nil
+    var onFillDownColumn: (([Int], Int) -> Void)? = nil
+    var onPasteTSV: ((Int, Int, String) -> Void)? = nil
+    var onUndoGridEdit: (() -> Void)? = nil
+    var onRedoGridEdit: (() -> Void)? = nil
+    var onQuickFilter: ((String, TableFilterOperator, String) -> Void)? = nil
     var onGenerateSQL: (GeneratedSQLKind, [Int]) -> Void
     var onSortColumn: ((String) -> Void)?
+    var onShiftSortColumn: ((String, Bool) -> Void)? = nil
     var onInspectCell: ((Int, Int, String, String, String?) -> Void)? = nil
     var onSelectionChanged: (([Int], Int?) -> Void)? = nil
     var onTogglePinColumn: ((String) -> Void)? = nil
@@ -54,7 +68,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             tv.usesAlternatingRowBackgroundColors = true
             tv.usesAutomaticRowHeights = false
             tv.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
-            tv.rowHeight = 24
+            tv.rowHeight = rowHeight
             tv.intercellSpacing = NSSize(width: 8, height: 2)
             tv.allowsColumnReordering = true
             tv.allowsColumnResizing = true
@@ -71,6 +85,20 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             tv.onCommandClickCell = { [weak coordinator = context.coordinator, weak tv] row, visualCol in
                 guard let tv else { return false }
                 return coordinator?.handleCommandClick(in: tv, row: row, visualCol: visualCol) ?? false
+            }
+            tv.onCopySelection = { [weak coordinator = context.coordinator, weak tv] in
+                guard let tv else { return }
+                coordinator?.copyCurrentSelectionAsTSV(in: tv)
+            }
+            tv.onPasteSelection = { [weak coordinator = context.coordinator, weak tv] in
+                guard let tv else { return }
+                coordinator?.pasteFromPasteboard(in: tv)
+            }
+            tv.onUndo = { [weak coordinator = context.coordinator] in
+                coordinator?.parent.onUndoGridEdit?()
+            }
+            tv.onRedo = { [weak coordinator = context.coordinator] in
+                coordinator?.parent.onRedoGridEdit?()
             }
             let menu = NSMenu()
             menu.delegate = context.coordinator
@@ -91,6 +119,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         context.coordinator.lastResultID = result.id
         context.coordinator.lastPendingEdits = pendingEdits
         context.coordinator.lastPendingInserts = pendingInserts
+        context.coordinator.lastPendingDeletes = pendingDeletes
+        context.coordinator.lastPendingExpressionCells = pendingExpressionCells
+        context.coordinator.lastRowHeight = rowHeight
         context.coordinator.lastSearchQuery = searchQuery
         context.coordinator.lastSearchCaseSensitive = searchCaseSensitive
         context.coordinator.lastActiveSearchMatch = activeSearchMatch
@@ -110,7 +141,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         let totalRows = result.rows.count + pendingInserts.count
         let resultChanged = coordinator.lastResultID != result.id
         let editsChanged = coordinator.lastPendingEdits != pendingEdits
+            || coordinator.lastPendingDeletes != pendingDeletes
+            || coordinator.lastPendingExpressionCells != pendingExpressionCells
         let insertsChanged = coordinator.lastPendingInserts != pendingInserts
+        let rowHeightChanged = abs(coordinator.lastRowHeight - rowHeight) > 0.5
         let columnLayoutChanged = coordinator.lastHiddenColumns != hiddenColumns
             || coordinator.lastPinnedColumns != pinnedColumns
         let searchChanged = coordinator.lastSearchQuery != searchQuery
@@ -118,6 +152,16 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             || coordinator.lastActiveSearchMatch != activeSearchMatch
             || coordinator.lastForeignKeyTargets != foreignKeyTargets
         let isEditingAny = tableView.editedRow != -1 || (pinnedTableView?.editedRow ?? -1) != -1
+
+        if rowHeightChanged {
+            coordinator.lastRowHeight = rowHeight
+            for tv in coordinator.activeTableViews {
+                tv.rowHeight = rowHeight
+            }
+            if !isEditingAny {
+                coordinator.reloadAllTables()
+            }
+        }
 
         if resultChanged || columnLayoutChanged {
             coordinator.clearCellUndoHistory(in: container.window)
@@ -132,6 +176,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             coordinator.lastResultID = result.id
             coordinator.lastPendingEdits = pendingEdits
             coordinator.lastPendingInserts = pendingInserts
+            coordinator.lastPendingDeletes = pendingDeletes
+            coordinator.lastPendingExpressionCells = pendingExpressionCells
             coordinator.lastSearchQuery = searchQuery
             coordinator.lastSearchCaseSensitive = searchCaseSensitive
             coordinator.lastActiveSearchMatch = activeSearchMatch
@@ -142,6 +188,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             let prevInsertCount = coordinator.lastPendingInserts.count
             coordinator.lastPendingInserts = pendingInserts
             coordinator.lastPendingEdits = pendingEdits
+            coordinator.lastPendingDeletes = pendingDeletes
+            coordinator.lastPendingExpressionCells = pendingExpressionCells
             coordinator.updateRowNumberColumnWidth(rowCount: totalRows)
             coordinator.reloadAllTables()
             if pendingInserts.count > prevInsertCount && totalRows > 0 {
@@ -154,11 +202,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             }
         } else if editsChanged && !isEditingAny {
+            let deletesChanged = coordinator.lastPendingDeletes != pendingDeletes
+            let exprChanged = coordinator.lastPendingExpressionCells != pendingExpressionCells
             let changedCoords = Set(coordinator.lastPendingEdits.keys).symmetricDifference(pendingEdits.keys)
                 .union(pendingEdits.keys.filter { coordinator.lastPendingEdits[$0] != pendingEdits[$0] })
             coordinator.lastPendingEdits = pendingEdits
+            coordinator.lastPendingDeletes = pendingDeletes
+            coordinator.lastPendingExpressionCells = pendingExpressionCells
 
-            if !changedCoords.isEmpty && changedCoords.count <= 20 {
+            if !deletesChanged && !exprChanged && !changedCoords.isEmpty && changedCoords.count <= 20 {
                 let rows = IndexSet(changedCoords.map(\.row))
                 for tv in coordinator.activeTableViews {
                     let cols = IndexSet(changedCoords.compactMap { coordinator.tableColumnIndex(forDataCol: $0.col, in: tv) })
@@ -361,6 +413,38 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     private final class SingleClickGridTableView: NSTableView {
         var onSingleClickCell: ((Int, Int) -> Void)?
         var onCommandClickCell: ((Int, Int) -> Bool)?
+        var onCopySelection: (() -> Void)?
+        var onPasteSelection: (() -> Void)?
+        var onUndo: (() -> Void)?
+        var onRedo: (() -> Void)?
+
+        @objc func copy(_ sender: Any?) {
+            onCopySelection?()
+        }
+
+        @objc func paste(_ sender: Any?) {
+            onPasteSelection?()
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if window?.firstResponder === self {
+                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if flags == .command && chars == "z" {
+                    onUndo?()
+                    return true
+                }
+                if flags == [.shift, .command] && chars == "z" {
+                    onRedo?()
+                    return true
+                }
+                if flags == .command && chars == "v" {
+                    onPasteSelection?()
+                    return true
+                }
+            }
+            return super.performKeyEquivalent(with: event)
+        }
 
         override func mouseDown(with event: NSEvent) {
             let point = convert(event.locationInWindow, from: nil)
@@ -667,7 +751,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         func applySelectionAppearance() {
             guard let tf = textField, !tf.isEditable else { return }
             if backgroundStyle == .emphasized {
-                if tf.drawsBackground {
+                if let bg = normalBackgroundColor {
+                    tf.drawsBackground = true
+                    tf.backgroundColor = bg.withAlphaComponent(max(bg.alphaComponent, 0.38))
+                } else if tf.drawsBackground {
                     tf.drawsBackground = false
                 }
                 tf.textColor = isPlaceholderText
@@ -715,6 +802,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }()
         private static let dirtyBgColor = NSColor.systemOrange.withAlphaComponent(0.16)
         private static let draftInsertBgColor = NSColor.systemGreen.withAlphaComponent(0.14)
+        private static let stagedDeleteBgColor = NSColor.systemRed.withAlphaComponent(0.16)
+        private static let expressionBgColor = NSColor.systemPurple.withAlphaComponent(0.14)
         private static let searchMatchBgColor = NSColor.systemYellow.withAlphaComponent(0.24)
         private static let activeSearchMatchBgColor = NSColor.systemOrange.withAlphaComponent(0.42)
         private static let internalCTIDColumn = "__dbx_ctid"
@@ -733,6 +822,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
         var lastPendingInserts: [[String?]] = []
+        var lastPendingDeletes: Set<Int> = []
+        var lastPendingExpressionCells: Set<CellCoordinate> = []
+        var lastRowHeight: CGFloat = 25
         var lastSearchQuery: String = ""
         var lastSearchCaseSensitive: Bool = false
         var lastActiveSearchMatch: CellCoordinate? = nil
@@ -848,19 +940,20 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
             }
 
-            let pinnedSet = Set(parent.pinnedColumns)
             var pinnedIndices: [Int] = []
+            var pinnedIndexSet = Set<Int>()
             for pinnedName in parent.pinnedColumns {
                 if pinnedName != Self.internalCTIDColumn,
                    !parent.hiddenColumns.contains(pinnedName),
-                   let idx = result.columns.firstIndex(of: pinnedName)
+                   let idx = result.columns.indices.first(where: { result.columns[$0] == pinnedName && !pinnedIndexSet.contains($0) })
                 {
                     pinnedIndices.append(idx)
+                    pinnedIndexSet.insert(idx)
                 }
             }
             var normalIndices: [Int] = []
             for (idx, name) in result.columns.enumerated() {
-                if name == Self.internalCTIDColumn || parent.hiddenColumns.contains(name) || pinnedSet.contains(name) {
+                if name == Self.internalCTIDColumn || parent.hiddenColumns.contains(name) || pinnedIndexSet.contains(idx) {
                     continue
                 }
                 normalIndices.append(idx)
@@ -1057,7 +1150,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             textField.colIndex = colIndex
 
             let coord = CellCoordinate(row: row, col: colIndex)
+            let isStagedDelete = !draft && parent.pendingDeletes.contains(row)
             let isDirty = !draft && !parent.pendingEdits.isEmpty && parent.pendingEdits.keys.contains(coord)
+            let isExpr = isDirty && parent.pendingExpressionCells.contains(coord)
             let displayValue: String?
             if draft {
                 displayValue = effectiveValue(row: row, col: colIndex)
@@ -1066,6 +1161,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             } else {
                 displayValue = colIndex < parent.result.rows[row].count ? parent.result.rows[row][colIndex] : nil
             }
+
+            let colName = parent.result.columns[colIndex]
+            let colType = effectiveColumnType(forDataCol: colIndex)
+            let lowerType = colType.lowercased()
+            let isNumericCol = lowerType.contains("int") || lowerType.contains("decimal")
+                || lowerType.contains("numeric") || lowerType.contains("float")
+                || lowerType.contains("double") || lowerType.contains("real")
+                || lowerType.contains("money") || lowerType.contains("number")
+            textField.alignment = (isNumericCol && !isExpr && displayValue != nil) ? .right : .left
 
             let searchQ = parent.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let isActiveMatch = !draft && !searchQ.isEmpty && parent.activeSearchMatch == coord
@@ -1076,10 +1180,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return text.range(of: searchQ, options: opts) != nil
             }()
 
-            if draft {
+            if isStagedDelete {
+                cell.normalBackgroundColor = Self.stagedDeleteBgColor
+            } else if draft {
                 cell.normalBackgroundColor = Self.draftInsertBgColor
             } else if isActiveMatch {
                 cell.normalBackgroundColor = Self.activeSearchMatchBgColor
+            } else if isExpr {
+                cell.normalBackgroundColor = Self.expressionBgColor
             } else if isDirty {
                 cell.normalBackgroundColor = Self.dirtyBgColor
             } else if isSearchMatch {
@@ -1090,32 +1198,52 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
             if let value = displayValue {
                 // 超长单元格仅渲染前 200 字符并折叠换行，避免 O(N) count 扫描和 CoreText 排版大段 JSON/文本拖慢滚动
+                let formattedStr: String
                 if let cutoff = value.index(value.startIndex, offsetBy: 200, limitedBy: value.endIndex), cutoff < value.endIndex {
-                    let prefix = String(value[..<cutoff]) + "…"
-                    textField.stringValue = prefix
+                    formattedStr = (String(value[..<cutoff]) + "…")
                         .replacingOccurrences(of: "\n", with: " ")
                         .replacingOccurrences(of: "\r", with: "")
                 } else if value.utf8.contains(10) || value.utf8.contains(13) {
-                    textField.stringValue = value
+                    formattedStr = value
                         .replacingOccurrences(of: "\n", with: " ")
                         .replacingOccurrences(of: "\r", with: "")
                 } else {
-                    textField.stringValue = value
+                    formattedStr = value
                 }
-                let colName = parent.result.columns[colIndex]
-                let colType = effectiveColumnType(forDataCol: colIndex)
-                let fkTarget = !draft ? parent.foreignKeyTargets[colName.lowercased()] : nil
+                let fkTarget = (!draft && !isStagedDelete) ? parent.foreignKeyTargets[colName.lowercased()] : nil
+                var rendered = isExpr ? "ƒ \(formattedStr)" : formattedStr
                 if fkTarget != nil {
-                    textField.stringValue += " ↗"
+                    rendered += " ↗"
                 }
 
-                textField.font = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
-                cell.normalTextColor = isDirty
-                    ? .systemOrange
-                    : (draft ? .systemGreen : (fkTarget != nil ? .linkColor : .labelColor))
+                let cellFont = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
+                textField.font = cellFont
+                let baseColor: NSColor = isStagedDelete
+                    ? .systemRed
+                    : (isExpr ? .systemPurple : (isDirty ? .systemOrange : (draft ? .systemGreen : (fkTarget != nil ? .linkColor : .labelColor))))
+                cell.normalTextColor = baseColor
                 cell.isPlaceholderText = false
 
+                if isStagedDelete {
+                    textField.attributedStringValue = NSAttributedString(
+                        string: rendered,
+                        attributes: [
+                            .font: cellFont,
+                            .foregroundColor: baseColor,
+                            .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                        ]
+                    )
+                } else {
+                    textField.stringValue = rendered
+                }
+
                 var tipParts: [String] = []
+                if isStagedDelete {
+                    tipParts.append("已标记待删除（点击底部「提交修改」时统一执行 DELETE）")
+                }
+                if isExpr {
+                    tipParts.append("SQL 表达式模式（提交时将原样写入 SQL，不加引号）")
+                }
                 if let fk = fkTarget {
                     tipParts.append("外键关联 → \(fk.referencedTable).\(fk.referencedColumn)\n按住 ⌘+点击 立即跳转筛选")
                 }
@@ -1126,9 +1254,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             } else {
                 textField.stringValue = draft ? "DEFAULT / NULL" : "NULL"
                 textField.font = Self.nullFont
-                cell.normalTextColor = .tertiaryLabelColor
+                cell.normalTextColor = isStagedDelete ? .systemRed.withAlphaComponent(0.7) : .tertiaryLabelColor
                 cell.isPlaceholderText = true
-                cell.toolTip = nil
+                cell.toolTip = isStagedDelete ? "已标记待删除" : nil
             }
             if cell !== activeAccessoryCell {
                 cell.setAccessoryVisible(false)
@@ -1270,7 +1398,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             return true
         }
 
-        private func beginEditing(row: Int, dataCol: Int) {
+        private func beginEditing(row: Int, dataCol: Int, isSingleClick: Bool = false) {
             guard isColumnEditable(dataCol),
                   row >= 0, dataCol >= 0,
                   row < totalRowCount,
@@ -1303,13 +1431,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return
             }
 
-            // 超长、多行、JSON 或二进制内容点击/双击直接打开智能详情编辑器
+            // 超长、多行、JSON 或二进制内容双击时打开智能详情编辑器（单击仅选中行，避免误弹大窗）
             if let val = currentVal,
                (val.count > 200 || val.contains("\n") || val.contains("\r")
-                   || SmartValueInspector.isBinaryColumnType(colType)),
-               let inspect = parent.onInspectCell
+                   || SmartValueInspector.isBinaryColumnType(colType))
             {
-                inspect(row, dataCol, colName, colType, val)
+                if !isSingleClick, let inspect = parent.onInspectCell {
+                    inspect(row, dataCol, colName, colType, val)
+                }
                 return
             }
             tf.wasNullBeforeEdit = (currentVal == nil)
@@ -1354,7 +1483,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                   visualCol >= 0, visualCol < sourceTable.tableColumns.count,
                   let dataCol = dataColIndex(for: sourceTable.tableColumns[visualCol])
             else { return }
-            beginEditing(row: row, dataCol: dataCol)
+            beginEditing(row: row, dataCol: dataCol, isSingleClick: true)
         }
 
         func handleCommandClick(in sourceTable: NSTableView, row: Int, visualCol: Int) -> Bool {
@@ -1384,12 +1513,29 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             beginEditing(row: clickedRow, dataCol: dataCol)
         }
 
+        private var isCancelingInlineEdit: Bool = false
+
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             guard let tf = control as? EditableGridTextField,
                   tf.rowIndex >= 0,
                   tf.colIndex >= 0
             else {
                 return false
+            }
+
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                isCancelingInlineEdit = true
+                let originalVal = effectiveValue(row: tf.rowIndex, col: tf.colIndex)
+                if let val = originalVal {
+                    tf.stringValue = val
+                    tf.font = Self.regularFont
+                } else {
+                    tf.stringValue = isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL"
+                    tf.font = Self.nullFont
+                }
+                dismissDatePickerPopover()
+                tf.window?.makeFirstResponder(tableView)
+                return true
             }
 
             let step: Int
@@ -1458,6 +1604,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             tf.isSelectable = false
 
             if isCommittingDatePicker {
+                return
+            }
+            if isCancelingInlineEdit {
+                isCancelingInlineEdit = false
+                if let cell = tf.superview as? FastGridCellView {
+                    cell.setAccessoryVisible(false)
+                    if activeAccessoryCell === cell {
+                        activeAccessoryCell = nil
+                    }
+                    cell.applySelectionAppearance()
+                }
                 return
             }
 
@@ -1763,6 +1920,113 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                     menu.addItem(dupItem)
                 }
 
+                if parent.isEditable, clickedRow >= 0, clickedRow < parent.result.rows.count {
+                    menu.addItem(.separator())
+
+                    let coord = CellCoordinate(row: clickedRow, col: dataCol)
+                    let cellIsDirty = parent.pendingEdits.keys.contains(coord)
+                    let rowHasEdits = parent.pendingEdits.keys.contains(where: { $0.row == clickedRow })
+                        || parent.pendingDeletes.contains(clickedRow)
+
+                    if cellIsDirty, parent.onRevertCellEdit != nil {
+                        let revCell = NSMenuItem(title: "还原此单元格修改", action: #selector(revertClickedCellEdit(_:)), keyEquivalent: "")
+                        revCell.target = self
+                        revCell.representedObject = coord
+                        menu.addItem(revCell)
+                    }
+                    if rowHasEdits, parent.onRevertRowEdits != nil {
+                        let revRow = NSMenuItem(title: "还原整行所有修改", action: #selector(revertClickedRowEdits(_:)), keyEquivalent: "")
+                        revRow.target = self
+                        revRow.representedObject = clickedRow
+                        menu.addItem(revRow)
+                    }
+
+                    if parent.onSetCellExpression != nil {
+                        let exprSubItem = NSMenuItem(title: "设为 SQL 表达式", action: nil, keyEquivalent: "")
+                        let exprMenu = NSMenu(title: "设为 SQL 表达式")
+                        for expr in ["NOW()", "CURRENT_TIMESTAMP", "DEFAULT", "UUID()"] {
+                            let item = NSMenuItem(title: expr, action: #selector(applyCellExpressionPreset(_:)), keyEquivalent: "")
+                            item.target = self
+                            item.representedObject = (coord, expr)
+                            exprMenu.addItem(item)
+                        }
+                        exprMenu.addItem(.separator())
+                        let customExpr = NSMenuItem(title: "自定义 SQL 表达式…", action: #selector(promptCustomCellExpression(_:)), keyEquivalent: "")
+                        customExpr.target = self
+                        customExpr.representedObject = coord
+                        exprMenu.addItem(customExpr)
+                        exprSubItem.submenu = exprMenu
+                        menu.addItem(exprSubItem)
+                    }
+
+                    if targetRows.count > 1, parent.onBatchSetColumnValue != nil || parent.onFillDownColumn != nil {
+                        let batchSubItem = NSMenuItem(title: "批量编辑选中 \(targetRows.count) 行此列", action: nil, keyEquivalent: "")
+                        let batchMenu = NSMenu(title: "批量编辑")
+                        if parent.onFillDownColumn != nil {
+                            let fillDown = NSMenuItem(title: "向下填充首行值", action: #selector(fillDownClickedColumn(_:)), keyEquivalent: "")
+                            fillDown.target = self
+                            fillDown.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
+                            batchMenu.addItem(fillDown)
+                        }
+                        if parent.onBatchSetColumnValue != nil {
+                            let setNull = NSMenuItem(title: "批量设为 NULL", action: #selector(batchSetColumnNull(_:)), keyEquivalent: "")
+                            setNull.target = self
+                            setNull.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
+                            batchMenu.addItem(setNull)
+
+                            let setVal = NSMenuItem(title: "批量设为指定值…", action: #selector(batchSetColumnCustomValue(_:)), keyEquivalent: "")
+                            setVal.target = self
+                            setVal.representedObject = ColumnInPayload(col: dataCol, rows: targetRows)
+                            batchMenu.addItem(setVal)
+                        }
+                        batchSubItem.submenu = batchMenu
+                        menu.addItem(batchSubItem)
+                    }
+
+                    if parent.onStageDeleteRows != nil {
+                        let allStaged = targetRows.allSatisfy { parent.pendingDeletes.contains($0) }
+                        let stageTitle = allStaged
+                            ? (targetRows.count > 1 ? "取消暂存删除 (\(targetRows.count) 行)" : "取消暂存删除")
+                            : (targetRows.count > 1 ? "标记暂存删除 (\(targetRows.count) 行)" : "标记暂存删除（随提交统一删除）")
+                        let stageDelItem = NSMenuItem(title: stageTitle, action: #selector(stageDeleteClickedRows(_:)), keyEquivalent: "")
+                        stageDelItem.target = self
+                        stageDelItem.representedObject = targetRows
+                        menu.addItem(stageDelItem)
+                    }
+                }
+
+                if dataCol >= 0, dataCol < parent.result.columns.count, parent.onQuickFilter != nil {
+                    let colName = parent.result.columns[dataCol]
+                    let cellVal = clickedRow >= 0 ? effectiveValue(row: clickedRow, col: dataCol) : nil
+                    menu.addItem(.separator())
+                    let filterSubItem = NSMenuItem(title: "按此列快速筛选", action: nil, keyEquivalent: "")
+                    let filterMenu = NSMenu(title: "快速筛选")
+                    if let val = cellVal {
+                        let shortVal = val.count > 24 ? String(val.prefix(24)) + "…" : val
+                        let eqItem = NSMenuItem(title: "\(colName) = '\(shortVal)'", action: #selector(applyQuickFilterAction(_:)), keyEquivalent: "")
+                        eqItem.target = self
+                        eqItem.representedObject = (colName, TableFilterOperator.equals, val)
+                        filterMenu.addItem(eqItem)
+
+                        let neqItem = NSMenuItem(title: "\(colName) != '\(shortVal)'", action: #selector(applyQuickFilterAction(_:)), keyEquivalent: "")
+                        neqItem.target = self
+                        neqItem.representedObject = (colName, TableFilterOperator.notEquals, val)
+                        filterMenu.addItem(neqItem)
+                    }
+                    let isNullItem = NSMenuItem(title: "\(colName) IS NULL", action: #selector(applyQuickFilterAction(_:)), keyEquivalent: "")
+                    isNullItem.target = self
+                    isNullItem.representedObject = (colName, TableFilterOperator.isNull, "")
+                    filterMenu.addItem(isNullItem)
+
+                    let isNotNullItem = NSMenuItem(title: "\(colName) IS NOT NULL", action: #selector(applyQuickFilterAction(_:)), keyEquivalent: "")
+                    isNotNullItem.target = self
+                    isNotNullItem.representedObject = (colName, TableFilterOperator.isNotNull, "")
+                    filterMenu.addItem(isNotNullItem)
+
+                    filterSubItem.submenu = filterMenu
+                    menu.addItem(filterSubItem)
+                }
+
                 let copyColName = NSMenuItem(title: "复制列名", action: #selector(copyClickedColumnName(_:)), keyEquivalent: "")
                 copyColName.target = self
                 copyColName.representedObject = dataCol
@@ -1971,6 +2235,108 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
+        func copyCurrentSelectionAsTSV(in sourceTable: NSTableView) {
+            let selected = sourceTable.selectedRowIndexes
+            let rowIndices = Array(selected).filter { $0 >= 0 && $0 < parent.result.rows.count }
+            guard !rowIndices.isEmpty else { return }
+            let visibleCols = visibleDataColumnIndices()
+            let lines: [String] = rowIndices.map { rowIdx in
+                visibleCols.map { colIdx in
+                    effectiveValue(row: rowIdx, col: colIdx) ?? "NULL"
+                }.joined(separator: "\t")
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
+        func pasteFromPasteboard(in sourceTable: NSTableView) {
+            guard parent.isEditable,
+                  let tsv = NSPasteboard.general.string(forType: .string),
+                  !tsv.isEmpty
+            else { return }
+            let startRow = sourceTable.selectedRow >= 0 ? sourceTable.selectedRow : 0
+            let clickedVisualCol = sourceTable.clickedColumn >= 0 ? sourceTable.clickedColumn : 0
+            let startCol: Int = {
+                if clickedVisualCol >= 0, clickedVisualCol < sourceTable.tableColumns.count {
+                    let colID = sourceTable.tableColumns[clickedVisualCol].identifier.rawValue
+                    if colID.hasPrefix("col_"), let idx = Int(colID.dropFirst(4)) {
+                        return idx
+                    }
+                }
+                return visibleDataColumnIndices().first ?? 0
+            }()
+            parent.onPasteTSV?(startRow, startCol, tsv)
+        }
+
+        @objc private func revertClickedCellEdit(_ sender: NSMenuItem) {
+            guard let coord = sender.representedObject as? CellCoordinate else { return }
+            parent.onRevertCellEdit?(coord.row, coord.col)
+        }
+
+        @objc private func revertClickedRowEdits(_ sender: NSMenuItem) {
+            guard let row = sender.representedObject as? Int else { return }
+            parent.onRevertRowEdits?(row)
+        }
+
+        @objc private func applyCellExpressionPreset(_ sender: NSMenuItem) {
+            guard let pair = sender.representedObject as? (CellCoordinate, String) else { return }
+            parent.onSetCellExpression?(pair.0.row, pair.0.col, pair.1)
+        }
+
+        @objc private func promptCustomCellExpression(_ sender: NSMenuItem) {
+            guard let coord = sender.representedObject as? CellCoordinate else { return }
+            let alert = NSAlert()
+            alert.messageText = "设置 SQL 表达式"
+            alert.informativeText = "输入将原样写入 UPDATE 语句的 SQL 表达式（不加引号），例如 NOW()、CURRENT_TIMESTAMP、UUID() 或 col + 1："
+            alert.addButton(withTitle: "确定")
+            alert.addButton(withTitle: "取消")
+            let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            tf.placeholderString = "NOW()"
+            tf.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            alert.accessoryView = tf
+            if alert.runModal() == .alertFirstButtonReturn {
+                let expr = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !expr.isEmpty {
+                    parent.onSetCellExpression?(coord.row, coord.col, expr)
+                }
+            }
+        }
+
+        @objc private func fillDownClickedColumn(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ColumnInPayload else { return }
+            parent.onFillDownColumn?(payload.rows, payload.col)
+        }
+
+        @objc private func batchSetColumnNull(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ColumnInPayload else { return }
+            parent.onBatchSetColumnValue?(payload.rows, payload.col, nil)
+        }
+
+        @objc private func batchSetColumnCustomValue(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? ColumnInPayload else { return }
+            let alert = NSAlert()
+            alert.messageText = "批量设置列值（共 \(payload.rows.count) 行）"
+            alert.informativeText = "输入要批量写入的字面量值："
+            alert.addButton(withTitle: "应用到暂存区")
+            alert.addButton(withTitle: "取消")
+            let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            tf.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            alert.accessoryView = tf
+            if alert.runModal() == .alertFirstButtonReturn {
+                parent.onBatchSetColumnValue?(payload.rows, payload.col, tf.stringValue)
+            }
+        }
+
+        @objc private func stageDeleteClickedRows(_ sender: NSMenuItem) {
+            guard let rowIndices = sender.representedObject as? [Int], !rowIndices.isEmpty else { return }
+            parent.onStageDeleteRows?(rowIndices)
+        }
+
+        @objc private func applyQuickFilterAction(_ sender: NSMenuItem) {
+            guard let payload = sender.representedObject as? (String, TableFilterOperator, String) else { return }
+            parent.onQuickFilter?(payload.0, payload.1, payload.2)
         }
 
         @objc private func copySelectedRowsTSV(_ sender: NSMenuItem) {

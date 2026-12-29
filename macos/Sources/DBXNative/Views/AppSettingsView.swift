@@ -4,9 +4,12 @@ import SwiftUI
 struct AppSettingsView: View {
     @Bindable var appState: AppState
     @Bindable private var updater = AppUpdater.shared
+    @State private var editingSnippetID: UUID? = nil
     @State private var newTrigger: String = ""
     @State private var newTitle: String = ""
     @State private var newBody: String = ""
+    @State private var knownHosts: [SSHKnownHostEntry] = []
+    @State private var knownHostsError: String? = nil
 
     var body: some View {
         TabView {
@@ -20,6 +23,11 @@ struct AppSettingsView: View {
                     Label("SQL 代码片段", systemImage: "curlybraces.square")
                 }
 
+            sshKnownHostsTab
+                .tabItem {
+                    Label("SSH 指纹", systemImage: "key.viewfinder")
+                }
+
             backupTab
                 .tabItem {
                     Label("连接备份", systemImage: "externaldrive.badge.timemachine")
@@ -30,7 +38,98 @@ struct AppSettingsView: View {
                     Label("关于", systemImage: "info.circle")
                 }
         }
-        .frame(width: 580, height: 540)
+        .frame(width: 620, height: 590)
+    }
+
+    private var sshKnownHostsTab: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已信任的 SSH 主机指纹 (known_hosts)")
+                        .font(.headline)
+                    Text("仅管理 DBX Native 独立信任的主机指纹，不会修改系统 ~/.ssh/known_hosts。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    reloadKnownHosts()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(14)
+
+            Divider()
+
+            if let err = knownHostsError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(12)
+            }
+
+            if knownHosts.isEmpty {
+                ContentUnavailableView(
+                    "暂无已信任的 SSH 指纹",
+                    systemImage: "key.viewfinder",
+                    description: Text("首次通过 SSH 跳板机连接并点击「信任」后，主机指纹会记录在此处。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(knownHosts) { entry in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(entry.hostPattern)
+                                        .font(.system(.callout, design: .monospaced).weight(.semibold))
+                                    Text(entry.keyType)
+                                        .font(.caption2.monospaced())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.quaternary, in: Capsule())
+                                }
+                                Text(entry.fingerprint)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                do {
+                                    try appState.backend.removeSSHKnownHost(lineNumber: entry.lineNumber)
+                                    reloadKnownHosts()
+                                } catch {
+                                    knownHostsError = "删除失败：\(error.localizedDescription)"
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("移除此主机指纹")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            reloadKnownHosts()
+        }
+    }
+
+    private func reloadKnownHosts() {
+        knownHostsError = nil
+        do {
+            knownHosts = try appState.backend.listSSHKnownHosts()
+        } catch {
+            knownHostsError = "读取 known_hosts 失败：\(error.localizedDescription)"
+        }
     }
 
     private var generalTab: some View {
@@ -58,6 +157,7 @@ struct AppSettingsView: View {
                         .labelsHidden()
                     }
                 }
+                Toggle("自动换行 (Word Wrap)", isOn: $appState.preferences.editorWordWrap)
                 Toggle("启用实时 SQL 自动补全联想", isOn: $appState.preferences.autoCompletionEnabled)
                 Toggle(isOn: $appState.preferences.autoClosePairs) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -100,7 +200,21 @@ struct AppSettingsView: View {
                 }
             }
 
-            Section("数据浏览") {
+            Section("查询执行与数据浏览") {
+                Picker("单次查询最大返回行数", selection: $appState.preferences.maxQueryRows) {
+                    Text("1,000 行").tag(1_000)
+                    Text("5,000 行").tag(5_000)
+                    Text("10,000 行（默认）").tag(10_000)
+                    Text("50,000 行").tag(50_000)
+                    Text("100,000 行").tag(100_000)
+                }
+                Picker("查询超时时间", selection: $appState.preferences.queryTimeoutSeconds) {
+                    Text("30 秒").tag(30)
+                    Text("60 秒（默认）").tag(60)
+                    Text("120 秒").tag(120)
+                    Text("300 秒").tag(300)
+                    Text("不限制").tag(0)
+                }
                 Picker("打开表默认分页条数", selection: $appState.preferences.defaultPageSize) {
                     Text("100 条 / 页").tag(100)
                     Text("500 条 / 页").tag(500)
@@ -110,6 +224,12 @@ struct AppSettingsView: View {
                 Picker("单元格编辑触发方式", selection: $appState.preferences.gridSingleClickToEdit) {
                     Text("单击编辑").tag(true)
                     Text("双击编辑").tag(false)
+                }
+                .pickerStyle(.segmented)
+                Picker("数据网格行高密度", selection: $appState.preferences.gridDensity) {
+                    ForEach(GridDensity.allCases) { density in
+                        Text(density.title).tag(density)
+                    }
                 }
                 .pickerStyle(.segmented)
             }
@@ -144,7 +264,25 @@ struct AppSettingsView: View {
 
                         Spacer()
 
+                        Button {
+                            editingSnippetID = snippet.id
+                            newTrigger = snippet.trigger
+                            newTitle = snippet.title
+                            newBody = snippet.body
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("编辑此代码片段")
+
                         Button(role: .destructive) {
+                            if editingSnippetID == snippet.id {
+                                editingSnippetID = nil
+                                newTrigger = ""
+                                newTitle = ""
+                                newBody = ""
+                            }
                             appState.deleteSQLSnippet(snippet.id)
                         } label: {
                             Image(systemName: "trash")
@@ -158,23 +296,48 @@ struct AppSettingsView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("新增自定义片段")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(editingSnippetID == nil ? "新增自定义片段" : "编辑代码片段")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("支持 ${1:占位符} Tab 跳转与 $0 光标锚点，输入触发词后按 Tab 展开")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 HStack(spacing: 8) {
                     TextField("触发词（如 top10）", text: $newTrigger)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 130)
+                        .frame(width: 140)
                     TextField("说明标题", text: $newTitle)
                         .textFieldStyle(.roundedBorder)
                 }
-                HStack(spacing: 8) {
-                    TextField("SQL 模板内容（例如 SELECT * FROM ... LIMIT 10;）", text: $newBody)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                    Button("添加") {
-                        appState.addSQLSnippet(trigger: newTrigger, title: newTitle, body: newBody)
+                TextEditor(text: $newBody)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .frame(height: 82)
+                    .padding(4)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1))
+
+                HStack {
+                    Spacer()
+                    if editingSnippetID != nil {
+                        Button("取消编辑") {
+                            editingSnippetID = nil
+                            newTrigger = ""
+                            newTitle = ""
+                            newBody = ""
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button(editingSnippetID == nil ? "添加片段" : "保存修改") {
+                        if let id = editingSnippetID {
+                            appState.updateSQLSnippet(id: id, trigger: newTrigger, title: newTitle, body: newBody)
+                            editingSnippetID = nil
+                        } else {
+                            appState.addSQLSnippet(trigger: newTrigger, title: newTitle, body: newBody)
+                        }
                         newTrigger = ""
                         newTitle = ""
                         newBody = ""

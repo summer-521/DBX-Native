@@ -9,11 +9,42 @@ import SwiftUI
 final class SQLEditorController {
     weak var textView: NSTextView?
 
-    // Selection state mirrored to SwiftUI toolbar
+    // Selection & cursor state mirrored to SwiftUI toolbar/status bar
     var selectedText: String = ""
+    var cursorLine: Int = 1
+    var cursorColumn: Int = 1
+    var selectionLength: Int = 0
     var hasSelection: Bool {
         !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    // Dialect & editor display preferences
+    var isPostgreSQL: Bool = false
+    var wordWrapEnabled: Bool = true
+
+    // Dialect-aware statement extraction hook (backed by Rust dbx-sql-core)
+    var statementAtCursorResolver: ((String, Int) -> String)? = nil
+
+    // Diagnostics & error jump state
+    var diagnostics: [SQLDiagnostic] = []
+    var activeErrorHighlightRange: NSRange? = nil
+    var bracketHighlightRanges: [NSRange] = []
+
+    // Go to Line bar (⌘L)
+    var isGoToLineVisible: Bool = false
+    var goToLineInput: String = ""
+    var goToLineFocusToken: Int = 0
+
+    // Per-tab editor state & UndoManager isolation (M2-02)
+    struct EditorTabSnapshot {
+        var selectedRange: NSRange
+        var scrollOrigin: NSPoint
+    }
+    private var tabSnapshots: [UUID: EditorTabSnapshot] = [:]
+    private var tabUndoManagers: [UUID: UndoManager] = [:]
+
+    // Active snippet tabstop ranges (M2-06)
+    private var pendingTabstops: [NSRange] = []
 
     // Inline Find & Replace state
     var isFindBarVisible: Bool = false
@@ -30,17 +61,223 @@ final class SQLEditorController {
 
     private static let allMatchHighlightColor = NSColor.systemYellow.withAlphaComponent(0.32)
     private static let activeMatchHighlightColor = NSColor.systemOrange.withAlphaComponent(0.55)
+    private static let currentLineHighlightColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.08)
+    private static let errorHighlightColor = NSColor.systemRed.withAlphaComponent(0.18)
+    private static let bracketHighlightColor = NSColor.systemBlue.withAlphaComponent(0.24)
+
+    func undoManager(for tabID: UUID) -> UndoManager {
+        if let existing = tabUndoManagers[tabID] {
+            return existing
+        }
+        let manager = UndoManager()
+        tabUndoManagers[tabID] = manager
+        return manager
+    }
+
+    func saveTabState(for tabID: UUID, from textView: NSTextView) {
+        let origin = textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        tabSnapshots[tabID] = EditorTabSnapshot(selectedRange: textView.selectedRange(), scrollOrigin: origin)
+    }
+
+    func restoreTabState(for tabID: UUID, into textView: NSTextView) {
+        let nsLen = (textView.string as NSString).length
+        if let snap = tabSnapshots[tabID] {
+            let loc = min(snap.selectedRange.location, nsLen)
+            let len = min(snap.selectedRange.length, max(0, nsLen - loc))
+            textView.setSelectedRange(NSRange(location: loc, length: len))
+            if let clipView = textView.enclosingScrollView?.contentView {
+                clipView.scroll(to: snap.scrollOrigin)
+                textView.enclosingScrollView?.reflectScrolledClipView(clipView)
+            }
+        } else {
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            textView.scrollToBeginningOfDocument(nil)
+        }
+        pendingTabstops.removeAll()
+        activeErrorHighlightRange = nil
+        updateSelection(from: textView)
+    }
+
+    func removeTabState(for tabID: UUID) {
+        tabSnapshots.removeValue(forKey: tabID)
+        tabUndoManagers.removeValue(forKey: tabID)
+    }
 
     func updateSelection(from textView: NSTextView) {
         let range = textView.selectedRange()
         let nsText = textView.string as NSString
+        let safeLoc = min(max(0, range.location), nsText.length)
         if range.length > 0 && NSMaxRange(range) <= nsText.length {
             let sel = nsText.substring(with: range)
             if selectedText != sel {
                 selectedText = sel
             }
-        } else if !selectedText.isEmpty {
-            selectedText = ""
+            if selectionLength != range.length {
+                selectionLength = range.length
+            }
+        } else {
+            if !selectedText.isEmpty { selectedText = "" }
+            if selectionLength != 0 { selectionLength = 0 }
+        }
+
+        // Compute 1-based Ln / Col efficiently
+        var line = 1
+        var lastNewline = -1
+        if safeLoc > 0 {
+            var i = 0
+            while i < safeLoc {
+                if nsText.character(at: i) == 10 {
+                    line += 1
+                    lastNewline = i
+                }
+                i += 1
+            }
+        }
+        let col = safeLoc - lastNewline
+        if cursorLine != line { cursorLine = line }
+        if cursorColumn != col { cursorColumn = col }
+        reapplyAllOverlays()
+    }
+
+    func setDiagnostics(_ newDiagnostics: [SQLDiagnostic]) {
+        guard diagnostics != newDiagnostics else { return }
+        diagnostics = newDiagnostics
+        reapplyAllOverlays()
+    }
+
+    func setBracketHighlightRanges(_ ranges: [NSRange]) {
+        guard bracketHighlightRanges != ranges else { return }
+        bracketHighlightRanges = ranges
+        reapplyAllOverlays()
+    }
+
+    func clearErrorHighlight() {
+        guard activeErrorHighlightRange != nil else { return }
+        activeErrorHighlightRange = nil
+        reapplyAllOverlays()
+    }
+
+    func openGoToLine() {
+        isGoToLineVisible = true
+        goToLineInput = "\(cursorLine)"
+        goToLineFocusToken &+= 1
+    }
+
+    func closeGoToLine() {
+        isGoToLineVisible = false
+        focusEditor()
+    }
+
+    func jumpToLine(_ targetLine: Int, column targetColumn: Int = 1, highlightError: Bool = false) {
+        guard let tv = textView else { return }
+        let nsText = tv.string as NSString
+        let len = nsText.length
+        let clampedLine = max(1, targetLine)
+        var currentLine = 1
+        var lineStart = 0
+        while currentLine < clampedLine && lineStart < len {
+            if nsText.character(at: lineStart) == 10 {
+                currentLine += 1
+            }
+            lineStart += 1
+        }
+        let lineRange = nsText.lineRange(for: NSRange(location: min(lineStart, len), length: 0))
+        let colOffset = max(0, targetColumn - 1)
+        let targetLoc = min(NSMaxRange(lineRange), lineRange.location + colOffset)
+        let safeLoc = min(targetLoc, len)
+        tv.setSelectedRange(NSRange(location: safeLoc, length: 0))
+        tv.scrollRangeToVisible(lineRange)
+        if highlightError {
+            activeErrorHighlightRange = lineRange
+        }
+        updateSelection(from: tv)
+        focusEditor()
+    }
+
+    func jumpToErrorLocation(_ location: SQLErrorLocation) {
+        if let line = location.line {
+            jumpToLine(line, column: location.column ?? 1, highlightError: true)
+            return
+        }
+        if let offset = location.offset, let tv = textView {
+            let nsText = tv.string as NSString
+            let safeLoc = min(max(0, offset), nsText.length)
+            let lineRange = nsText.lineRange(for: NSRange(location: safeLoc, length: 0))
+            tv.setSelectedRange(NSRange(location: safeLoc, length: 0))
+            tv.scrollRangeToVisible(lineRange)
+            activeErrorHighlightRange = lineRange
+            updateSelection(from: tv)
+            focusEditor()
+        }
+    }
+
+    func utf16Range(for diagnostic: SQLDiagnostic, in nsText: NSString) -> NSRange? {
+        let len = nsText.length
+        guard len > 0 else { return nil }
+        func offsetFor(line targetLine: Int, col targetCol: Int) -> Int {
+            var line = 1
+            var i = 0
+            while line < targetLine && i < len {
+                if nsText.character(at: i) == 10 { line += 1 }
+                i += 1
+            }
+            return min(len, i + max(0, targetCol - 1))
+        }
+        let start = offsetFor(line: max(1, diagnostic.startLine), col: max(1, diagnostic.startColumn))
+        let rawEnd = offsetFor(line: max(1, diagnostic.endLine), col: max(1, diagnostic.endColumn))
+        let end = max(min(len, start + 1), rawEnd)
+        guard start < len else { return NSRange(location: max(0, len - 1), length: 1) }
+        return NSRange(location: start, length: max(1, min(len - start, end - start)))
+    }
+
+    /// Unified overlay pass: current-line highlight, Find matches, error highlight, bracket matching,
+    /// and diagnostic underlines — never clobbers one layer when updating another.
+    func reapplyAllOverlays() {
+        guard let tv = textView, let layoutManager = tv.layoutManager else { return }
+        let nsText = tv.string as NSString
+        let nsLen = nsText.length
+        let fullRange = NSRange(location: 0, length: nsLen)
+        guard fullRange.length > 0 else { return }
+
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+        layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: fullRange)
+        layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: fullRange)
+
+        // 1. Subtle current line highlight (only when no multi-char selection)
+        let sel = tv.selectedRange()
+        if sel.length == 0 && sel.location <= nsLen {
+            let lineRange = nsText.lineRange(for: NSRange(location: sel.location, length: 0))
+            if lineRange.length > 0 && NSMaxRange(lineRange) <= nsLen {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: Self.currentLineHighlightColor, forCharacterRange: lineRange)
+            }
+        }
+
+        // 2. Active error highlight
+        if let errRange = activeErrorHighlightRange, NSMaxRange(errRange) <= nsLen, errRange.length > 0 {
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: Self.errorHighlightColor, forCharacterRange: errRange)
+        }
+
+        // 3. Find matches
+        if isFindBarVisible {
+            for (idx, range) in matchRanges.enumerated() where NSMaxRange(range) <= nsLen && range.length > 0 {
+                let color = (idx == currentMatchIndex) ? Self.activeMatchHighlightColor : Self.allMatchHighlightColor
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+            }
+        }
+
+        // 4. Bracket matching
+        for range in bracketHighlightRanges where NSMaxRange(range) <= nsLen && range.length > 0 {
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: Self.bracketHighlightColor, forCharacterRange: range)
+        }
+
+        // 5. Real-time diagnostic underlines
+        for diag in diagnostics {
+            if let range = utf16Range(for: diag, in: nsText), NSMaxRange(range) <= nsLen, range.length > 0 {
+                let color: NSColor = diag.isError ? .systemRed : .systemOrange
+                let style = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.thick.rawValue
+                layoutManager.addTemporaryAttribute(.underlineStyle, value: style, forCharacterRange: range)
+                layoutManager.addTemporaryAttribute(.underlineColor, value: color, forCharacterRange: range)
+            }
         }
     }
 
@@ -78,14 +315,10 @@ final class SQLEditorController {
     }
 
     func clearFindHighlights() {
-        guard let tv = textView, let layoutManager = tv.layoutManager else { return }
-        let fullRange = NSRange(location: 0, length: (tv.string as NSString).length)
-        if fullRange.length > 0 {
-            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
-        }
         matchRanges = []
         currentMatchIndex = -1
         regexError = false
+        reapplyAllOverlays()
     }
 
     func recomputeMatches(selectNearest: Bool) {
@@ -95,10 +328,6 @@ final class SQLEditorController {
         let text = tv.string
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
-
-        if let layoutManager = tv.layoutManager, fullRange.length > 0 {
-            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
-        }
 
         guard !findQuery.isEmpty, fullRange.length > 0 else {
             matchRanges = []
@@ -254,17 +483,8 @@ final class SQLEditorController {
     }
 
     private func applyFindHighlights(scrollToActive: Bool) {
-        guard let tv = textView, let layoutManager = tv.layoutManager else { return }
-        let nsLen = (tv.string as NSString).length
-        let fullRange = NSRange(location: 0, length: nsLen)
-        if fullRange.length > 0 {
-            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
-        }
-        for (idx, range) in matchRanges.enumerated() where NSMaxRange(range) <= nsLen {
-            let color = (idx == currentMatchIndex) ? Self.activeMatchHighlightColor : Self.allMatchHighlightColor
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
-        }
-        if scrollToActive, currentMatchIndex >= 0, currentMatchIndex < matchRanges.count {
+        reapplyAllOverlays()
+        if scrollToActive, let tv = textView, currentMatchIndex >= 0, currentMatchIndex < matchRanges.count {
             tv.scrollRangeToVisible(matchRanges[currentMatchIndex])
         }
     }
@@ -291,6 +511,13 @@ final class SQLEditorController {
 
         let nsText = sql as NSString
         let cursor = min(tv.selectedRange().location, nsText.length)
+
+        if let resolver = statementAtCursorResolver {
+            let resolved = resolver(sql, cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !resolved.isEmpty {
+                return resolved
+            }
+        }
 
         // Split statement UTF-16 ranges by top-level semicolons
         var statementRanges: [NSRange] = []
@@ -431,13 +658,14 @@ final class SQLEditorController {
         return trimmedAll
     }
 
-    func formatSelectionOrAll(isPostgreSQL: Bool = false) {
+    func formatSelectionOrAll(isPostgreSQL overridePG: Bool? = nil) {
         guard let tv = textView else { return }
+        let usePG = overridePG ?? isPostgreSQL
         let nsText = tv.string as NSString
         let sel = tv.selectedRange()
         if sel.length > 0 && NSMaxRange(sel) <= nsText.length {
             let raw = nsText.substring(with: sel)
-            let formatted = SQLFormatter.format(raw, isPostgreSQL: isPostgreSQL)
+            let formatted = SQLFormatter.format(raw, isPostgreSQL: usePG)
             if tv.shouldChangeText(in: sel, replacementString: formatted) {
                 tv.replaceCharacters(in: sel, with: formatted)
                 tv.didChangeText()
@@ -446,7 +674,7 @@ final class SQLEditorController {
         } else {
             let full = NSRange(location: 0, length: nsText.length)
             guard full.length > 0 else { return }
-            let formatted = SQLFormatter.format(tv.string, isPostgreSQL: isPostgreSQL)
+            let formatted = SQLFormatter.format(tv.string, isPostgreSQL: usePG)
             if tv.shouldChangeText(in: full, replacementString: formatted) {
                 tv.replaceCharacters(in: full, with: formatted)
                 tv.didChangeText()
@@ -500,16 +728,140 @@ final class SQLEditorController {
         }
     }
 
-    func insertSnippet(_ snippetBody: String) {
-        guard let tv = textView else { return }
-        let range = tv.selectedRange()
-        if tv.shouldChangeText(in: range, replacementString: snippetBody) {
-            tv.replaceCharacters(in: range, with: snippetBody)
+    /// Block indent (`Tab`) / outdent (`Shift+Tab`) using 2 spaces.
+    @discardableResult
+    func indentSelection(outdent: Bool) -> Bool {
+        guard let tv = textView else { return false }
+        let nsText = tv.string as NSString
+        let sel = tv.selectedRange()
+
+        // Single-line cursor without selection: Tab inserts 2 spaces (unless outdenting)
+        if !outdent && sel.length == 0 {
+            if tv.shouldChangeText(in: sel, replacementString: "  ") {
+                tv.replaceCharacters(in: sel, with: "  ")
+                tv.didChangeText()
+                tv.setSelectedRange(NSRange(location: sel.location + 2, length: 0))
+            }
+            return true
+        }
+
+        let lineRange = nsText.lineRange(for: sel)
+        let block = nsText.substring(with: lineRange)
+        let hasTrailingNewline = block.hasSuffix("\n")
+        var lines = block.components(separatedBy: "\n")
+        if hasTrailingNewline { lines.removeLast() }
+
+        let transformed = lines.map { line -> String in
+            if outdent {
+                if line.hasPrefix("  ") {
+                    return String(line.dropFirst(2))
+                } else if line.hasPrefix("\t") || line.hasPrefix(" ") {
+                    return String(line.dropFirst(1))
+                }
+                return line
+            } else {
+                return line.isEmpty ? line : "  " + line
+            }
+        }
+
+        let result = transformed.joined(separator: "\n") + (hasTrailingNewline ? "\n" : "")
+        if tv.shouldChangeText(in: lineRange, replacementString: result) {
+            tv.replaceCharacters(in: lineRange, with: result)
             tv.didChangeText()
-            let newCursor = range.location + (snippetBody as NSString).length
-            tv.setSelectedRange(NSRange(location: newCursor, length: 0))
+            if sel.length > 0 {
+                tv.setSelectedRange(NSRange(location: lineRange.location, length: (result as NSString).length))
+            } else {
+                let delta = (result as NSString).length - lineRange.length
+                let newLoc = max(lineRange.location, sel.location + delta)
+                tv.setSelectedRange(NSRange(location: min(newLoc, (tv.string as NSString).length), length: 0))
+            }
+        }
+        return true
+    }
+
+    /// Inserts a SQL snippet with `$0` cursor anchor and `${1:placeholder}` tabstop support.
+    func insertSnippet(_ snippetBody: String, inRange overrideRange: NSRange? = nil) {
+        guard let tv = textView else { return }
+        let range = overrideRange ?? tv.selectedRange()
+        let parsed = Self.parseSnippetTabstops(snippetBody)
+        if tv.shouldChangeText(in: range, replacementString: parsed.text) {
+            tv.replaceCharacters(in: range, with: parsed.text)
+            tv.didChangeText()
+
+            let shiftedStops = parsed.stops.map {
+                NSRange(location: range.location + $0.location, length: $0.length)
+            }
+            if let first = shiftedStops.first {
+                pendingTabstops = Array(shiftedStops.dropFirst())
+                tv.setSelectedRange(first)
+                tv.scrollRangeToVisible(first)
+            } else {
+                pendingTabstops = []
+                let newCursor = range.location + (parsed.text as NSString).length
+                tv.setSelectedRange(NSRange(location: newCursor, length: 0))
+            }
             tv.window?.makeFirstResponder(tv)
         }
+    }
+
+    /// Jumps to the next active snippet tabstop when pressing Tab.
+    func advanceTabstopIfAvailable() -> Bool {
+        guard let tv = textView, !pendingTabstops.isEmpty else { return false }
+        let nsLen = (tv.string as NSString).length
+        while !pendingTabstops.isEmpty {
+            let next = pendingTabstops.removeFirst()
+            if NSMaxRange(next) <= nsLen {
+                tv.setSelectedRange(next)
+                tv.scrollRangeToVisible(next)
+                return true
+            }
+        }
+        return false
+    }
+
+    func clearTabstops() {
+        pendingTabstops.removeAll()
+    }
+
+    private static func parseSnippetTabstops(_ raw: String) -> (text: String, stops: [NSRange]) {
+        // Matches ${1:placeholder}, ${1}, $1, $0
+        guard let regex = try? NSRegularExpression(pattern: #"\$\{(\d+)(?::([^}]*))?\}|\$(\d+)"#) else {
+            return (raw, [])
+        }
+        let ns = raw as NSString
+        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (raw, []) }
+
+        var output = ""
+        var rawStops: [(order: Int, range: NSRange)] = []
+        var cursor = 0
+
+        for m in matches {
+            if m.range.location > cursor {
+                output += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            }
+            let outOffset = (output as NSString).length
+            let orderStr: String
+            let placeholder: String
+            if m.range(at: 1).location != NSNotFound {
+                orderStr = ns.substring(with: m.range(at: 1))
+                placeholder = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+            } else {
+                orderStr = ns.substring(with: m.range(at: 3))
+                placeholder = ""
+            }
+            let order = Int(orderStr) ?? 0
+            output += placeholder
+            let stopRange = NSRange(location: outOffset, length: (placeholder as NSString).length)
+            rawStops.append((order: order == 0 ? Int.max : order, range: stopRange))
+            cursor = NSMaxRange(m.range)
+        }
+        if cursor < ns.length {
+            output += ns.substring(from: cursor)
+        }
+
+        let sortedStops = rawStops.sorted { $0.order < $1.order }.map(\.range)
+        return (output, sortedStops)
     }
 
     func transformCase(uppercase: Bool) {
@@ -716,5 +1068,74 @@ struct SQLFindReplaceBar: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+// MARK: - Inline Go to Line Bar (⌘L)
+
+struct SQLGoToLineBar: View {
+    @Bindable var controller: SQLEditorController
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.right.to.line")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("跳转到行:列")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            TextField("行号 或 行:列（如 42 或 42:10）", text: $controller.goToLineInput)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(width: 190)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1))
+                .focused($isFocused)
+                .onSubmit {
+                    submitGoToLine()
+                }
+            Button("跳转") {
+                submitGoToLine()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Spacer()
+
+            Button {
+                controller.closeGoToLine()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+        .onChange(of: controller.goToLineFocusToken) { _, _ in
+            isFocused = true
+        }
+        .onAppear {
+            isFocused = true
+        }
+    }
+
+    private func submitGoToLine() {
+        let parts = controller.goToLineInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":")
+        guard let lineStr = parts.first, let line = Int(lineStr), line >= 1 else {
+            controller.closeGoToLine()
+            return
+        }
+        let col = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
+        controller.isGoToLineVisible = false
+        controller.jumpToLine(line, column: max(1, col), highlightError: false)
     }
 }

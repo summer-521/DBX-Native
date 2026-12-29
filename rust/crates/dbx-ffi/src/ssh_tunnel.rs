@@ -17,8 +17,17 @@ pub struct SshForwardConfig {
     pub ssh_password: Option<String>,
     pub private_key_path: Option<String>,
     pub passphrase: Option<String>,
+    pub proxy_jump: Option<String>,
     pub target_host: String,
     pub target_port: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct KnownHostEntry {
+    pub line_number: u32,
+    pub host_pattern: String,
+    pub key_type: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +138,61 @@ pub(crate) fn trust_host_key_at(
     Ok(())
 }
 
+pub fn list_known_hosts() -> Result<Vec<KnownHostEntry>, String> {
+    let path = default_known_hosts_path();
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取 SSH known_hosts 失败：{e}")),
+    };
+    let mut entries = Vec::new();
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(host_pattern) = parts.next() else { continue };
+        let Some(key_type) = parts.next() else { continue };
+        let Some(key_b64) = parts.next() else { continue };
+        let openssh_str = format!("{key_type} {key_b64}");
+        let fingerprint = PublicKey::from_openssh(&openssh_str)
+            .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
+            .unwrap_or_else(|_| key_b64.chars().take(24).collect());
+        entries.push(KnownHostEntry {
+            line_number: (idx + 1) as u32,
+            host_pattern: host_pattern.to_string(),
+            key_type: key_type.to_string(),
+            fingerprint,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn remove_known_host(line_number: u32) -> Result<(), String> {
+    if line_number == 0 {
+        return Err("无效的行号".to_string());
+    }
+    let path = default_known_hosts_path();
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取 SSH known_hosts 失败：{e}")),
+    };
+    let target_idx = (line_number - 1) as usize;
+    let remaining: Vec<&str> = contents
+        .lines()
+        .enumerate()
+        .filter(|(idx, _)| *idx != target_idx)
+        .map(|(_, line)| line)
+        .collect();
+    let mut out = remaining.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    std::fs::write(&path, out).map_err(|e| format!("更新 SSH known_hosts 失败：{e}"))
+}
+
 struct VerifyingSshHandler {
     host: String,
     port: u16,
@@ -227,55 +291,142 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn connect_ssh_session(
-    cfg: &SshForwardConfig,
-) -> Result<Handle<VerifyingSshHandler>, SshTunnelError> {
-    let config = Arc::new(Config {
-        inactivity_timeout: Some(Duration::from_secs(300)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        ..Default::default()
-    });
+struct SshSessionChain {
+    leaf: Handle<VerifyingSshHandler>,
+    _parents: Vec<Handle<VerifyingSshHandler>>,
+}
 
-    let rejection = Arc::new(Mutex::new(None));
-    let handler = VerifyingSshHandler {
+#[derive(Debug, Clone)]
+struct SshHop {
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key_path: Option<String>,
+    passphrase: Option<String>,
+}
+
+fn parse_jump_spec(spec: &str, default_user: &str) -> Option<(String, u16, String)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (user_part, host_port) = match trimmed.rsplit_once('@') {
+        Some((u, hp)) if !u.trim().is_empty() => (u.trim().to_string(), hp.trim()),
+        _ => (default_user.to_string(), trimmed),
+    };
+    if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            let host = host_port[1..end].to_string();
+            let rest = &host_port[end + 1..];
+            let port = rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(22);
+            return Some((host, port, user_part));
+        }
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Some((h.trim().to_string(), port, user_part));
+        }
+    }
+    Some((host_port.to_string(), 22, user_part))
+}
+
+fn resolve_ssh_hops(cfg: &SshForwardConfig) -> Vec<SshHop> {
+    // 1. If user explicitly provided proxy_jump (e.g. "user@bastion:2222,jump2"), build explicit hop chain
+    if let Some(raw_jump) = cfg.proxy_jump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut hops = Vec::new();
+        for piece in raw_jump.split(',') {
+            if let Some((host, port, user)) = parse_jump_spec(piece, &cfg.ssh_username) {
+                hops.push(SshHop {
+                    host,
+                    port,
+                    username: user,
+                    password: cfg.ssh_password.clone(),
+                    private_key_path: cfg.private_key_path.clone(),
+                    passphrase: cfg.passphrase.clone(),
+                });
+            }
+        }
+        hops.push(SshHop {
+            host: cfg.ssh_host.clone(),
+            port: cfg.ssh_port,
+            username: cfg.ssh_username.clone(),
+            password: cfg.ssh_password.clone(),
+            private_key_path: cfg.private_key_path.clone(),
+            passphrase: cfg.passphrase.clone(),
+        });
+        return hops;
+    }
+
+    // 2. Otherwise consult ~/.ssh/config via dbx-driver-support::ssh_config::resolve_ssh_tunnel_chain
+    if let Ok(synthetic) = serde_json::from_value::<dbx_types::models::connection::SshTunnelConfig>(serde_json::json!({
+        "id": format!("ffi::{}", cfg.ssh_host),
+        "name": cfg.ssh_host,
+        "enabled": true,
+        "host": cfg.ssh_host,
+        "port": cfg.ssh_port,
+        "user": cfg.ssh_username,
+        "password": cfg.ssh_password.clone().unwrap_or_default(),
+        "key_path": cfg.private_key_path.clone().unwrap_or_default(),
+        "key_passphrase": cfg.passphrase.clone().unwrap_or_default(),
+    })) {
+        let resolved = dbx_driver_support::ssh_config::resolve_ssh_tunnel_chain(&synthetic);
+        if resolved.len() > 1 {
+            return resolved
+                .into_iter()
+                .map(|item| SshHop {
+                    host: item.host,
+                    port: item.port,
+                    username: if item.user.is_empty() {
+                        cfg.ssh_username.clone()
+                    } else {
+                        item.user
+                    },
+                    password: if item.password.is_empty() {
+                        cfg.ssh_password.clone()
+                    } else {
+                        Some(item.password)
+                    },
+                    private_key_path: if item.key_path.is_empty() {
+                        cfg.private_key_path.clone()
+                    } else {
+                        Some(item.key_path)
+                    },
+                    passphrase: if item.key_passphrase.is_empty() {
+                        cfg.passphrase.clone()
+                    } else {
+                        Some(item.key_passphrase)
+                    },
+                })
+                .collect();
+        }
+    }
+
+    vec![SshHop {
         host: cfg.ssh_host.clone(),
         port: cfg.ssh_port,
-        verifier: Arc::new(HostKeyVerifier::new(default_known_hosts_path())),
-        rejection: Arc::clone(&rejection),
-    };
+        username: cfg.ssh_username.clone(),
+        password: cfg.ssh_password.clone(),
+        private_key_path: cfg.private_key_path.clone(),
+        passphrase: cfg.passphrase.clone(),
+    }]
+}
 
-    let connect_result = tokio::time::timeout(
-        Duration::from_secs(12),
-        client::connect(config, (cfg.ssh_host.as_str(), cfg.ssh_port), handler),
-    )
-    .await;
-
-    let mut session = match connect_result {
-        Ok(Ok(session)) => session,
-        Ok(Err(e)) => {
-            if let Ok(mut guard) = rejection.lock() {
-                if let Some(err) = guard.take() {
-                    return Err(err);
-                }
-            }
-            return Err(SshTunnelError::Connection(format!("SSH 握手失败：{e}")));
-        }
-        Err(_) => {
-            return Err(SshTunnelError::Connection(format!(
-                "SSH 连接超时（{}:{}）",
-                cfg.ssh_host, cfg.ssh_port
-            )));
-        }
-    };
-
+async fn authenticate_ssh_hop(
+    session: &mut Handle<VerifyingSshHandler>,
+    hop: &SshHop,
+) -> Result<(), SshTunnelError> {
     let mut authenticated = false;
     let mut key_file_error: Option<SshTunnelError> = None;
 
-    if let Some(key_path) = cfg.private_key_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(key_path) = hop.private_key_path.as_deref().filter(|s| !s.trim().is_empty()) {
         let expanded = expand_tilde(key_path.trim());
         match tokio::fs::read_to_string(&expanded).await {
             Ok(key_pem) => {
-                let passphrase_owned = cfg
+                let passphrase_owned = hop
                     .passphrase
                     .as_deref()
                     .filter(|s| !s.is_empty())
@@ -295,7 +446,7 @@ async fn connect_ssh_session(
                             .flatten();
                         let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash);
                         let auth_res = session
-                            .authenticate_publickey(&cfg.ssh_username, key_with_alg)
+                            .authenticate_publickey(&hop.username, key_with_alg)
                             .await
                             .map_err(|e| SshTunnelError::Connection(format!("SSH 公钥认证失败：{e}")))?;
                         authenticated = auth_res.success();
@@ -320,21 +471,45 @@ async fn connect_ssh_session(
     }
 
     if !authenticated {
-        if try_authenticate_ssh_agent(&mut session, &cfg.ssh_username).await {
+        if try_authenticate_ssh_agent(session, &hop.username).await {
             authenticated = true;
             key_file_error = None;
         }
     }
 
     if !authenticated {
-        if let Some(password) = cfg.ssh_password.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(password) = hop.password.as_deref().filter(|s| !s.is_empty()) {
             let auth_res = session
-                .authenticate_password(&cfg.ssh_username, password)
+                .authenticate_password(&hop.username, password)
                 .await
                 .map_err(|e| SshTunnelError::Connection(format!("SSH 密码认证失败：{e}")))?;
             authenticated = auth_res.success();
             if authenticated {
                 key_file_error = None;
+            } else {
+                // Fallback to keyboard-interactive (common on PAM / enterprise bastion hosts)
+                if let Ok(mut kbi) = session
+                    .authenticate_keyboard_interactive_start(&hop.username, None)
+                    .await
+                {
+                    for _ in 0..4 {
+                        match kbi {
+                            client::KeyboardInteractiveAuthResponse::Success => {
+                                authenticated = true;
+                                key_file_error = None;
+                                break;
+                            }
+                            client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                                let responses = vec![password.to_string(); prompts.len()];
+                                match session.authenticate_keyboard_interactive_respond(responses).await {
+                                    Ok(next) => kbi = next,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -348,12 +523,100 @@ async fn connect_ssh_session(
         if let Some(err) = key_file_error {
             return Err(err);
         }
-        return Err(SshTunnelError::Connection(
-            "SSH 认证失败：请检查用户名、密码、私钥或 SSH Agent 配置。".to_string(),
-        ));
+        return Err(SshTunnelError::Connection(format!(
+            "SSH 认证失败（{}:{}）：请检查用户名、密码、私钥或 SSH Agent 配置。",
+            hop.host, hop.port
+        )));
     }
 
-    Ok(session)
+    Ok(())
+}
+
+async fn connect_ssh_session(
+    cfg: &SshForwardConfig,
+) -> Result<SshSessionChain, SshTunnelError> {
+    let hops = resolve_ssh_hops(cfg);
+    let mut parents: Vec<Handle<VerifyingSshHandler>> = Vec::new();
+    let mut current: Option<Handle<VerifyingSshHandler>> = None;
+
+    for hop in hops {
+        let config = Arc::new(Config {
+            inactivity_timeout: Some(Duration::from_secs(300)),
+            keepalive_interval: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let rejection = Arc::new(Mutex::new(None));
+        let handler = VerifyingSshHandler {
+            host: hop.host.clone(),
+            port: hop.port,
+            verifier: Arc::new(HostKeyVerifier::new(default_known_hosts_path())),
+            rejection: Arc::clone(&rejection),
+        };
+
+        let connect_result = if let Some(prev) = current.take() {
+            let channel = tokio::time::timeout(
+                Duration::from_secs(12),
+                prev.channel_open_direct_tcpip(hop.host.clone(), hop.port as u32, "127.0.0.1", 0),
+            )
+            .await
+            .map_err(|_| {
+                SshTunnelError::Connection(format!(
+                    "SSH ProxyJump 转发至 {}:{} 超时",
+                    hop.host, hop.port
+                ))
+            })?
+            .map_err(|e| {
+                SshTunnelError::Connection(format!(
+                    "SSH ProxyJump 无法打开至 {}:{} 的通道：{e}",
+                    hop.host, hop.port
+                ))
+            })?;
+            parents.push(prev);
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                client::connect_stream(config, channel.into_stream(), handler),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                client::connect(config, (hop.host.as_str(), hop.port), handler),
+            )
+            .await
+        };
+
+        let mut session = match connect_result {
+            Ok(Ok(session)) => session,
+            Ok(Err(e)) => {
+                if let Ok(mut guard) = rejection.lock() {
+                    if let Some(err) = guard.take() {
+                        return Err(err);
+                    }
+                }
+                return Err(SshTunnelError::Connection(format!(
+                    "SSH 握手失败（{}:{}）：{e}",
+                    hop.host, hop.port
+                )));
+            }
+            Err(_) => {
+                return Err(SshTunnelError::Connection(format!(
+                    "SSH 连接超时（{}:{}）",
+                    hop.host, hop.port
+                )));
+            }
+        };
+
+        authenticate_ssh_hop(&mut session, &hop).await?;
+        current = Some(session);
+    }
+
+    let leaf = current.ok_or_else(|| {
+        SshTunnelError::Connection("SSH 跳转链为空，无法建立会话".to_string())
+    })?;
+    Ok(SshSessionChain {
+        leaf,
+        _parents: parents,
+    })
 }
 
 #[cfg(unix)]
@@ -450,13 +713,13 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                             TransportError,
                         }
 
-                        let open_channel = |sess: Arc<client::Handle<VerifyingSshHandler>>,
+                        let open_channel = |sess: Arc<SshSessionChain>,
                                             host: String,
                                             port: u16,
                                             peer: std::net::SocketAddr| async move {
                             match tokio::time::timeout(
                                 Duration::from_secs(10),
-                                sess.channel_open_direct_tcpip(
+                                sess.leaf.channel_open_direct_tcpip(
                                     host,
                                     port as u32,
                                     peer.ip().to_string(),
@@ -466,10 +729,10 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
                             .await
                             {
                                 Ok(Ok(ch)) => ChannelOpenOutcome::Opened(ch),
-                                Ok(Err(russh::Error::ChannelOpenFailure(_))) | Err(_) => {
+                                Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
                                     ChannelOpenOutcome::RefusedByTarget
                                 }
-                                Ok(Err(_)) => ChannelOpenOutcome::TransportError,
+                                Ok(Err(_)) | Err(_) => ChannelOpenOutcome::TransportError,
                             }
                         };
 
@@ -556,7 +819,7 @@ pub async fn start_local_tunnel(cfg: SshForwardConfig) -> Result<ActiveSshTunnel
         let last_session = Arc::clone(&*session_slot.read().await);
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            last_session.disconnect(russh::Disconnect::ByApplication, "tunnel closed", ""),
+            last_session.leaf.disconnect(russh::Disconnect::ByApplication, "tunnel closed", ""),
         )
         .await;
     });

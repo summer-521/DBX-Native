@@ -252,6 +252,9 @@ extension AppState {
             "PFCOUNT", "GEOPOS", "GEODIST", "GEOHASH", "GEOSEARCH",
             "BITCOUNT", "GETBIT", "BITPOS",
             "JSON.GET", "JSON.MGET", "JSON.TYPE", "JSON.STRLEN", "JSON.ARRLEN", "JSON.OBJKEYS", "JSON.OBJLEN",
+            "HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME",
+            "EVAL_RO", "EVALSHA_RO",
+            "FT.SEARCH", "FT.INFO", "FT._LIST", "FT.EXPLAIN", "FT.PROFILE", "FT.AGGREGATE",
             "SELECT"
         ]
         if singleReadCommands.contains(cmd) {
@@ -274,6 +277,8 @@ extension AppState {
             return ["STREAM", "GROUPS", "CONSUMERS"].contains(sub)
         case "CLUSTER":
             return ["INFO", "NODES", "SLOTS", "SHARDS", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT", "MYID", "MYSHARDID"].contains(sub)
+        case "PUBSUB":
+            return ["CHANNELS", "NUMSUB", "NUMPAT", "SHARDCHANNELS", "SHARDNUMSUB"].contains(sub)
         case "ACL":
             if ["LIST", "WHOAMI", "USERS", "GETUSER", "CAT"].contains(sub) { return true }
             if sub == "LOG" { return tokens.count < 3 || tokens[2] != "RESET" }
@@ -360,22 +365,34 @@ extension AppState {
         let valueToSave = redisValueText
         let ttlVal = Int64(redisTTLInput.trimmingCharacters(in: .whitespaces))
         let effectiveTTL: Int64? = (ttlVal ?? -1) > 0 ? ttlVal : nil
+        let isJSONType = detail.redisType.lowercased() == "rejson-rl" || detail.redisType.lowercased() == "json"
 
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
 
         do {
-            try await backend.setRedisString(
-                connectionId: id,
-                dbIndex: dbIndex,
-                key: item.key,
-                keyRawBase64: item.keyRawBase64,
-                value: valueToSave,
-                ttl: effectiveTTL
-            )
+            if isJSONType {
+                try await backend.redisJsonSet(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    key: item.key,
+                    keyRawBase64: item.keyRawBase64,
+                    value: valueToSave,
+                    ttl: effectiveTTL
+                )
+            } else {
+                try await backend.setRedisString(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    key: item.key,
+                    keyRawBase64: item.keyRawBase64,
+                    value: valueToSave,
+                    ttl: effectiveTTL
+                )
+            }
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
-            statusMessage = "已保存键 \(item.key)"
+            statusMessage = isJSONType ? "已通过 JSON.SET 保存键 \(item.key)" : "已保存键 \(item.key)"
             await selectRedisKey(item)
         } catch {
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -519,21 +536,46 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         let itemByID = Dictionary(redisKeys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var deleted = 0
-        do {
-            for keyID in keyIDs {
-                let targetKey = itemByID[keyID]?.key ?? keyID
-                let targetRaw = itemByID[keyID]?.keyRawBase64
-                try await backend.deleteRedisKey(
-                    connectionId: id,
-                    dbIndex: dbIndex,
-                    key: targetKey,
-                    keyRawBase64: targetRaw
-                )
-                deleted += 1
+        let rawKeys: [String] = keyIDs.map { keyID in
+            if let b64 = itemByID[keyID]?.keyRawBase64, !b64.isEmpty {
+                return b64
             }
+            let rawStr = itemByID[keyID]?.key ?? keyID
+            return Data(rawStr.utf8).base64EncodedString()
+        }
+        do {
+            let deleted = try await backend.redisDeleteKeys(
+                connectionId: id,
+                dbIndex: dbIndex,
+                keysRawBase64: rawKeys
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
-            statusMessage = "已删除 \(deleted) 个键"
+            statusMessage = "已通过 Pipeline 删除 \(deleted) 个键"
+            await loadRedisKeys(reset: true)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func deleteRedisKeysByPattern(_ pattern: String) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        do {
+            let deleted = try await backend.redisDeleteKeysByPattern(
+                connectionId: id,
+                dbIndex: dbIndex,
+                pattern: trimmed
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已按模式 \(trimmed) 服务端删除 \(deleted) 个键"
             await loadRedisKeys(reset: true)
         } catch {
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -542,6 +584,14 @@ extension AppState {
     }
 
     func batchUpdateRedisTTL(keys keyIDs: [String], ttl: Int64) async {
+        await batchSetRedisExpiry(keys: keyIDs, mode: ttl < 0 ? "persist" : "ttl", value: ttl)
+    }
+
+    func batchUpdateRedisExpireAt(keys keyIDs: [String], expireAt: Int64) async {
+        await batchSetRedisExpiry(keys: keyIDs, mode: "expire_at", value: expireAt)
+    }
+
+    private func batchSetRedisExpiry(keys keyIDs: [String], mode: String, value: Int64) async {
         guard let id = selectedProfileID, let targetDB = selectedDatabase, !keyIDs.isEmpty else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         let dbIndex = currentRedisDBIndex
@@ -550,22 +600,30 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         let itemByID = Dictionary(redisKeys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var updated = 0
-        do {
-            for keyID in keyIDs {
-                let targetKey = itemByID[keyID]?.key ?? keyID
-                let targetRaw = itemByID[keyID]?.keyRawBase64
-                try await backend.setRedisTTL(
-                    connectionId: id,
-                    dbIndex: dbIndex,
-                    key: targetKey,
-                    keyRawBase64: targetRaw,
-                    ttl: ttl
-                )
-                updated += 1
+        let rawKeys: [String] = keyIDs.map { keyID in
+            if let b64 = itemByID[keyID]?.keyRawBase64, !b64.isEmpty {
+                return b64
             }
+            let rawStr = itemByID[keyID]?.key ?? keyID
+            return Data(rawStr.utf8).base64EncodedString()
+        }
+        do {
+            let res = try await backend.redisSetKeysExpiry(
+                connectionId: id,
+                dbIndex: dbIndex,
+                keysRawBase64: rawKeys,
+                mode: mode,
+                value: value
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
-            statusMessage = "已批量更新 \(updated) 个键的 TTL（\(ttl < 0 ? "永不过期" : "\(ttl) 秒")）"
+            let desc: String = {
+                switch mode {
+                case "persist": return "永不过期"
+                case "expire_at": return "指定时间过期"
+                default: return "\(value) 秒"
+                }
+            }()
+            statusMessage = "已通过 Pipeline 更新 \(res.applied) 个键的 TTL（\(desc)）"
             await loadRedisKeys(reset: true)
         } catch {
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
@@ -676,7 +734,7 @@ extension AppState {
         }
     }
 
-    func pushRedisListItem(value: String) async {
+    func pushRedisListItem(value: String, pushLeft: Bool = false) async {
         guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
         guard !blockIfRedisReadOnly(id) else { return }
         let dbIndex = currentRedisDBIndex
@@ -684,10 +742,450 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
         do {
-            try await backend.redisListPush(connectionId: id, dbIndex: dbIndex, key: item.key, keyRawBase64: item.keyRawBase64, value: value, ttl: nil)
+            try await backend.redisListPushWithSide(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                value: value,
+                ttl: nil,
+                pushLeft: pushLeft
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
-            statusMessage = "已追加 List 元素"
+            statusMessage = pushLeft ? "已从左侧推入 List 元素 (LPUSH)" : "已从右侧追加 List 元素 (RPUSH)"
             await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func updateRedisHashField(oldField: String, newField: String, value: String) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            try await backend.redisHashFieldUpdate(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                oldField: oldField,
+                newField: newField,
+                value: value
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已原子更新 Hash 字段 \(newField)"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func setRedisHashFieldTTL(field: String, ttl: Int64) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            try await backend.redisSetHashFieldTTL(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                field: field,
+                ttl: ttl
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = ttl < 0 ? "已移除字段 \(field) 过期时间" : "已设置字段 \(field) TTL = \(ttl)s"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func updateRedisZSetMember(originalMember: String, expectedScore: String, member: String, score: String) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            try await backend.redisZSetUpdate(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                originalMember: originalMember,
+                expectedScore: expectedScore,
+                member: member,
+                score: score
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已原子更新 ZSet 成员 \(member)"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func addRedisStreamEntry(entryID: String, fieldsJSON: String) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            try await backend.redisStreamAddFields(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                entryId: entryID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "*" : entryID,
+                fieldsJson: fieldsJSON,
+                ttl: nil
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已向 Stream \(item.key) 写入新消息"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func deleteRedisStreamEntries(_ entryIDs: [String]) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey, !entryIDs.isEmpty else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let deleted = try await backend.redisStreamDel(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                entryIds: entryIDs
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已从 Stream 删除 \(deleted) 条消息 (XDEL)"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func trimRedisStream(maxLen: UInt64, approximate: Bool = true) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let trimmed = try await backend.redisStreamTrim(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: item.key,
+                keyRawBase64: item.keyRawBase64,
+                maxLen: maxLen,
+                approximate: approximate
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已裁剪 Stream，共移除 \(trimmed) 条旧消息 (XTRIM)"
+            await selectRedisKey(item)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func loadMoreRedisCollection(filterQuery: String? = nil, sortDirection: String? = nil, reset: Bool = false) async {
+        guard let id = selectedProfileID,
+              let targetDB = selectedDatabase,
+              let detail = redisValueDetail,
+              let item = selectedRedisKey
+        else { return }
+        let cursor: UInt64 = reset ? 0 : (detail.nextCursor ?? 0)
+        if !reset && detail.nextCursor == nil { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let page = try await backend.redisLoadMoreCollection(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64,
+                keyType: detail.redisType.lowercased(),
+                cursor: cursor,
+                count: 200,
+                filterQuery: filterQuery?.isEmpty == true ? nil : filterQuery,
+                sortDirection: sortDirection
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB, selectedRedisKey?.id == item.id else { return }
+            let mergedEntries = reset ? page.entries : (detail.entries + page.entries)
+            let isTrunc = page.nextCursor != nil
+            redisValueDetail = RedisValueDetail(
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64,
+                redisType: detail.redisType,
+                ttl: detail.ttl,
+                valueText: detail.valueText,
+                entries: mergedEntries,
+                isBinary: detail.isBinary,
+                rawBase64: detail.rawBase64,
+                truncated: isTrunc,
+                totalBytes: detail.totalBytes,
+                totalCount: detail.totalCount,
+                nextCursor: page.nextCursor,
+                streamNextCursor: detail.streamNextCursor
+            )
+            statusMessage = "已加载 \(mergedEntries.count) 条集合成员"
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func loadMoreRedisStream(newestFirst: Bool = false, reset: Bool = false) async {
+        guard let id = selectedProfileID,
+              let targetDB = selectedDatabase,
+              let detail = redisValueDetail,
+              let item = selectedRedisKey
+        else { return }
+        let cursor = reset ? nil : detail.streamNextCursor
+        if !reset && cursor == nil { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let page = try await backend.redisGetStreamPage(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64,
+                cursor: cursor,
+                newestFirst: newestFirst
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB, selectedRedisKey?.id == item.id else { return }
+            let merged = reset ? page.entries : (detail.entries + page.entries)
+            redisValueDetail = RedisValueDetail(
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64,
+                redisType: detail.redisType,
+                ttl: detail.ttl,
+                valueText: detail.valueText,
+                entries: merged,
+                isBinary: detail.isBinary,
+                rawBase64: detail.rawBase64,
+                truncated: page.nextCursor != nil,
+                totalBytes: detail.totalBytes,
+                totalCount: detail.totalCount,
+                nextCursor: detail.nextCursor,
+                streamNextCursor: page.nextCursor
+            )
+            statusMessage = "已加载 \(merged.count) 条 Stream 消息"
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func loadFullRedisRawValue() async {
+        guard let id = selectedProfileID,
+              let targetDB = selectedDatabase,
+              let detail = redisValueDetail,
+              let item = selectedRedisKey
+        else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let raw = try await backend.redisGetRawValue(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB, selectedRedisKey?.id == item.id else { return }
+            redisValueDetail = RedisValueDetail(
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64,
+                redisType: detail.redisType,
+                ttl: detail.ttl,
+                valueText: raw.textLossy,
+                entries: detail.entries,
+                isBinary: raw.isBinary,
+                rawBase64: raw.rawBase64,
+                truncated: false,
+                totalBytes: raw.byteLen,
+                totalCount: detail.totalCount,
+                nextCursor: detail.nextCursor,
+                streamNextCursor: detail.streamNextCursor
+            )
+            redisValueText = raw.textLossy
+            statusMessage = "已加载完整值（\(ByteCountFormatter.string(fromByteCount: Int64(clamping: raw.byteLen), countStyle: .binary))）"
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func downloadCurrentRedisRawValue() async {
+        guard let id = selectedProfileID, let detail = redisValueDetail else { return }
+        let panel = NSSavePanel()
+        let safeName = detail.key.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        panel.nameFieldStringValue = "\(safeName).bin"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let raw = try await backend.redisGetRawValue(
+                connectionId: id,
+                dbIndex: dbIndex,
+                key: detail.key,
+                keyRawBase64: detail.keyRawBase64
+            )
+            guard let data = Data(base64Encoded: raw.rawBase64) else {
+                errorMessage = "解码原始字节失败"
+                return
+            }
+            try data.write(to: url, options: .atomic)
+            statusMessage = "已下载完整原始值至 \(url.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .binary))）"
+        } catch {
+            errorMessage = formatError(error)
+        }
+    }
+
+    func searchRedisKeysByValue(valueQuery: String, reset: Bool = true) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        let trimmed = valueQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            await loadRedisKeys(reset: true)
+            return
+        }
+        let dbIndex = currentRedisDBIndex
+        let cursor: UInt64 = reset ? 0 : redisNextCursor
+        let pattern = redisPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "*" : redisPattern
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let page = try await backend.redisScanValuesPage(
+                connectionId: id,
+                dbIndex: dbIndex,
+                cursor: cursor,
+                pattern: pattern,
+                valueQuery: trimmed,
+                includeKeyMatches: false,
+                count: 200
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            if reset {
+                redisKeys = page.keys
+            } else {
+                let existing = Set(redisKeys.map(\.id))
+                redisKeys.append(contentsOf: page.keys.filter { !existing.contains($0.id) })
+            }
+            redisNextCursor = page.nextCursor
+            redisKeyListRevision &+= 1
+            statusMessage = "按值搜索「\(trimmed)」命中 \(redisKeys.count) 个键\(page.nextCursor == 0 ? "（扫描完毕）" : "（可继续加载）")"
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func moveCurrentRedisKey(toDB targetDBIndex: Int) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let dbIndex = currentRedisDBIndex
+        let escapedKey = item.key.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            _ = try await backend.executeRedisCommand(
+                connectionId: id,
+                dbIndex: dbIndex,
+                command: "MOVE \"\(escapedKey)\" \(targetDBIndex)"
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已将键 \(item.key) 移动至 db\(targetDBIndex)"
+            selectedRedisKey = nil
+            redisValueDetail = nil
+            await loadRedisKeys(reset: true)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func copyCurrentRedisKey(to newKey: String, replace: Bool = false) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase, let item = selectedRedisKey else { return }
+        guard !blockIfRedisReadOnly(id) else { return }
+        let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let dbIndex = currentRedisDBIndex
+        let escSrc = item.key.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let escDst = trimmed.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        do {
+            let cmd = replace ? "COPY \"\(escSrc)\" \"\(escDst)\" REPLACE" : "COPY \"\(escSrc)\" \"\(escDst)\""
+            _ = try await backend.executeRedisCommand(connectionId: id, dbIndex: dbIndex, command: cmd)
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已复制键 \(item.key) → \(trimmed)"
+            await loadRedisKeys(reset: true)
+        } catch {
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            errorMessage = formatError(error)
+        }
+    }
+
+    func batchRenameRedisPrefix(oldPrefix: String, newPrefix: String, keys: [RedisKeyItem]) async {
+        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        guard !blockIfRedisReadOnly(id), !oldPrefix.isEmpty, oldPrefix != newPrefix else { return }
+        let dbIndex = currentRedisDBIndex
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+        var renamed = 0
+        do {
+            for item in keys where item.key.hasPrefix(oldPrefix) {
+                let targetKey = newPrefix + item.key.dropFirst(oldPrefix.count)
+                try await backend.renameRedisKey(
+                    connectionId: id,
+                    dbIndex: dbIndex,
+                    oldKey: item.key,
+                    oldKeyRawBase64: item.keyRawBase64,
+                    newKey: targetKey
+                )
+                renamed += 1
+            }
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            statusMessage = "已批量重命名 \(renamed) 个键（\(oldPrefix) → \(newPrefix)）"
+            await loadRedisKeys(reset: true)
         } catch {
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             errorMessage = formatError(error)
@@ -877,18 +1375,31 @@ extension AppState {
                     key: item.key,
                     keyRawBase64: item.keyRawBase64
                 )
-                if detail.truncated { truncatedCount += 1 }
+                var isTrunc = detail.truncated
+                var stringValue = detail.valueText
+                if detail.redisType.lowercased() == "string" && detail.truncated {
+                    if let fullRaw = try? await backend.redisGetRawValue(
+                        connectionId: id,
+                        dbIndex: dbIndex,
+                        key: item.key,
+                        keyRawBase64: item.keyRawBase64
+                    ) {
+                        stringValue = fullRaw.textLossy
+                        isTrunc = false
+                    }
+                }
+                if isTrunc { truncatedCount += 1 }
                 if detail.isBinary { binaryCount += 1 }
                 var record: [String: Any] = [
                     "key": detail.key,
                     "type": detail.redisType,
                     "ttl": detail.ttl,
                 ]
-                if detail.truncated { record["truncated"] = true }
+                if isTrunc { record["truncated"] = true }
                 if detail.isBinary { record["isBinary"] = true }
                 switch detail.redisType.lowercased() {
                 case "string":
-                    record["value"] = detail.valueText
+                    record["value"] = stringValue
                 case "hash":
                     var dict: [String: String] = [:]
                     for e in detail.entries {

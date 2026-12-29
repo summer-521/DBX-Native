@@ -30,6 +30,8 @@ protocol DBXBackend: Sendable {
     func executeSQL(connectionId: String, sql: String, database: String?, schema: String?, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet
     func cancelQuery(queryId: String) async
     func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws
+    func listSSHKnownHosts() throws -> [SSHKnownHostEntry]
+    func removeSSHKnownHost(lineNumber: UInt32) throws
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64
     func beginTransactionSession(connectionId: String, sessionId: String, database: String?, schema: String?) async throws
     func executeSQLInSession(sessionId: String, sql: String, queryId: String?, maxRows: UInt32?) async throws -> QueryResultSet
@@ -39,6 +41,13 @@ protocol DBXBackend: Sendable {
     func splitSQLStatements(engine: DatabaseEngine, sql: String) -> [String]
     func isWriteSQL(engine: DatabaseEngine, sql: String) -> Bool
     func checkSQLRisk(engine: DatabaseEngine, sql: String) -> String?
+    func analyzeSQLDiagnostics(engine: DatabaseEngine, sql: String) -> [SQLDiagnostic]
+    func parseSQLErrorLocation(message: String, sql: String) -> SQLErrorLocation
+    func buildDMLPreviewSQL(engine: DatabaseEngine, sql: String, columns: [String]?) throws -> DMLPreviewResult
+    func analyzeQueryEditability(sql: String) -> QueryEditabilityInfo
+    func findSQLStatementAtCursor(engine: DatabaseEngine, sql: String, utf16Offset: Int) -> String
+    func decodeSQLFileBytes(bytes: Data, encoding: String) throws -> String
+    func isReadOnlySQL(engine: DatabaseEngine, sql: String) -> Bool
 
     func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage
     func getRedisValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisValueDetail
@@ -61,6 +70,30 @@ protocol DBXBackend: Sendable {
     func redisPubSubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws
     func redisPubSubPoll(sessionId: String) async -> [RedisPubSubMessage]
     func redisPubSubUnsubscribe(sessionId: String) async
+
+    // M4 Redis Advanced Operations
+    func redisJsonSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws
+    func redisListPushWithSide(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?, pushLeft: Bool) async throws
+    func redisHashFieldUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, oldField: String, newField: String, value: String) async throws
+    func redisSetHashFieldTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, ttl: Int64) async throws
+    func redisZSetUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, originalMember: String, expectedScore: String, member: String, score: String) async throws
+    func redisStreamAddFields(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, fieldsJson: String, ttl: Int64?) async throws
+    func redisStreamDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryIds: [String]) async throws -> UInt64
+    func redisStreamTrim(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, maxLen: UInt64, approximate: Bool) async throws -> UInt64
+    func redisGetStreamPage(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, cursor: String?, newestFirst: Bool) async throws -> RedisStreamPage
+    func redisGetStreamGroups(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> [RedisStreamGroupInfo]
+    func redisGetStreamConsumers(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String) async throws -> [RedisStreamConsumerInfo]
+    func redisGetStreamPending(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String, cursor: String?, consumer: String?) async throws -> RedisStreamPendingPageInfo
+    func redisLoadMoreCollection(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, keyType: String, cursor: UInt64, count: UInt32, filterQuery: String?, sortDirection: String?) async throws -> RedisCollectionPage
+    func redisGetRawValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisRawValueResult
+    func redisDeleteKeys(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> UInt64
+    func redisDeleteKeysByPattern(connectionId: String, dbIndex: UInt32, pattern: String) async throws -> UInt64
+    func redisSetKeysExpiry(connectionId: String, dbIndex: UInt32, keysRawBase64: [String], mode: String, value: Int64) async throws -> RedisKeysExpiryResult
+    func redisScanValuesPage(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, valueQuery: String, includeKeyMatches: Bool, count: UInt32) async throws -> RedisScanPage
+    func redisMemoryUsageBatch(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> [String: UInt64?]
+    func redisMonitorStart(connectionId: String, sessionId: String) async throws
+    func redisMonitorPoll(sessionId: String) async -> [RedisMonitorMessage]
+    func redisMonitorStop(sessionId: String) async
 }
 
 extension DBXBackend {
@@ -178,6 +211,8 @@ actor PreviewDBXBackend: DBXBackend {
     func cancelQuery(queryId: String) async {}
 
     nonisolated func trustSSHHostKey(host: String, port: UInt16, publicKeyOpenSSH: String, replaceExisting: Bool) throws {}
+    nonisolated func listSSHKnownHosts() throws -> [SSHKnownHostEntry] { [] }
+    nonisolated func removeSSHKnownHost(lineNumber: UInt32) throws {}
 
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64 {
         UInt64(statements.count)
@@ -235,6 +270,42 @@ actor PreviewDBXBackend: DBXBackend {
         nil
     }
 
+    nonisolated func analyzeSQLDiagnostics(engine: DatabaseEngine, sql: String) -> [SQLDiagnostic] {
+        []
+    }
+
+    nonisolated func parseSQLErrorLocation(message: String, sql: String) -> SQLErrorLocation {
+        SQLErrorLocation(cleanMessage: message, line: nil, column: nil, offset: nil)
+    }
+
+    nonisolated func buildDMLPreviewSQL(engine: DatabaseEngine, sql: String, columns: [String]?) throws -> DMLPreviewResult {
+        throw DBXBackendError.queryFailed("预览模式暂不支持 DML 变更预览。")
+    }
+
+    nonisolated func analyzeQueryEditability(sql: String) -> QueryEditabilityInfo {
+        QueryEditabilityInfo(
+            editable: false,
+            tableName: nil,
+            schema: nil,
+            database: nil,
+            selectStar: false,
+            editableResultColumns: [],
+            reason: "预览模式"
+        )
+    }
+
+    nonisolated func findSQLStatementAtCursor(engine: DatabaseEngine, sql: String, utf16Offset: Int) -> String {
+        sql.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated func decodeSQLFileBytes(bytes: Data, encoding: String) throws -> String {
+        String(decoding: bytes, as: UTF8.self)
+    }
+
+    nonisolated func isReadOnlySQL(engine: DatabaseEngine, sql: String) -> Bool {
+        !isWriteSQL(engine: engine, sql: sql)
+    }
+
     func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage {
         RedisScanPage(nextCursor: 0, keys: redisKeys)
     }
@@ -288,6 +359,41 @@ actor PreviewDBXBackend: DBXBackend {
     func redisPubSubSubscribe(connectionId: String, sessionId: String, channels: [String], patterns: [String]) async throws {}
     func redisPubSubPoll(sessionId: String) async -> [RedisPubSubMessage] { [] }
     func redisPubSubUnsubscribe(sessionId: String) async {}
+
+    func redisJsonSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {}
+    func redisListPushWithSide(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?, pushLeft: Bool) async throws {}
+    func redisHashFieldUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, oldField: String, newField: String, value: String) async throws {}
+    func redisSetHashFieldTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, ttl: Int64) async throws {}
+    func redisZSetUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, originalMember: String, expectedScore: String, member: String, score: String) async throws {}
+    func redisStreamAddFields(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, fieldsJson: String, ttl: Int64?) async throws {}
+    func redisStreamDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryIds: [String]) async throws -> UInt64 { 0 }
+    func redisStreamTrim(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, maxLen: UInt64, approximate: Bool) async throws -> UInt64 { 0 }
+    func redisGetStreamPage(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, cursor: String?, newestFirst: Bool) async throws -> RedisStreamPage {
+        RedisStreamPage(entries: [], nextCursor: nil)
+    }
+    func redisGetStreamGroups(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> [RedisStreamGroupInfo] { [] }
+    func redisGetStreamConsumers(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String) async throws -> [RedisStreamConsumerInfo] { [] }
+    func redisGetStreamPending(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String, cursor: String?, consumer: String?) async throws -> RedisStreamPendingPageInfo {
+        RedisStreamPendingPageInfo(entries: [], nextCursor: nil)
+    }
+    func redisLoadMoreCollection(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, keyType: String, cursor: UInt64, count: UInt32, filterQuery: String?, sortDirection: String?) async throws -> RedisCollectionPage {
+        RedisCollectionPage(entries: [], nextCursor: nil)
+    }
+    func redisGetRawValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisRawValueResult {
+        RedisRawValueResult(rawBase64: "", isBinary: false, textLossy: "", byteLen: 0)
+    }
+    func redisDeleteKeys(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> UInt64 { 0 }
+    func redisDeleteKeysByPattern(connectionId: String, dbIndex: UInt32, pattern: String) async throws -> UInt64 { 0 }
+    func redisSetKeysExpiry(connectionId: String, dbIndex: UInt32, keysRawBase64: [String], mode: String, value: Int64) async throws -> RedisKeysExpiryResult {
+        RedisKeysExpiryResult(applied: 0, missingKeys: [])
+    }
+    func redisScanValuesPage(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, valueQuery: String, includeKeyMatches: Bool, count: UInt32) async throws -> RedisScanPage {
+        RedisScanPage(nextCursor: 0, keys: [])
+    }
+    func redisMemoryUsageBatch(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> [String: UInt64?] { [:] }
+    func redisMonitorStart(connectionId: String, sessionId: String) async throws {}
+    func redisMonitorPoll(sessionId: String) async -> [RedisMonitorMessage] { [] }
+    func redisMonitorStop(sessionId: String) async {}
 }
 
 enum KeychainService {

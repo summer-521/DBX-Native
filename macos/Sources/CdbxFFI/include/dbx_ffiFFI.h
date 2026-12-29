@@ -347,6 +347,11 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_databases(void*_Nonnull p
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_schemas(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer database
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_SSH_KNOWN_HOSTS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_SSH_KNOWN_HOSTS
+RustBuffer uniffi_dbx_ffi_fn_method_dbxnativeengine_list_ssh_known_hosts(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_table_foreign_keys(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer database, RustBuffer schema, RustBuffer table
@@ -367,6 +372,16 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_list_tables(void*_Nonnull ptr,
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_key(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_keys(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer keys_raw_base64
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS_BY_PATTERN
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS_BY_PATTERN
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_delete_keys_by_pattern(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer pattern
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_EXECUTE_COMMAND
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_EXECUTE_COMMAND
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_execute_command(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer command
@@ -375,6 +390,31 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_execute_command(void*_No
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_FLUSH_DB
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_FLUSH_DB
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_flush_db(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_RAW_VALUE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_RAW_VALUE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_raw_value(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_CONSUMERS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_CONSUMERS
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_stream_consumers(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer group
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_GROUPS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_GROUPS
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_stream_groups(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PAGE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_stream_page(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer cursor, int8_t newest_first
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PENDING
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PENDING
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_stream_pending(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer group, RustBuffer cursor, RustBuffer consumer
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_GET_VALUE
@@ -387,14 +427,29 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_get_value(void*_Nonnull 
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_del(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer field
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_FIELD_UPDATE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_FIELD_UPDATE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_field_update(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer old_field, RustBuffer new_field, RustBuffer value
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_hash_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer field, RustBuffer value, RustBuffer ttl
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_JSON_SET
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_JSON_SET
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_json_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer value, RustBuffer ttl
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_push(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer value, RustBuffer ttl
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH_WITH_SIDE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH_WITH_SIDE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_push_with_side(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer value, RustBuffer ttl, int8_t push_left
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_REMOVE
@@ -405,6 +460,31 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_remove(void*_Nonnul
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_list_set(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, int64_t index, RustBuffer value
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LOAD_MORE_COLLECTION
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_LOAD_MORE_COLLECTION
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_load_more_collection(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer key_type, uint64_t cursor, uint32_t count, RustBuffer filter_query, RustBuffer sort_direction
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MEMORY_USAGE_BATCH
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MEMORY_USAGE_BATCH
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_memory_usage_batch(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer keys_raw_base64
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_POLL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_POLL
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_monitor_poll(void*_Nonnull ptr, RustBuffer session_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_START
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_START
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_monitor_start(void*_Nonnull ptr, RustBuffer connection_id, RustBuffer session_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_STOP
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_STOP
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_monitor_stop(void*_Nonnull ptr, RustBuffer session_id
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_PUBSUB_POLL
@@ -432,9 +512,24 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_rename_key(void*_Nonnull
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_scan_keys(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, uint64_t cursor, RustBuffer pattern, uint32_t count
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SCAN_VALUES_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SCAN_VALUES_PAGE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_scan_values_page(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, uint64_t cursor, RustBuffer pattern, RustBuffer value_query, int8_t include_key_matches, uint32_t count
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_add(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member, RustBuffer ttl
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_HASH_FIELD_TTL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_HASH_FIELD_TTL
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_hash_field_ttl(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer field, int64_t ttl
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_KEYS_EXPIRY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_KEYS_EXPIRY
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_keys_expiry(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer keys_raw_base64, RustBuffer mode, int64_t value
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_SET_REMOVE
@@ -457,6 +552,21 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_set_ttl(void*_Nonnull pt
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_stream_add(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer entry_id, RustBuffer field, RustBuffer value, RustBuffer ttl
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_ADD_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_ADD_FIELDS
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_stream_add_fields(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer entry_id, RustBuffer fields_json, RustBuffer ttl
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_DEL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_DEL
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_stream_del(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer entry_ids
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_TRIM
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_STREAM_TRIM
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_stream_trim(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, uint64_t max_len, int8_t approximate
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZADD
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zadd(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member, double score, RustBuffer ttl
@@ -465,6 +575,16 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zadd(void*_Nonnull ptr, 
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZREM
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZREM
 uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zrem(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer member
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZSET_UPDATE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REDIS_ZSET_UPDATE
+uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_redis_zset_update(void*_Nonnull ptr, RustBuffer connection_id, uint32_t db_index, RustBuffer key, RustBuffer key_raw_base64, RustBuffer original_member, RustBuffer expected_score, RustBuffer member, RustBuffer score
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REMOVE_SSH_KNOWN_HOST
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_REMOVE_SSH_KNOWN_HOST
+void uniffi_dbx_ffi_fn_method_dbxnativeengine_remove_ssh_known_host(void*_Nonnull ptr, uint32_t line_number, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_METHOD_DBXNATIVEENGINE_ROLLBACK_TRANSACTION_SESSION
@@ -482,14 +602,49 @@ uint64_t uniffi_dbx_ffi_fn_method_dbxnativeengine_test_connection(void*_Nonnull 
 void uniffi_dbx_ffi_fn_method_dbxnativeengine_trust_ssh_host_key(void*_Nonnull ptr, RustBuffer host, uint16_t port, RustBuffer public_key_openssh, int8_t replace_existing, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_ANALYZE_QUERY_EDITABILITY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_ANALYZE_QUERY_EDITABILITY
+RustBuffer uniffi_dbx_ffi_fn_func_analyze_query_editability(RustBuffer sql, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_ANALYZE_SQL_DIAGNOSTICS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_ANALYZE_SQL_DIAGNOSTICS
+RustBuffer uniffi_dbx_ffi_fn_func_analyze_sql_diagnostics(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_BUILD_DML_PREVIEW_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_BUILD_DML_PREVIEW_SQL
+RustBuffer uniffi_dbx_ffi_fn_func_build_dml_preview_sql(RustBuffer engine, RustBuffer sql, RustBuffer columns, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_CHECK_SQL_RISK
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_CHECK_SQL_RISK
 RustBuffer uniffi_dbx_ffi_fn_func_check_sql_risk(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_DECODE_SQL_FILE_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_DECODE_SQL_FILE_BYTES
+RustBuffer uniffi_dbx_ffi_fn_func_decode_sql_file_bytes(RustBuffer bytes, RustBuffer encoding, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_FIND_SQL_STATEMENT_AT_CURSOR
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_FIND_SQL_STATEMENT_AT_CURSOR
+RustBuffer uniffi_dbx_ffi_fn_func_find_sql_statement_at_cursor(RustBuffer engine, RustBuffer sql, uint32_t utf16_offset, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_READ_ONLY_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_READ_ONLY_SQL
+int8_t uniffi_dbx_ffi_fn_func_is_read_only_sql(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_WRITE_SQL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_IS_WRITE_SQL
 int8_t uniffi_dbx_ffi_fn_func_is_write_sql(RustBuffer engine, RustBuffer sql, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_PARSE_SQL_ERROR_LOCATION
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_PARSE_SQL_ERROR_LOCATION
+RustBuffer uniffi_dbx_ffi_fn_func_parse_sql_error_location(RustBuffer message, RustBuffer sql, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_FN_FUNC_SPLIT_SQL_STATEMENTS
@@ -777,15 +932,57 @@ void ffi_dbx_ffi_rust_future_free_void(uint64_t handle
 void ffi_dbx_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_ANALYZE_QUERY_EDITABILITY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_ANALYZE_QUERY_EDITABILITY
+uint16_t uniffi_dbx_ffi_checksum_func_analyze_query_editability(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_ANALYZE_SQL_DIAGNOSTICS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_ANALYZE_SQL_DIAGNOSTICS
+uint16_t uniffi_dbx_ffi_checksum_func_analyze_sql_diagnostics(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_BUILD_DML_PREVIEW_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_BUILD_DML_PREVIEW_SQL
+uint16_t uniffi_dbx_ffi_checksum_func_build_dml_preview_sql(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_CHECK_SQL_RISK
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_CHECK_SQL_RISK
 uint16_t uniffi_dbx_ffi_checksum_func_check_sql_risk(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_DECODE_SQL_FILE_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_DECODE_SQL_FILE_BYTES
+uint16_t uniffi_dbx_ffi_checksum_func_decode_sql_file_bytes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_FIND_SQL_STATEMENT_AT_CURSOR
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_FIND_SQL_STATEMENT_AT_CURSOR
+uint16_t uniffi_dbx_ffi_checksum_func_find_sql_statement_at_cursor(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_READ_ONLY_SQL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_READ_ONLY_SQL
+uint16_t uniffi_dbx_ffi_checksum_func_is_read_only_sql(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_WRITE_SQL
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_IS_WRITE_SQL
 uint16_t uniffi_dbx_ffi_checksum_func_is_write_sql(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_PARSE_SQL_ERROR_LOCATION
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_FUNC_PARSE_SQL_ERROR_LOCATION
+uint16_t uniffi_dbx_ffi_checksum_func_parse_sql_error_location(void
     
 );
 #endif
@@ -891,6 +1088,12 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_schemas(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_SSH_KNOWN_HOSTS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_SSH_KNOWN_HOSTS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_ssh_known_hosts(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_LIST_TABLE_FOREIGN_KEYS
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_list_table_foreign_keys(void
@@ -915,6 +1118,18 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_delete_key(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_delete_keys(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS_BY_PATTERN
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_DELETE_KEYS_BY_PATTERN
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_delete_keys_by_pattern(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_EXECUTE_COMMAND
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_EXECUTE_COMMAND
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_execute_command(void
@@ -924,6 +1139,36 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_execute_command(vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_FLUSH_DB
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_FLUSH_DB
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_flush_db(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_RAW_VALUE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_RAW_VALUE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_raw_value(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_CONSUMERS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_CONSUMERS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_stream_consumers(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_GROUPS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_GROUPS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_stream_groups(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PAGE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_stream_page(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PENDING
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_GET_STREAM_PENDING
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_get_stream_pending(void
     
 );
 #endif
@@ -939,15 +1184,33 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_del(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_HASH_FIELD_UPDATE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_HASH_FIELD_UPDATE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_field_update(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_HASH_SET
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_hash_set(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_JSON_SET
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_JSON_SET
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_json_set(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_push(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH_WITH_SIDE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_PUSH_WITH_SIDE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_push_with_side(void
     
 );
 #endif
@@ -960,6 +1223,36 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_remove(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LIST_SET
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_list_set(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LOAD_MORE_COLLECTION
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_LOAD_MORE_COLLECTION
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_load_more_collection(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MEMORY_USAGE_BATCH
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MEMORY_USAGE_BATCH
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_memory_usage_batch(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_POLL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_POLL
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_monitor_poll(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_START
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_START
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_monitor_start(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_STOP
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_MONITOR_STOP
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_monitor_stop(void
     
 );
 #endif
@@ -993,9 +1286,27 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_scan_keys(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SCAN_VALUES_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SCAN_VALUES_PAGE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_scan_values_page(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_ADD
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_add(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_HASH_FIELD_TTL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_HASH_FIELD_TTL
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_hash_field_ttl(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_KEYS_EXPIRY
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_SET_KEYS_EXPIRY
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_set_keys_expiry(void
     
 );
 #endif
@@ -1023,6 +1334,24 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_stream_add(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_ADD_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_ADD_FIELDS
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_stream_add_fields(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_DEL
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_DEL
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_stream_del(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_TRIM
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_STREAM_TRIM
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_stream_trim(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZADD
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZADD
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zadd(void
@@ -1032,6 +1361,18 @@ uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zadd(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZREM
 #define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZREM
 uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zrem(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZSET_UPDATE
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REDIS_ZSET_UPDATE
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_redis_zset_update(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REMOVE_SSH_KNOWN_HOST
+#define UNIFFI_FFIDEF_UNIFFI_DBX_FFI_CHECKSUM_METHOD_DBXNATIVEENGINE_REMOVE_SSH_KNOWN_HOST
+uint16_t uniffi_dbx_ffi_checksum_method_dbxnativeengine_remove_ssh_known_host(void
     
 );
 #endif

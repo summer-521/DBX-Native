@@ -29,6 +29,7 @@ struct ExplainPlanStep: Identifiable {
     let extraNotes: [String]
     let severity: Severity
     let rawDetail: String
+    var depth: Int = 0
 
     var displayRowMetric: Int64 {
         actualRows ?? estimatedRows
@@ -47,9 +48,14 @@ struct ExplainPlanSheet: View {
     init(result: QueryResultSet, isPostgreSQL: Bool) {
         self.result = result
         self.isPostgreSQL = isPostgreSQL
-        let parsed: (steps: [ExplainPlanStep], summary: [String]) = isPostgreSQL
-            ? Self.parsePostgreSQLExplain(result: result)
-            : Self.parseMySQLExplain(result: result)
+        let parsed: (steps: [ExplainPlanStep], summary: [String])
+        if Self.isSQLiteExplainResult(result) {
+            parsed = Self.parseSQLiteExplain(result: result)
+        } else if isPostgreSQL {
+            parsed = Self.parsePostgreSQLExplain(result: result)
+        } else {
+            parsed = Self.parseMySQLExplain(result: result)
+        }
         self.steps = parsed.steps
         self.summaryMetrics = parsed.summary
         self.maxRows = max(1, parsed.steps.map(\.displayRowMetric).max() ?? 1)
@@ -205,6 +211,7 @@ struct ExplainPlanSheet: View {
                             RoundedRectangle(cornerRadius: 8)
                                 .stroke(step.severity == .critical ? Color.red.opacity(0.35) : Color.secondary.opacity(0.18), lineWidth: 1)
                         )
+                        .padding(.leading, CGFloat(min(step.depth, 8)) * 18)
                     }
                 }
                 .padding(16)
@@ -515,6 +522,111 @@ struct ExplainPlanSheet: View {
     // MARK: - PostgreSQL (TEXT / EXPLAIN ANALYZE / FORMAT JSON)
 
     private static func parsePostgreSQLExplain(result: QueryResultSet) -> (steps: [ExplainPlanStep], summary: [String]) {
+        // 1. Detect PostgreSQL EXPLAIN (FORMAT JSON)
+        let joinedText = result.rows.compactMap { $0.first ?? nil }.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if joinedText.hasPrefix("["),
+           let data = joinedText.data(using: .utf8),
+           let jsonArr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           let rootObj = jsonArr.first,
+           let rootPlan = rootObj["Plan"] as? [String: Any] {
+            var jsonSteps: [ExplainPlanStep] = []
+            var jsonSummary: [String] = []
+            if let pt = rootObj["Planning Time"] as? Double {
+                jsonSummary.append(String(format: "Planning Time: %.3f ms", pt))
+            }
+            if let et = rootObj["Execution Time"] as? Double {
+                jsonSummary.append(String(format: "Execution Time: %.3f ms", et))
+            }
+
+            func walkPlan(_ node: [String: Any], depth: Int) {
+                let nodeType = (node["Node Type"] as? String) ?? "Plan"
+                let relName = node["Relation Name"] as? String
+                let alias = node["Alias"] as? String
+                let indexName = (node["Index Name"] as? String) ?? ""
+                let planRows = Int64((node["Plan Rows"] as? NSNumber)?.int64Value ?? 0)
+                let actualRows = (node["Actual Rows"] as? NSNumber)?.int64Value
+                let actualTime = (node["Actual Total Time"] as? NSNumber)?.doubleValue
+                let loops = (node["Actual Loops"] as? NSNumber)?.int64Value
+                let startupCost = (node["Startup Cost"] as? NSNumber)?.doubleValue
+                let totalCost = (node["Total Cost"] as? NSNumber)?.doubleValue
+                let costStr: String? = (startupCost != nil && totalCost != nil)
+                    ? String(format: "%.2f..%.2f", startupCost!, totalCost!)
+                    : nil
+
+                var notes: [String] = []
+                if let filter = node["Filter"] as? String, !filter.isEmpty {
+                    notes.append("Filter: \(filter)")
+                }
+                if let idxCond = node["Index Cond"] as? String, !idxCond.isEmpty {
+                    notes.append("Index Cond: \(idxCond)")
+                }
+                if let hashCond = node["Hash Cond"] as? String, !hashCond.isEmpty {
+                    notes.append("Hash Cond: \(hashCond)")
+                }
+                if let sortKey = node["Sort Key"] as? [String], !sortKey.isEmpty {
+                    notes.append("Sort Key: \(sortKey.joined(separator: ", "))")
+                }
+
+                let lowerType = nodeType.lowercased()
+                let severity: ExplainPlanStep.Severity
+                if lowerType.contains("seq scan") {
+                    severity = (actualRows ?? planRows) > 1000 ? .critical : .warning
+                } else if lowerType.contains("index") {
+                    severity = .good
+                } else if lowerType.contains("sort") || lowerType.contains("nested loop") {
+                    severity = .warning
+                } else {
+                    severity = .info
+                }
+
+                let targetLabel: String
+                if let relName {
+                    if let alias, alias != relName {
+                        targetLabel = "\(nodeType) on \(relName) (\(alias))"
+                    } else {
+                        targetLabel = "\(nodeType) on \(relName)"
+                    }
+                } else {
+                    targetLabel = nodeType
+                }
+
+                let detailStr = [
+                    costStr.map { "cost=\($0)" },
+                    "rows=\(planRows)",
+                    actualTime.map { String(format: "actual=%.3fms", $0) },
+                ].compactMap { $0 }.joined(separator: " ")
+
+                jsonSteps.append(
+                    ExplainPlanStep(
+                        title: targetLabel,
+                        accessType: nodeType,
+                        keyUsed: indexName,
+                        estimatedRows: planRows,
+                        actualRows: actualRows,
+                        actualTimeMs: actualTime,
+                        loops: loops,
+                        costSummary: costStr,
+                        extraNotes: notes,
+                        severity: severity,
+                        rawDetail: detailStr,
+                        depth: depth
+                    )
+                )
+
+                if let children = node["Plans"] as? [[String: Any]] {
+                    for child in children {
+                        walkPlan(child, depth: depth + 1)
+                    }
+                }
+            }
+
+            walkPlan(rootPlan, depth: 0)
+            if !jsonSteps.isEmpty {
+                return (jsonSteps, jsonSummary)
+            }
+        }
+
         let costRegex = try? NSRegularExpression(pattern: #"\(cost=([0-9.]+\.\.[0-9.]+)\s+rows=(\d+)"#)
         let actualRegex = try? NSRegularExpression(pattern: #"\(actual time=([0-9.]+)\.\.([0-9.]+)\s+rows=(\d+)\s+loops=(\d+)\)"#)
         let usingIndexRegex = try? NSRegularExpression(pattern: #"using\s+("[^"]+"|[A-Za-z0-9_.$]+)"#, options: [.caseInsensitive])
@@ -594,7 +706,65 @@ struct ExplainPlanSheet: View {
         return (steps, summary)
     }
 
+    static func isSQLiteExplainResult(_ result: QueryResultSet) -> Bool {
+        let lowerCols = Set(result.columns.map { $0.lowercased() })
+        return lowerCols.contains("detail") && (lowerCols.contains("id") || lowerCols.contains("selectid"))
+    }
+
+    private static func parseSQLiteExplain(result: QueryResultSet) -> (steps: [ExplainPlanStep], summary: [String]) {
+        let colMap = Dictionary(result.columns.enumerated().map { ($0.element.lowercased(), $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let detailIdx = colMap["detail"] ?? (result.columns.count - 1)
+        let steps: [ExplainPlanStep] = result.rows.compactMap { row in
+            guard detailIdx >= 0, detailIdx < row.count, let raw = row[detailIdx]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            let upper = raw.uppercased()
+            let access: String
+            let severity: ExplainPlanStep.Severity
+            var notes: [String] = []
+            if upper.contains("USING COVERING INDEX") {
+                access = "COVERING INDEX"
+                severity = .good
+                notes.append("覆盖索引扫描，无需回表")
+            } else if upper.contains("USING INTEGER PRIMARY KEY") || upper.contains("USING PRIMARY KEY") {
+                access = "PRIMARY KEY"
+                severity = .good
+            } else if upper.contains("SEARCH") && upper.contains("USING INDEX") {
+                access = "INDEX SEARCH"
+                severity = .info
+            } else if upper.hasPrefix("SCAN") {
+                access = "FULL SCAN"
+                severity = .critical
+                notes.append("全表扫描（建议检查 WHERE 索引）")
+            } else if upper.contains("USE TEMP B-TREE") {
+                access = "TEMP B-TREE"
+                severity = .warning
+                notes.append("临时 B-Tree 排序或分组")
+            } else {
+                access = "PLAN"
+                severity = .info
+            }
+            return ExplainPlanStep(
+                title: raw,
+                accessType: access,
+                keyUsed: "",
+                estimatedRows: 0,
+                actualRows: nil,
+                actualTimeMs: nil,
+                loops: nil,
+                costSummary: "",
+                extraNotes: notes,
+                severity: severity,
+                rawDetail: raw
+            )
+        }
+        return (steps, ["SQLite QUERY PLAN"])
+    }
+
     static func looksLikeExplainResult(_ result: QueryResultSet) -> Bool {
+        if isSQLiteExplainResult(result) {
+            return true
+        }
         let lowerCols = Set(result.columns.map { $0.lowercased() })
         if lowerCols.contains("select_type") && lowerCols.contains("type") && lowerCols.contains("rows") {
             return true

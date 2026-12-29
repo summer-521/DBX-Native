@@ -40,11 +40,13 @@ struct DatabaseBackupSheet: View {
     @State private var contentMode: BackupContentMode = .schemaAndData
     @State private var includeDropTable: Bool = true
     @State private var disableForeignKeys: Bool = true
+    @State private var wrapInSingleTransaction: Bool = true
     @State private var batchInsertSize: Int = 500
     @State private var excludeLargeTables: Bool = false
     @State private var largeTableThreshold: Int64 = 100_000
 
     @State private var isRunning: Bool = false
+    @State private var runInBackgroundOnDismiss: Bool = false
     @State private var backupTask: Task<Void, Never>? = nil
     @State private var completedTables: Int = 0
     @State private var totalSelectedTables: Int = 0
@@ -200,10 +202,18 @@ struct DatabaseBackupSheet: View {
                                     .disabled(isRunning)
                             }
 
-                            if !isPG {
-                                Toggle("导出期间关闭外键检查 (FOREIGN_KEY_CHECKS=0)", isOn: $disableForeignKeys)
-                                    .disabled(isRunning)
-                            }
+                            Toggle(
+                                isPG
+                                    ? "导入期间禁用触发器与外键 (session_replication_role=replica)"
+                                    : (appState.engine(for: target.connectionID) == .sqlite
+                                        ? "导入期间关闭外键检查 (PRAGMA foreign_keys=OFF)"
+                                        : "导入期间关闭外键检查 (FOREIGN_KEY_CHECKS=0)"),
+                                isOn: $disableForeignKeys
+                            )
+                            .disabled(isRunning)
+
+                            Toggle("单事务包裹 (BEGIN / COMMIT)", isOn: $wrapInSingleTransaction)
+                                .disabled(isRunning)
                         }
 
                         if contentMode.includeData {
@@ -288,6 +298,15 @@ struct DatabaseBackupSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
+
+                    Button {
+                        runInBackgroundOnDismiss = true
+                        dismiss()
+                    } label: {
+                        Label("后台运行", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("关闭窗口并在右上角「后台任务中心」继续追踪进度")
                 }
                 Spacer()
                 Button("关闭") {
@@ -311,7 +330,9 @@ struct DatabaseBackupSheet: View {
             await loadTablesAndEstimates()
         }
         .onDisappear {
-            backupTask?.cancel()
+            if !runInBackgroundOnDismiss {
+                backupTask?.cancel()
+            }
         }
     }
 
@@ -347,8 +368,9 @@ struct DatabaseBackupSheet: View {
             var estimates: [String: Int64] = [:]
 
             // 尝试一条轻量元数据 SQL 获取估算行数
-            let estSQL: String = {
-                if isPG {
+            let connEngine = appState.engine(for: target.connectionID)
+            let estSQL: String? = {
+                if connEngine == .postgresql {
                     let sch = (target.schema?.isEmpty == false ? target.schema! : "public")
                     let escaped = SQLBuilder.escapeStringBody(sch, isPG: true)
                     return """
@@ -357,6 +379,8 @@ struct DatabaseBackupSheet: View {
                     JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = '\(escaped)' AND c.relkind IN ('r', 'p')
                     """
+                } else if connEngine == .sqlite {
+                    return nil
                 } else {
                     let escaped = SQLBuilder.escapeStringBody(target.database, isPG: false)
                     return """
@@ -367,7 +391,7 @@ struct DatabaseBackupSheet: View {
                 }
             }()
 
-            if let res = try? await appState.backend.executeSQL(
+            if let estSQL, let res = try? await appState.backend.executeSQL(
                 connectionId: target.connectionID,
                 sql: estSQL,
                 database: target.database,
@@ -408,6 +432,7 @@ struct DatabaseBackupSheet: View {
         guard !selected.isEmpty else { return }
 
         outputFileURL = url
+        runInBackgroundOnDismiss = false
         isRunning = true
         completedTables = 0
         totalSelectedTables = selected.count
@@ -420,14 +445,24 @@ struct DatabaseBackupSheet: View {
         let mode = contentMode
         let dropFlag = includeDropTable
         let fkFlag = disableForeignKeys
+        let txFlag = wrapInSingleTransaction
         let batchSize = max(50, batchInsertSize)
-        let pg = isPG
+        let connEngine = appState.engine(for: target.connectionID)
+        let pg = connEngine == .postgresql
+        let isSQLite = connEngine == .sqlite
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let backend = appState.backend
         let connID = target.connectionID
         let db = target.database
         let sch = target.schema
 
-        backupTask = Task {
+        let bgTaskID = appState.registerTrackedTask(
+            title: "整库备份 \(db) (\(selected.count) 表)",
+            kind: "整库备份",
+            detail: "正在初始化备份文件…"
+        )
+
+        let task = Task {
             do {
                 FileManager.default.createFile(atPath: url.path, contents: nil)
                 let handle = try FileHandle(forWritingTo: url)
@@ -448,15 +483,29 @@ struct DatabaseBackupSheet: View {
 
                 """
                 try writeChunk(header)
-                if !pg && fkFlag {
-                    try writeChunk("SET FOREIGN_KEY_CHECKS = 0;\n\n")
+                if fkFlag {
+                    if isSQLite {
+                        try writeChunk("PRAGMA foreign_keys = OFF;\n\n")
+                    } else if pg {
+                        try writeChunk("SET session_replication_role = 'replica';\n\n")
+                    } else {
+                        try writeChunk("SET FOREIGN_KEY_CHECKS = 0;\n\n")
+                    }
+                }
+                if txFlag {
+                    try writeChunk(pg || isSQLite ? "BEGIN;\n\n" : "START TRANSACTION;\n\n")
                 }
 
                 for table in selected {
                     try Task.checkCancellation()
                     currentTableName = table.name
+                    appState.updateBackgroundTask(
+                        bgTaskID,
+                        progress: Double(completedTables) / Double(max(1, selected.count)),
+                        detail: "正在导出 \(table.name) (\(completedTables)/\(selected.count) 表 · \(exportedRowCount) 行)"
+                    )
                     let qualified = SQLBuilder.qualifiedTableTarget(
-                        isPG: pg,
+                        engine: connEngine,
                         database: db,
                         schema: sch,
                         tableName: table.name
@@ -489,7 +538,7 @@ struct DatabaseBackupSheet: View {
                             schema: sch,
                             table: table.name
                         ) {
-                            let pks = cols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: pg) }
+                            let pks = cols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: doubleQuotes) }
                             if !pks.isEmpty {
                                 pkOrderClause = " ORDER BY \(pks.joined(separator: ", "))"
                             }
@@ -509,9 +558,9 @@ struct DatabaseBackupSheet: View {
                             )
                             guard !page.rows.isEmpty, !page.columns.isEmpty else { break }
 
-                            let colIndices = page.columns.indices.filter { page.columns[$0] != "__dbx_ctid" }
+                            let colIndices = page.columns.indices.filter { page.columns[$0] != "__dbx_ctid" && page.columns[$0] != "__dbx_rowid" }
                             let colListSQL = colIndices
-                                .map { SQLBuilder.quoteIdent(page.columns[$0], isPG: pg) }
+                                .map { SQLBuilder.quoteIdent(page.columns[$0], isPG: doubleQuotes) }
                                 .joined(separator: ", ")
 
                             var batchStart = 0
@@ -524,7 +573,7 @@ struct DatabaseBackupSheet: View {
                                     let row = page.rows[r]
                                     let vals = colIndices.map { cIdx -> String in
                                         let val = cIdx < row.count ? row[cIdx] : nil
-                                        return SQLBuilder.sqlLiteral(val, isPG: pg)
+                                        return SQLBuilder.sqlLiteral(val, isPG: doubleQuotes)
                                     }.joined(separator: ", ")
                                     tuples.append("(\(vals))")
                                 }
@@ -545,22 +594,39 @@ struct DatabaseBackupSheet: View {
                     completedTables += 1
                 }
 
-                if !pg && fkFlag {
-                    try writeChunk("SET FOREIGN_KEY_CHECKS = 1;\n")
+                if txFlag {
+                    try writeChunk("COMMIT;\n")
+                }
+                if fkFlag {
+                    if isSQLite {
+                        try writeChunk("PRAGMA foreign_keys = ON;\n")
+                    } else if pg {
+                        try writeChunk("SET session_replication_role = 'origin';\n")
+                    } else {
+                        try writeChunk("SET FOREIGN_KEY_CHECKS = 1;\n")
+                    }
                 }
 
+                let doneMsg = "备份完成！共导出 \(completedTables) 张表、\(exportedRowCount) 行数据。"
                 isRunning = false
                 currentTableName = ""
-                statusText = "备份完成！共导出 \(completedTables) 张表、\(exportedRowCount) 行数据。"
+                statusText = doneMsg
                 appState.statusMessage = "整库备份完成：\(url.lastPathComponent)"
+                appState.finishBackgroundTask(bgTaskID, status: .completed, detail: "\(url.lastPathComponent) · \(doneMsg)")
             } catch is CancellationError {
                 isRunning = false
-                statusText = "备份已由用户中止（已完成 \(completedTables)/\(totalSelectedTables) 张表）。"
+                let cancelMsg = "备份已由用户中止（已完成 \(completedTables)/\(totalSelectedTables) 张表）。"
+                statusText = cancelMsg
+                appState.finishBackgroundTask(bgTaskID, status: .cancelled, detail: cancelMsg)
             } catch {
                 isRunning = false
-                errorText = "备份失败：\(appState.formatError(error))"
+                let err = "备份失败：\(appState.formatError(error))"
+                errorText = err
+                appState.finishBackgroundTask(bgTaskID, status: .failed, detail: err)
             }
         }
+        backupTask = task
+        appState.attachHandle(task, toBackgroundTask: bgTaskID)
     }
 
     private func cancelBackup() {

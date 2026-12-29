@@ -57,7 +57,9 @@ struct CreateDatabaseSheet: View {
                             charset: charset,
                             collation: collation
                         )
-                        dismiss()
+                        if appState.errorMessage == nil {
+                            dismiss()
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)

@@ -5,7 +5,10 @@ use dbx_driver_mysql::mysql as mysql_driver;
 use dbx_driver_postgres as pg_driver;
 use dbx_driver_redis as redis_driver;
 use dbx_driver_support::execution;
-use dbx_sql_core::{query_execution_sql, sql as sql_core, sql_risk};
+use dbx_sql_core::{
+    dml_preview_sql, query_execution_sql, sql as sql_core, sql_analysis, sql_editability,
+    sql_error_position, sql_risk, sql_syntax,
+};
 use dbx_types::models::connection::DatabaseType;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
@@ -70,6 +73,23 @@ pub struct NativeSshTunnelConfig {
     pub password: Option<String>,
     pub private_key_path: Option<String>,
     pub passphrase: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeHttpTunnelConfig {
+    /// "dbx" | "navicat_mysql" | "sqlyog_mysql"
+    pub mode: String,
+    pub url: String,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeSshKnownHost {
+    pub line_number: u32,
+    pub host_pattern: String,
+    pub key_type: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -84,12 +104,24 @@ pub struct NativeConnectionConfig {
     pub database: Option<String>,
     pub use_tls: bool,
     pub ssh_tunnel: Option<NativeSshTunnelConfig>,
+    pub http_tunnel: Option<NativeHttpTunnelConfig>,
     pub redis_mode: Option<NativeRedisMode>,
     pub redis_nodes: Option<String>,
     pub redis_sentinel_master: Option<String>,
+    pub redis_sentinel_username: Option<String>,
     pub redis_sentinel_password: Option<String>,
+    pub redis_sentinel_tls: Option<bool>,
     pub tls_mode: Option<String>,
     pub tls_insecure: Option<bool>,
+    pub ca_cert_path: Option<String>,
+    pub client_cert_path: Option<String>,
+    pub client_key_path: Option<String>,
+    pub legacy_tls: Option<bool>,
+    pub connect_timeout_secs: Option<u64>,
+    pub query_timeout_secs: Option<u64>,
+    pub keepalive_secs: Option<u64>,
+    pub init_script: Option<String>,
+    pub extra_params: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -182,6 +214,8 @@ pub struct NativeRedisEntry {
     pub value: String,
     pub score: Option<f64>,
     pub index: Option<i64>,
+    pub field_ttl: Option<i64>,
+    pub value_raw_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -197,6 +231,78 @@ pub struct NativeRedisValueDetail {
     pub truncated: bool,
     pub total_bytes: Option<u64>,
     pub total_count: Option<u64>,
+    pub next_cursor: Option<u64>,
+    pub stream_next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisMonitorMessage {
+    pub raw_line: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisCollectionPage {
+    pub entries: Vec<NativeRedisEntry>,
+    pub next_cursor: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisStreamPage {
+    pub entries: Vec<NativeRedisEntry>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisStreamGroup {
+    pub name: String,
+    pub consumers: u64,
+    pub pending: u64,
+    pub last_delivered_id: String,
+    pub entries_read: Option<u64>,
+    pub lag: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisStreamConsumer {
+    pub name: String,
+    pub pending: u64,
+    pub idle_ms: u64,
+    pub inactive_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisStreamPendingEntry {
+    pub id: String,
+    pub consumer: String,
+    pub idle_ms: u64,
+    pub deliveries: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisStreamPendingPage {
+    pub entries: Vec<NativeRedisStreamPendingEntry>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisRawValue {
+    pub raw_base64: String,
+    pub is_binary: bool,
+    pub text_lossy: String,
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisKeysExpiryResult {
+    pub applied: u64,
+    pub missing_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRedisMemoryUsageItem {
+    pub key_raw_base64: String,
+    pub bytes: Option<u64>,
 }
 
 const MAX_PG_POOLS_PER_CONNECTION: usize = 8;
@@ -274,6 +380,44 @@ impl PubSubMessageBuffer {
     }
 }
 
+struct MonitorMessageBuffer {
+    queue: std::collections::VecDeque<NativeRedisMonitorMessage>,
+    total_bytes: usize,
+}
+
+impl MonitorMessageBuffer {
+    fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, msg: NativeRedisMonitorMessage) {
+        let msg_bytes = msg.raw_line.len();
+        while self.queue.len() >= MAX_PUBSUB_BUFFER_MESSAGES
+            || (self.total_bytes + msg_bytes > MAX_PUBSUB_BUFFER_BYTES && !self.queue.is_empty())
+        {
+            if let Some(evicted) = self.queue.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.raw_line.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(msg_bytes);
+        self.queue.push_back(msg);
+    }
+
+    fn drain_all(&mut self) -> Vec<NativeRedisMonitorMessage> {
+        self.total_bytes = 0;
+        self.queue.drain(..).collect()
+    }
+}
+
+struct MonitorSessionEntry {
+    connection_id: String,
+    cancel_token: CancellationToken,
+    messages: Arc<std::sync::Mutex<MonitorMessageBuffer>>,
+}
+
 enum ActivePool {
     MySql(mysql_driver::MySqlPool),
     PostgreSql {
@@ -292,6 +436,7 @@ struct ActiveConnectionEntry {
     effective_port: u16,
     pool: ActivePool,
     _tunnel: Option<ssh_tunnel::ActiveSshTunnel>,
+    http_tunnel_id: Option<String>,
 }
 
 enum PinnedTxConn {
@@ -357,6 +502,8 @@ pub struct DbxNativeEngine {
     active_queries: std::sync::Mutex<HashMap<String, (String, CancellationToken)>>,
     tx_sessions: RwLock<HashMap<String, Arc<TxSessionEntry>>>,
     pubsub_sessions: Arc<RwLock<HashMap<String, Arc<PubSubSessionEntry>>>>,
+    monitor_sessions: Arc<RwLock<HashMap<String, Arc<MonitorSessionEntry>>>>,
+    http_tunnels: Arc<dbx_driver_support::http_tunnel::HttpTunnelManager>,
 }
 
 struct CleanupGuard<T, F: FnOnce(T)> {
@@ -496,53 +643,106 @@ fn build_connection_url(
         String::new()
     };
 
+    let append_query = |mut url: String, params: Vec<String>| -> String {
+        let non_empty: Vec<String> = params.into_iter().filter(|p| !p.is_empty()).collect();
+        if non_empty.is_empty() {
+            return url;
+        }
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str(&non_empty.join("&"));
+        url
+    };
+
+    let extra_raw = config
+        .extra_params
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.trim_start_matches(['?', '&']))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     match config.engine {
         NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
-            let tls_query = if config.use_tls {
-                let base = if tls_insecure {
-                    "?ssl-mode=required&verify_ca=false&verify_identity=false"
+            let mut params = Vec::new();
+            if config.use_tls {
+                if tls_insecure {
+                    params.push("ssl-mode=required&verify_ca=false&verify_identity=false".to_string());
                 } else {
                     match normalized_tls_mode.as_deref() {
                         Some("verify-full") | Some("verify_identity") => {
-                            "?ssl-mode=verify_identity&verify_ca=true&verify_identity=true"
+                            params.push("ssl-mode=verify_identity&verify_ca=true&verify_identity=true".to_string());
                         }
                         Some("verify-ca") | Some("verify_ca") => {
-                            "?ssl-mode=verify_ca&verify_ca=true&verify_identity=false"
+                            params.push("ssl-mode=verify_ca&verify_ca=true&verify_identity=false".to_string());
                         }
-                        _ => "?ssl-mode=required",
+                        _ => params.push("ssl-mode=required".to_string()),
                     }
-                };
-                format!("{base}{hostaddr_param}")
-            } else {
-                String::new()
-            };
-            if db.is_empty() {
-                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}{tls_query}")
-            } else {
-                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}/{db}{tls_query}")
+                }
+                if !hostaddr_param.is_empty() {
+                    params.push(hostaddr_param.trim_start_matches('&').to_string());
+                }
+                if let Some(cert) = config.client_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("sslcert={}", encode_uri_component(cert)));
+                }
+                if let Some(key) = config.client_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("sslkey={}", encode_uri_component(key)));
+                }
             }
+            if let Some(extra) = extra_raw {
+                params.push(extra);
+            }
+            let base = if db.is_empty() {
+                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}")
+            } else {
+                format!("mysql://{user}:{pass}@{sql_host}:{effective_port}/{db}")
+            };
+            append_query(base, params)
         }
         NativeEngineKind::PostgreSql => {
             let target_db = if db.is_empty() { "postgres".to_string() } else { db };
-            let ssl_base = if config.use_tls {
+            let mut params = Vec::new();
+            if config.use_tls {
                 if tls_insecure {
-                    "?sslmode=require"
+                    params.push("sslmode=require".to_string());
                 } else {
                     match normalized_tls_mode.as_deref() {
-                        Some("verify-full") => "?sslmode=verify-full",
-                        Some("verify-ca") => "?sslmode=verify-ca",
-                        _ => "?sslmode=require",
+                        Some("verify-full") => params.push("sslmode=verify-full".to_string()),
+                        Some("verify-ca") => params.push("sslmode=verify-ca".to_string()),
+                        _ => params.push("sslmode=require".to_string()),
                     }
                 }
+                if !hostaddr_param.is_empty() {
+                    params.push(hostaddr_param.trim_start_matches('&').to_string());
+                }
+                if let Some(ca) = config.ca_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("sslrootcert={}", encode_uri_component(ca)));
+                }
+                if let Some(cert) = config.client_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("sslcert={}", encode_uri_component(cert)));
+                }
+                if let Some(key) = config.client_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("sslkey={}", encode_uri_component(key)));
+                }
+                if config.legacy_tls.unwrap_or(false) {
+                    params.push("legacy_tls=true".to_string());
+                }
+            } else if normalized_tls_mode.as_deref() == Some("disable") {
+                params.push("sslmode=disable".to_string());
             } else {
-                "?sslmode=prefer"
-            };
-            let ssl = if config.use_tls {
-                format!("{ssl_base}{hostaddr_param}")
-            } else {
-                ssl_base.to_string()
-            };
-            format!("postgres://{user}:{pass}@{sql_host}:{effective_port}/{target_db}{ssl}")
+                params.push("sslmode=prefer".to_string());
+            }
+            if let Some(ct) = config.connect_timeout_secs.filter(|&s| s > 0) {
+                params.push(format!("connect_timeout={ct}"));
+            }
+            if let Some(ka) = config.keepalive_secs.filter(|&s| s > 0) {
+                params.push(format!("keepalives_idle={ka}"));
+            }
+            if let Some(extra) = extra_raw {
+                params.push(extra);
+            }
+            let base = format!("postgres://{user}:{pass}@{sql_host}:{effective_port}/{target_db}");
+            append_query(base, params)
         }
         NativeEngineKind::Sqlite => {
             let path = sqlite_driver::resolve_sqlite_path(config).unwrap_or_default();
@@ -569,9 +769,11 @@ fn build_connection_url(
 
 async fn resolve_endpoint(
     config: &NativeConnectionConfig,
-) -> Result<(String, u16, Option<ssh_tunnel::ActiveSshTunnel>), DbxError> {
+    http_tunnels: &dbx_driver_support::http_tunnel::HttpTunnelManager,
+    http_tunnel_key: &str,
+) -> Result<(String, u16, Option<ssh_tunnel::ActiveSshTunnel>, Option<String>), DbxError> {
     if matches!(config.engine, NativeEngineKind::Sqlite) {
-        return Ok((String::new(), 0, None));
+        return Ok((String::new(), 0, None, None));
     }
     if let Some(ssh) = &config.ssh_tunnel {
         let tunnel = ssh_tunnel::start_local_tunnel(ssh_tunnel::SshForwardConfig {
@@ -581,6 +783,7 @@ async fn resolve_endpoint(
             ssh_password: ssh.password.clone(),
             private_key_path: ssh.private_key_path.clone(),
             passphrase: ssh.passphrase.clone(),
+            proxy_jump: ssh.proxy_jump.clone(),
             target_host: config.host.clone(),
             target_port: config.port,
         })
@@ -604,9 +807,58 @@ async fn resolve_endpoint(
             ssh_tunnel::SshTunnelError::Connection(message) => DbxError::Connection { message },
         })?;
         let local_port = tunnel.local_port;
-        Ok(("127.0.0.1".to_string(), local_port, Some(tunnel)))
+        Ok(("127.0.0.1".to_string(), local_port, Some(tunnel), None))
+    } else if let Some(ht) = &config.http_tunnel {
+        let url = ht.url.trim();
+        if url.is_empty() {
+            return Err(DbxError::Connection {
+                message: "HTTP 隧道 URL 不能为空".to_string(),
+            });
+        }
+        let timeout_secs = config.connect_timeout_secs.unwrap_or(15).max(5);
+        let mode = ht.mode.trim().to_ascii_lowercase();
+        let local_port = match mode.as_str() {
+            "navicat_mysql" | "navicat" => http_tunnels
+                .start_navicat_mysql_tunnel(
+                    http_tunnel_key,
+                    url,
+                    timeout_secs,
+                    &config.host,
+                    config.port,
+                    &config.username,
+                    &config.password,
+                    config.database.as_deref(),
+                )
+                .await
+                .map_err(|message| DbxError::Connection { message })?,
+            "sqlyog_mysql" | "sqlyog" => http_tunnels
+                .start_sqlyog_mysql_tunnel(
+                    http_tunnel_key,
+                    url,
+                    timeout_secs,
+                    &config.host,
+                    config.port,
+                    &config.username,
+                    &config.password,
+                    config.database.as_deref(),
+                )
+                .await
+                .map_err(|message| DbxError::Connection { message })?,
+            _ => http_tunnels
+                .start_tunnel(
+                    http_tunnel_key,
+                    url,
+                    ht.token.as_deref().unwrap_or(""),
+                    timeout_secs,
+                    &config.host,
+                    config.port,
+                )
+                .await
+                .map_err(|message| DbxError::Connection { message })?,
+        };
+        Ok(("127.0.0.1".to_string(), local_port, None, Some(http_tunnel_key.to_string())))
     } else {
-        Ok((config.host.clone(), config.port, None))
+        Ok((config.host.clone(), config.port, None, None))
     }
 }
 
@@ -748,7 +1000,9 @@ fn is_allowed_redis_ops_command(raw: &str) -> bool {
         "MODULE" => sub_upper == "LIST",
         "FUNCTION" => matches!(sub_upper.as_str(), "LIST" | "STATS"),
         "TIME" | "ROLE" | "XINFO" | "XADD" | "XRANGE" | "XREVRANGE" | "XLEN" | "XDEL"
-        | "XTRIM" | "PFADD" | "PFMERGE" | "GEOADD" | "SETBIT" | "BITOP" => true,
+        | "XTRIM" | "XPENDING" | "PFADD" | "PFMERGE" | "PFCOUNT" | "GEOADD" | "SETBIT"
+        | "GETBIT" | "BITCOUNT" | "BITOP" | "FT.SEARCH" | "FT.INFO" | "FT._LIST"
+        | "JSON.GET" | "JSON.TYPE" | "JSON.OBJKEYS" | "JSON.ARRLEN" | "JSON.SET" => true,
         _ => false,
     }
 }
@@ -804,12 +1058,27 @@ fn to_redis_driver_config(
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            c.redis_sentinel_username = config
+                .redis_sentinel_username
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             c.redis_sentinel_password = config
                 .redis_sentinel_password
                 .clone()
                 .unwrap_or_default();
-            c.redis_sentinel_tls = config.use_tls;
+            c.redis_sentinel_tls = config.redis_sentinel_tls.unwrap_or(config.use_tls);
         }
+    }
+    if let Some(ca) = config.ca_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        c.ca_cert_path = ca.to_string();
+    }
+    if let Some(cert) = config.client_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        c.client_cert_path = cert.to_string();
+    }
+    if let Some(key) = config.client_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        c.client_key_path = key.to_string();
     }
     if config.use_tls && config.tls_insecure.unwrap_or(false) {
         c.url_params = Some("insecure=true".to_string());
@@ -1125,6 +1394,315 @@ pub fn check_sql_risk(engine: NativeEngineKind, sql: String) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeSqlDiagnostic {
+    pub message: String,
+    pub severity: String,
+    pub start_line: u32,
+    pub start_column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeSqlErrorLocation {
+    pub clean_message: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeDmlPreviewResult {
+    pub preview_sql: String,
+    pub operation: String,
+    pub has_new_value_columns: bool,
+    pub target_table: Option<String>,
+    pub target_schema: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeQueryEditability {
+    pub editable: bool,
+    pub table_name: Option<String>,
+    pub schema: Option<String>,
+    pub database: Option<String>,
+    pub select_star: bool,
+    pub editable_result_columns: Vec<String>,
+    pub reason: Option<String>,
+}
+
+fn sql_dialect_name(engine: NativeEngineKind) -> &'static str {
+    match engine {
+        NativeEngineKind::MySql | NativeEngineKind::MariaDb => "mysql",
+        NativeEngineKind::PostgreSql => "postgres",
+        NativeEngineKind::Sqlite => "sqlite",
+        NativeEngineKind::Redis => "generic",
+    }
+}
+
+fn line_col_offset_at(sql: &str, byte_offset: usize) -> (usize, usize) {
+    let prefix = &sql[..byte_offset.min(sql.len())];
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn shift_span(span: sql_analysis::SqlTextSpan, base_line: usize, base_col: usize) -> (u32, u32, u32, u32) {
+    let start_line = base_line + span.start_line.saturating_sub(1);
+    let end_line = base_line + span.end_line.saturating_sub(1);
+    let start_col = if span.start_line <= 1 {
+        base_col + span.start_column.saturating_sub(1)
+    } else {
+        span.start_column
+    };
+    let end_col = if span.end_line <= 1 {
+        base_col + span.end_column.saturating_sub(1)
+    } else {
+        span.end_column
+    };
+    (start_line as u32, start_col as u32, end_line as u32, end_col as u32)
+}
+
+#[uniffi::export]
+pub fn analyze_sql_diagnostics(engine: NativeEngineKind, sql: String) -> Vec<NativeSqlDiagnostic> {
+    if matches!(engine, NativeEngineKind::Redis) || sql.trim().is_empty() {
+        return Vec::new();
+    }
+    let dialect = sql_dialect_name(engine);
+    let mut out: Vec<NativeSqlDiagnostic> = sql_syntax::analyze_sql_syntax(&sql, Some(dialect))
+        .into_iter()
+        .map(|d| NativeSqlDiagnostic {
+            message: d.message,
+            severity: d.severity,
+            start_line: d.span.start_line as u32,
+            start_column: d.span.start_column as u32,
+            end_line: d.span.end_line as u32,
+            end_column: d.span.end_column as u32,
+        })
+        .collect();
+
+    // Add AST scope warnings (unknown table qualifiers & GROUP BY violations) per statement
+    let db_type = to_dbx_database_type(engine);
+    for range in sql_core::statement_ranges_for_database(&sql, db_type) {
+        if range.text.trim().is_empty() {
+            continue;
+        }
+        if let Ok(refs) = sql_analysis::analyze_sql_references(&range.text, Some(dialect)) {
+            let (base_line, base_col) = line_col_offset_at(&sql, range.start);
+            for uq in refs.unknown_qualifiers {
+                let (sl, sc, el, ec) = shift_span(uq.span, base_line, base_col);
+                out.push(NativeSqlDiagnostic {
+                    message: format!("未声明的表或别名限定符：{}", uq.qualifier),
+                    severity: "warning".to_string(),
+                    start_line: sl,
+                    start_column: sc,
+                    end_line: el,
+                    end_column: ec,
+                });
+            }
+            for gv in refs.group_by_violations {
+                let (sl, sc, el, ec) = shift_span(gv.span, base_line, base_col);
+                let col_label = match gv.qualifier {
+                    Some(q) => format!("{q}.{}", gv.column),
+                    None => gv.column,
+                };
+                out.push(NativeSqlDiagnostic {
+                    message: format!("列「{col_label}」未出现在 GROUP BY 子句或聚合函数中"),
+                    severity: "warning".to_string(),
+                    start_line: sl,
+                    start_column: sc,
+                    end_line: el,
+                    end_column: ec,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[uniffi::export]
+pub fn parse_sql_error_location(message: String, sql: String) -> NativeSqlErrorLocation {
+    let (clean, pos) = sql_error_position::take_message_position(&message, &sql);
+    if let Some(p) = pos {
+        return NativeSqlErrorLocation {
+            clean_message: clean,
+            line: Some(p.line),
+            column: Some(p.column),
+            offset: Some(p.offset),
+        };
+    }
+
+    // Fallback: extract "(第 X 行，第 Y 列)" or MySQL "at line X"
+    if let Some(start) = clean.rfind("(第 ") {
+        let tail = &clean[start + "(第 ".len()..];
+        if let Some(row_end) = tail.find(" 行，第 ") {
+            let row_str = &tail[..row_end];
+            let after_row = &tail[row_end + " 行，第 ".len()..];
+            if let Some(col_end) = after_row.find(" 列)") {
+                let col_str = &after_row[..col_end];
+                if let (Ok(line), Ok(col)) = (row_str.trim().parse::<u32>(), col_str.trim().parse::<u32>()) {
+                    return NativeSqlErrorLocation {
+                        clean_message: clean,
+                        line: Some(line),
+                        column: Some(col),
+                        offset: None,
+                    };
+                }
+            }
+        }
+    }
+    let lower = clean.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("at line ") {
+        let num_str: String = clean[idx + "at line ".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(line) = num_str.parse::<u32>() {
+            return NativeSqlErrorLocation {
+                clean_message: clean,
+                line: Some(line),
+                column: Some(1),
+                offset: None,
+            };
+        }
+    }
+    if let Some(idx) = lower.find("line ") {
+        let after = &clean[idx + "line ".len()..];
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !num_str.is_empty() && after[num_str.len()..].starts_with(':') {
+            if let Ok(line) = num_str.parse::<u32>() {
+                return NativeSqlErrorLocation {
+                    clean_message: clean,
+                    line: Some(line),
+                    column: Some(1),
+                    offset: None,
+                };
+            }
+        }
+    }
+
+    NativeSqlErrorLocation {
+        clean_message: clean,
+        line: None,
+        column: None,
+        offset: None,
+    }
+}
+
+#[uniffi::export]
+pub fn build_dml_preview_sql(
+    engine: NativeEngineKind,
+    sql: String,
+    columns: Option<Vec<String>>,
+) -> Result<NativeDmlPreviewResult, DbxError> {
+    if matches!(engine, NativeEngineKind::Redis) {
+        return Err(DbxError::Unsupported {
+            message: "Redis 不支持 DML 变更预览".to_string(),
+        });
+    }
+    let opts = dml_preview_sql::DmlChangePreviewSqlOptions {
+        sql,
+        database_type: Some(sql_dialect_name(engine).to_string()),
+        identifier_quote: None,
+        columns,
+    };
+    let res = dml_preview_sql::build_dml_change_preview_sql(opts)
+        .map_err(|e| DbxError::Query { message: e })?;
+    let first_table = res.tables.first();
+    Ok(NativeDmlPreviewResult {
+        preview_sql: res.sql,
+        operation: res.operation,
+        has_new_value_columns: res.has_new_value_columns,
+        target_table: first_table.and_then(|t| t.table.clone()),
+        target_schema: first_table.and_then(|t| t.schema.clone().or_else(|| t.database.clone())),
+    })
+}
+
+#[uniffi::export]
+pub fn analyze_query_editability(sql: String) -> NativeQueryEditability {
+    let res = sql_editability::analyze_editable_query_editability(&sql);
+    let reason_text = res.reason.map(|r| match r {
+        sql_editability::QueryEditabilityReason::NotSelect => "非 SELECT 查询结果，无法直接编辑",
+        sql_editability::QueryEditabilityReason::Cte => "包含 WITH (CTE) 表达式，结果集为只读",
+        sql_editability::QueryEditabilityReason::SetOperation => "包含 UNION / INTERSECT / EXCEPT 集合运算，结果集为只读",
+        sql_editability::QueryEditabilityReason::Aggregation => "包含聚合函数或 GROUP BY，结果集为只读",
+        sql_editability::QueryEditabilityReason::ExternalSource => "查询来源为外部数据源，结果集为只读",
+        sql_editability::QueryEditabilityReason::ComplexSource => "包含多表 JOIN 或子查询，结果集为只读",
+        sql_editability::QueryEditabilityReason::ComputedColumns => "查询仅包含计算列/表达式，无可直接回写的基础列",
+        sql_editability::QueryEditabilityReason::NoTable => "查询未引用数据表，结果集为只读",
+        sql_editability::QueryEditabilityReason::NoPrimaryKey => "目标表无主键，结果集为只读",
+        sql_editability::QueryEditabilityReason::PrimaryKeyNotReturned => "查询结果未包含主键列，无法安全回写修改",
+        sql_editability::QueryEditabilityReason::AliasedColumns => "包含不支持回写的列别名",
+        sql_editability::QueryEditabilityReason::MetadataUnavailable => "无法获取目标表列元数据",
+    }.to_string());
+
+    if let Some(info) = res.analysis {
+        let editable_cols: Vec<String> = info
+            .columns
+            .iter()
+            .filter(|c| c.source_name.is_some() && !c.star)
+            .map(|c| c.result_name.clone())
+            .collect();
+        NativeQueryEditability {
+            editable: res.editable,
+            table_name: Some(info.table_name),
+            schema: info.schema,
+            database: info.catalog,
+            select_star: info.select_star,
+            editable_result_columns: editable_cols,
+            reason: reason_text,
+        }
+    } else {
+        NativeQueryEditability {
+            editable: false,
+            table_name: None,
+            schema: None,
+            database: None,
+            select_star: false,
+            editable_result_columns: Vec::new(),
+            reason: reason_text,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn find_sql_statement_at_cursor(engine: NativeEngineKind, sql: String, utf16_offset: u32) -> String {
+    if matches!(engine, NativeEngineKind::Redis) {
+        return sql;
+    }
+    sql_core::find_statement_at_cursor_for_database(
+        &sql,
+        utf16_offset as usize,
+        to_dbx_database_type(engine),
+    )
+}
+
+#[uniffi::export]
+pub fn decode_sql_file_bytes(bytes: Vec<u8>, encoding: String) -> Result<String, DbxError> {
+    sql_core::decode_sql_file_bytes_with_encoding(&bytes, &encoding)
+        .map_err(|e| DbxError::Query { message: e })
+}
+
+#[uniffi::export]
+pub fn is_read_only_sql(engine: NativeEngineKind, sql: String) -> bool {
+    if matches!(engine, NativeEngineKind::Redis) {
+        return true;
+    }
+    matches!(
+        sql_risk::prove_read_only_for_database(&sql, to_dbx_database_type(engine)),
+        sql_risk::ReadProof::ProvenReadOnly
+    )
+}
+
 fn format_mysql_tx_error(err: mysql_driver::MySqlTransactionError) -> String {
     match err {
         mysql_driver::MySqlTransactionError::Server { code, message, state } => {
@@ -1427,7 +2005,15 @@ impl DbxNativeEngine {
                         false,
                     )
                     .await
-                    .map_err(|e| DbxError::Query { message: e })?
+                    .map_err(|e| {
+                        let (clean, pos) = dbx_sql_core::sql_error_position::take_message_position(&e, &sql);
+                        let msg = if let Some(p) = pos {
+                            format!("{clean} (第 {} 行，第 {} 列)", p.line, p.column)
+                        } else {
+                            clean
+                        };
+                        DbxError::Query { message: msg }
+                    })?
                 } else {
                     pg_driver::execute_query_with_max_rows_and_cancel(
                         &p,
@@ -1439,7 +2025,15 @@ impl DbxNativeEngine {
                         false,
                     )
                     .await
-                    .map_err(|e| DbxError::Query { message: e })?
+                    .map_err(|e| {
+                        let (clean, pos) = dbx_sql_core::sql_error_position::take_message_position(&e, &sql);
+                        let msg = if let Some(p) = pos {
+                            format!("{clean} (第 {} 行，第 {} 列)", p.line, p.column)
+                        } else {
+                            clean
+                        };
+                        DbxError::Query { message: msg }
+                    })?
                 }
             }
             ActivePool::Sqlite(_) => unreachable!("handled above"),
@@ -1493,6 +2087,18 @@ impl DbxNativeEngine {
         for entry in removed {
             entry.cancel_token.cancel();
         }
+        let removed_monitors: Vec<Arc<MonitorSessionEntry>> = {
+            let mut guard = self.monitor_sessions.write().await;
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.connection_id == connection_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for entry in removed_monitors {
+            entry.cancel_token.cancel();
+        }
     }
 }
 
@@ -1505,20 +2111,49 @@ impl DbxNativeEngine {
             active_queries: std::sync::Mutex::new(HashMap::new()),
             tx_sessions: RwLock::new(HashMap::new()),
             pubsub_sessions: Arc::new(RwLock::new(HashMap::new())),
+            monitor_sessions: Arc::new(RwLock::new(HashMap::new())),
+            http_tunnels: Arc::new(dbx_driver_support::http_tunnel::HttpTunnelManager::new()),
         })
     }
 
     pub async fn connect(&self, config: NativeConnectionConfig) -> Result<String, DbxError> {
-        let (eff_host, eff_port, tunnel) = resolve_endpoint(&config).await?;
+        let http_key = format!("conn::{}", config.id);
+        // Stop any previous HTTP tunnel for this connection id before opening a new one
+        self.http_tunnels.stop_tunnel(&http_key).await;
+        let (eff_host, eff_port, tunnel, http_tunnel_id) =
+            resolve_endpoint(&config, &self.http_tunnels, &http_key).await?;
         let url = build_connection_url(&config, &eff_host, eff_port, None);
-        let timeout = Duration::from_secs(10);
+        let timeout = Duration::from_secs(config.connect_timeout_secs.unwrap_or(10).clamp(3, 120));
+        let ca_cert = config
+            .ca_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let init_queries: Vec<String> = config
+            .init_script
+            .as_deref()
+            .map(|s| {
+                s.split(';')
+                    .map(str::trim)
+                    .filter(|stmt| !stmt.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let pool = match config.engine {
+        let pool_res: Result<ActivePool, DbxError> = match config.engine {
             NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
-                let p = mysql_driver::connect(&url, timeout)
-                    .await
-                    .map_err(|e| DbxError::Connection { message: e })?;
-                ActivePool::MySql(p)
+                let p = mysql_driver::connect_with_ca_cert_pool_limit_idle_and_setup(
+                    &url,
+                    ca_cert,
+                    timeout,
+                    10,
+                    None,
+                    &init_queries,
+                )
+                .await
+                .map_err(|e| DbxError::Connection { message: e })?;
+                Ok(ActivePool::MySql(p))
             }
             NativeEngineKind::PostgreSql => {
                 let default_db = config
@@ -1531,6 +2166,9 @@ impl DbxNativeEngine {
                 let p = pg_driver::connect(&url, timeout)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
+                for stmt in &init_queries {
+                    let _ = pg_driver::execute_query(&p, stmt).await;
+                }
                 let mut map = HashMap::new();
                 map.insert(
                     default_db.clone(),
@@ -1539,12 +2177,12 @@ impl DbxNativeEngine {
                         last_used: AtomicU64::new(1),
                     },
                 );
-                ActivePool::PostgreSql {
+                Ok(ActivePool::PostgreSql {
                     default_db,
                     pools: RwLock::new(map),
                     access_seq: AtomicU64::new(1),
                     init_lock: tokio::sync::Mutex::new(()),
-                }
+                })
             }
             NativeEngineKind::Sqlite => {
                 let path = sqlite_driver::resolve_sqlite_path(&config)
@@ -1552,19 +2190,32 @@ impl DbxNativeEngine {
                 let p = sqlite_driver::connect(path)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
-                ActivePool::Sqlite(p)
+                for stmt in &init_queries {
+                    let _ = sqlite_driver::execute_sql(
+                        Arc::clone(&p.conn),
+                        Arc::clone(&p.interrupt_handle),
+                        stmt.clone(),
+                        None,
+                        1024 * 1024,
+                        None,
+                    )
+                    .await;
+                }
+                Ok(ActivePool::Sqlite(p))
             }
             NativeEngineKind::Redis => {
                 let mode = config.redis_mode.unwrap_or(NativeRedisMode::Standalone);
                 match mode {
                     NativeRedisMode::Standalone => {
-                        let conn = redis_driver::connect(&url, timeout)
-                            .await
-                            .map_err(|e| DbxError::Connection { message: e })?;
+                        let driver_cfg = to_redis_driver_config(&config, &eff_host, eff_port);
+                        let direct =
+                            redis_driver::connect_standalone(&driver_cfg, &eff_host, eff_port, timeout)
+                                .await
+                                .map_err(|e| DbxError::Connection { message: e })?;
+                        let conn = direct.lock().await.clone();
                         let initial_db = parse_redis_db_index(config.database.as_deref());
-                        ActivePool::Redis(RedisActivePool::Direct(RedisDirectPool::new(
-                            initial_db,
-                            conn,
+                        Ok(ActivePool::Redis(RedisActivePool::Direct(
+                            RedisDirectPool::new(initial_db, conn),
                         )))
                     }
                     NativeRedisMode::Sentinel => {
@@ -1579,9 +2230,8 @@ impl DbxNativeEngine {
                                 .await
                                 .map_err(|e| DbxError::Connection { message: e })?;
                         }
-                        ActivePool::Redis(RedisActivePool::Direct(RedisDirectPool::new(
-                            initial_db,
-                            conn,
+                        Ok(ActivePool::Redis(RedisActivePool::Direct(
+                            RedisDirectPool::new(initial_db, conn),
                         )))
                     }
                     NativeRedisMode::Cluster => {
@@ -1589,9 +2239,19 @@ impl DbxNativeEngine {
                         let cluster_pool = redis_driver::connect_cluster(&driver_cfg)
                             .await
                             .map_err(|e| DbxError::Connection { message: e })?;
-                        ActivePool::Redis(RedisActivePool::Cluster(cluster_pool))
+                        Ok(ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)))
                     }
                 }
+            }
+        };
+
+        let pool = match pool_res {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(id) = http_tunnel_id.as_deref() {
+                    self.http_tunnels.stop_tunnel(id).await;
+                }
+                return Err(err);
             }
         };
 
@@ -1601,6 +2261,7 @@ impl DbxNativeEngine {
             effective_port: eff_port,
             pool,
             _tunnel: tunnel,
+            http_tunnel_id,
         });
 
         let previous = self.pools.write().await.remove(&config.id);
@@ -1620,17 +2281,35 @@ impl DbxNativeEngine {
         self.close_pubsub_sessions_for_connection(&connection_id).await;
         let removed = self.pools.write().await.remove(&connection_id);
         if let Some(entry) = removed {
+            if let Some(id) = entry.http_tunnel_id.as_deref() {
+                self.http_tunnels.stop_tunnel(id).await;
+            }
             close_connection_entry(entry).await;
         }
     }
 
     pub async fn test_connection(&self, config: NativeConnectionConfig) -> Result<String, DbxError> {
-        let (eff_host, eff_port, _tunnel) = resolve_endpoint(&config).await?;
+        let test_key = format!(
+            "test::{}::{}",
+            config.id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let (eff_host, eff_port, _tunnel, http_tunnel_id) =
+            resolve_endpoint(&config, &self.http_tunnels, &test_key).await?;
         let url = build_connection_url(&config, &eff_host, eff_port, None);
-        let timeout = Duration::from_secs(8);
-        match config.engine {
+        let timeout = Duration::from_secs(config.connect_timeout_secs.unwrap_or(8).clamp(3, 60));
+        let ca_cert = config
+            .ca_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let result: Result<String, DbxError> = match config.engine {
             NativeEngineKind::MySql | NativeEngineKind::MariaDb => {
-                let pool = mysql_driver::connect_with_ca_cert_and_pool_limit(&url, None, timeout, 1)
+                let pool = mysql_driver::connect_with_ca_cert_and_pool_limit(&url, ca_cert, timeout, 1)
                     .await
                     .map_err(|e| DbxError::Connection { message: e })?;
                 let res = mysql_driver::list_databases(&pool).await;
@@ -1658,10 +2337,13 @@ impl DbxNativeEngine {
                 let mode = config.redis_mode.unwrap_or(NativeRedisMode::Standalone);
                 match mode {
                     NativeRedisMode::Standalone => {
-                        let mut conn = redis_driver::connect(&url, timeout)
-                            .await
-                            .map_err(|e| DbxError::Connection { message: e })?;
-                        let dbs = redis_driver::list_databases(&mut conn)
+                        let driver_cfg = to_redis_driver_config(&config, &eff_host, eff_port);
+                        let direct =
+                            redis_driver::connect_standalone(&driver_cfg, &eff_host, eff_port, timeout)
+                                .await
+                                .map_err(|e| DbxError::Connection { message: e })?;
+                        let mut conn = direct.lock().await;
+                        let dbs = redis_driver::list_databases(&mut *conn)
                             .await
                             .map_err(|e| DbxError::Connection { message: e })?;
                         Ok(format!("OK ({} Redis DBs)", dbs.len()))
@@ -1689,7 +2371,12 @@ impl DbxNativeEngine {
                     }
                 }
             }
+        };
+
+        if let Some(id) = http_tunnel_id.as_deref() {
+            self.http_tunnels.stop_tunnel(id).await;
         }
+        result
     }
 
     pub async fn list_databases(&self, connection_id: String) -> Result<Vec<NativeDatabaseInfo>, DbxError> {
@@ -2597,6 +3284,25 @@ impl DbxNativeEngine {
             .map_err(|message| DbxError::Connection { message })
     }
 
+    pub fn list_ssh_known_hosts(&self) -> Result<Vec<NativeSshKnownHost>, DbxError> {
+        let entries = ssh_tunnel::list_known_hosts()
+            .map_err(|message| DbxError::Connection { message })?;
+        Ok(entries
+            .into_iter()
+            .map(|e| NativeSshKnownHost {
+                line_number: e.line_number,
+                host_pattern: e.host_pattern,
+                key_type: e.key_type,
+                fingerprint: e.fingerprint,
+            })
+            .collect())
+    }
+
+    pub fn remove_ssh_known_host(&self, line_number: u32) -> Result<(), DbxError> {
+        ssh_tunnel::remove_known_host(line_number)
+            .map_err(|message| DbxError::Connection { message })
+    }
+
     pub async fn execute_sql_transaction(
         &self,
         connection_id: String,
@@ -3102,7 +3808,15 @@ impl DbxNativeEngine {
 
                     match query_res {
                         Some(Ok(res)) => (Ok(res), false),
-                        Some(Err(e)) => (Err(DbxError::Query { message: e }), false),
+                        Some(Err(e)) => {
+                            let (clean, pos) = dbx_sql_core::sql_error_position::take_message_position(&e, &sql);
+                            let msg = if let Some(p) = pos {
+                                format!("{clean} (第 {} 行，第 {} 列)", p.line, p.column)
+                            } else {
+                                clean
+                            };
+                            (Err(DbxError::Query { message: msg }), false)
+                        }
                         None => {
                             let taken = conn_guard.take();
                             drop(conn_guard);
@@ -3574,6 +4288,8 @@ impl DbxNativeEngine {
         let mut truncated = false;
         let mut total_bytes: Option<u64> = None;
         let mut total_count: Option<u64> = None;
+        let mut next_cursor: Option<u64> = None;
+        let mut stream_next_cursor: Option<String> = None;
         let value_text = match &val.data {
             redis_driver::RedisValueData::String {
                 content,
@@ -3587,10 +4303,35 @@ impl DbxNativeEngine {
                 total_bytes = *tb;
                 decoded
             }
-            redis_driver::RedisValueData::Json { value } => value.clone(),
-            redis_driver::RedisValueData::Hash { items, total, .. } => {
+            redis_driver::RedisValueData::Bitmap {
+                content,
+                total_bytes: tb,
+                truncated: is_trunc,
+                set_bits,
+            } => {
+                let (decoded, binary) = decode_redis_blob_with_flag(content);
+                is_binary = binary || true;
+                raw_base64 = Some(content.raw_base64.clone());
+                truncated = *is_trunc;
+                total_bytes = *tb;
+                total_count = *set_bits;
+                decoded
+            }
+            redis_driver::RedisValueData::HyperLogLog { count } => {
+                total_count = *count;
+                match count {
+                    Some(c) => format!("HyperLogLog 估算基数 (PFCOUNT): {c}"),
+                    None => "HyperLogLog（无法获取基数）".to_string(),
+                }
+            }
+            redis_driver::RedisValueData::Json { value } => {
+                total_bytes = Some(value.len() as u64);
+                value.clone()
+            }
+            redis_driver::RedisValueData::Hash { items, total, scan_cursor } => {
                 total_count = Some(*total);
-                truncated = (items.len() as u64) < *total;
+                next_cursor = *scan_cursor;
+                truncated = scan_cursor.is_some() || (items.len() as u64) < *total;
                 let mut obj = serde_json::Map::new();
                 for item in items {
                     let f = decode_redis_blob(&item.field);
@@ -3601,13 +4342,16 @@ impl DbxNativeEngine {
                         value: v,
                         score: None,
                         index: None,
+                        field_ttl: item.field_ttl,
+                        value_raw_base64: Some(item.value.raw_base64.clone()),
                     });
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::List { items, total, .. } => {
+            redis_driver::RedisValueData::List { items, total, scan_cursor } => {
                 total_count = Some(*total);
-                truncated = (items.len() as u64) < *total;
+                next_cursor = *scan_cursor;
+                truncated = scan_cursor.is_some() || (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.value);
@@ -3617,13 +4361,16 @@ impl DbxNativeEngine {
                         value: v,
                         score: None,
                         index: Some(item.index as i64),
+                        field_ttl: None,
+                        value_raw_base64: Some(item.value.raw_base64.clone()),
                     });
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::Set { items, total, .. } => {
+            redis_driver::RedisValueData::Set { items, total, scan_cursor } => {
                 total_count = Some(*total);
-                truncated = (items.len() as u64) < *total;
+                next_cursor = *scan_cursor;
+                truncated = scan_cursor.is_some() || (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.member);
@@ -3633,13 +4380,16 @@ impl DbxNativeEngine {
                         value: v,
                         score: None,
                         index: None,
+                        field_ttl: None,
+                        value_raw_base64: Some(item.member.raw_base64.clone()),
                     });
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
             }
-            redis_driver::RedisValueData::Zset { items, total, .. } => {
+            redis_driver::RedisValueData::Zset { items, total, scan_cursor } => {
                 total_count = Some(*total);
-                truncated = (items.len() as u64) < *total;
+                next_cursor = *scan_cursor;
+                truncated = scan_cursor.is_some() || (items.len() as u64) < *total;
                 let mut arr = Vec::new();
                 for item in items {
                     let v = decode_redis_blob(&item.member);
@@ -3653,6 +4403,8 @@ impl DbxNativeEngine {
                         value: v,
                         score: s,
                         index: None,
+                        field_ttl: None,
+                        value_raw_base64: Some(item.member.raw_base64.clone()),
                     });
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
@@ -3660,11 +4412,14 @@ impl DbxNativeEngine {
             redis_driver::RedisValueData::Stream {
                 entries: stream_entries,
                 total,
-                ..
+                next_cursor: s_next,
             } => {
                 total_count = *total;
+                stream_next_cursor = s_next.clone();
                 if let Some(t) = *total {
-                    truncated = (stream_entries.len() as u64) < t;
+                    truncated = s_next.is_some() || (stream_entries.len() as u64) < t;
+                } else {
+                    truncated = s_next.is_some();
                 }
                 let mut arr = Vec::new();
                 for item in stream_entries {
@@ -3683,6 +4438,8 @@ impl DbxNativeEngine {
                         value: fields_json,
                         score: None,
                         index: None,
+                        field_ttl: None,
+                        value_raw_base64: None,
                     });
                 }
                 serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
@@ -3702,6 +4459,8 @@ impl DbxNativeEngine {
             truncated,
             total_bytes,
             total_count,
+            next_cursor,
+            stream_next_cursor,
         })
     }
 
@@ -4295,6 +5054,1037 @@ impl DbxNativeEngine {
             session.cancel_token.cancel();
         }
     }
+
+    // MARK: - M4 Redis Advanced Operations
+
+    pub async fn redis_json_set(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        value: String,
+        ttl: Option<i64>,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_json_set").await?;
+                redis_driver::json_set(&mut conn, &key_bytes, &value, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::json_set(&mut conn, &key_bytes, &value, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_json_set is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_list_push_with_side(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        value: String,
+        ttl: Option<i64>,
+        push_left: bool,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let side = if push_left {
+            redis_driver::ListPushSide::Left
+        } else {
+            redis_driver::ListPushSide::Right
+        };
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_list_push_with_side").await?;
+                redis_driver::list_push(&mut conn, &key_bytes, &value, ttl, side)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::list_push(&mut conn, &key_bytes, &value, ttl, side)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_list_push_with_side is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_hash_field_update(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        old_field: String,
+        new_field: String,
+        value: String,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_hash_field_update").await?;
+                redis_driver::hash_field_update(&mut conn, &key_bytes, &old_field, &new_field, &value)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::hash_field_update(&mut conn, &key_bytes, &old_field, &new_field, &value)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_hash_field_update is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_set_hash_field_ttl(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        field: String,
+        ttl: i64,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_hash_field_ttl").await?;
+                redis_driver::set_hash_field_ttl(&mut conn, &key_bytes, &field, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::set_hash_field_ttl(&mut conn, &key_bytes, &field, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_set_hash_field_ttl is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_zset_update(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        original_member: String,
+        expected_score: String,
+        member: String,
+        score: String,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_zset_update").await?;
+                redis_driver::zset_update(&mut conn, &key_bytes, &original_member, &expected_score, &member, &score)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::zset_update(&mut conn, &key_bytes, &original_member, &expected_score, &member, &score)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_zset_update is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_stream_add_fields(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        entry_id: String,
+        fields_json: String,
+        ttl: Option<i64>,
+    ) -> Result<(), DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let effective_id = if entry_id.trim().is_empty() { "*" } else { entry_id.trim() };
+        let parsed: serde_json::Value = serde_json::from_str(&fields_json)
+            .map_err(|e| DbxError::Query { message: format!("Stream 字段 JSON 无效: {e}") })?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        if let Some(obj) = parsed.as_object() {
+            for (k, v) in obj {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                pairs.push((k.clone(), val_str));
+            }
+        }
+        if pairs.is_empty() {
+            return Err(DbxError::Query {
+                message: "请至少提供一个 Stream 字段键值对".into(),
+            });
+        }
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_stream_add_fields").await?;
+                redis_driver::stream_add(&mut conn, &key_bytes, effective_id, &pairs, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::stream_add(&mut conn, &key_bytes, effective_id, &pairs, ttl)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_stream_add_fields is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_stream_del(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        entry_ids: Vec<String>,
+    ) -> Result<u64, DbxError> {
+        if entry_ids.is_empty() {
+            return Ok(0);
+        }
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let mut cmd = redis::cmd("XDEL");
+        cmd.arg(key_bytes.as_slice());
+        for id in &entry_ids {
+            cmd.arg(id.as_str());
+        }
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_stream_del").await?;
+                cmd.query_async::<u64>(&mut conn)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e.to_string() })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                cmd.query_async::<u64>(&mut conn)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e.to_string() })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_stream_del is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_stream_trim(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        max_len: u64,
+        approximate: bool,
+    ) -> Result<u64, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let mut cmd = redis::cmd("XTRIM");
+        cmd.arg(key_bytes.as_slice()).arg("MAXLEN");
+        if approximate {
+            cmd.arg("~");
+        }
+        cmd.arg(max_len);
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_stream_trim").await?;
+                cmd.query_async::<u64>(&mut conn)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e.to_string() })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                cmd.query_async::<u64>(&mut conn)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e.to_string() })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_stream_trim is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_get_stream_page(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        cursor: Option<String>,
+        newest_first: bool,
+    ) -> Result<NativeRedisStreamPage, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let page = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_stream_page").await?;
+                redis_driver::get_stream_entries_page_with_order(&mut conn, &key_bytes, cursor.as_deref(), newest_first)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::get_stream_entries_page_with_order(&mut conn, &key_bytes, cursor.as_deref(), newest_first)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_get_stream_page is only valid for Redis connections".into(),
+                })
+            }
+        };
+        let entries = page
+            .entries
+            .into_iter()
+            .map(|item| {
+                let mut field_map = serde_json::Map::new();
+                for f in item.fields {
+                    field_map.insert(f.field, serde_json::Value::String(f.value));
+                }
+                let fields_json = serde_json::to_string(&serde_json::Value::Object(field_map))
+                    .unwrap_or_else(|_| "{}".to_string());
+                NativeRedisEntry {
+                    field: Some(item.id),
+                    value: fields_json,
+                    score: None,
+                    index: None,
+                    field_ttl: None,
+                    value_raw_base64: None,
+                }
+            })
+            .collect();
+        Ok(NativeRedisStreamPage {
+            entries,
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    pub async fn redis_get_stream_groups(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+    ) -> Result<Vec<NativeRedisStreamGroup>, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let groups = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_stream_groups").await?;
+                redis_driver::get_stream_groups(&mut conn, &key_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::get_stream_groups(&mut conn, &key_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_get_stream_groups is only valid for Redis connections".into(),
+                })
+            }
+        };
+        Ok(groups
+            .into_iter()
+            .map(|g| NativeRedisStreamGroup {
+                name: decode_redis_blob(&g.name),
+                consumers: g.consumers,
+                pending: g.pending,
+                last_delivered_id: g.last_delivered_id,
+                entries_read: g.entries_read,
+                lag: g.lag,
+            })
+            .collect())
+    }
+
+    pub async fn redis_get_stream_consumers(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        group: String,
+    ) -> Result<Vec<NativeRedisStreamConsumer>, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let consumers = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_stream_consumers").await?;
+                redis_driver::get_stream_consumers(&mut conn, &key_bytes, group.as_bytes())
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::get_stream_consumers(&mut conn, &key_bytes, group.as_bytes())
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_get_stream_consumers is only valid for Redis connections".into(),
+                })
+            }
+        };
+        Ok(consumers
+            .into_iter()
+            .map(|c| NativeRedisStreamConsumer {
+                name: decode_redis_blob(&c.name),
+                pending: c.pending,
+                idle_ms: c.idle_ms,
+                inactive_ms: c.inactive_ms,
+            })
+            .collect())
+    }
+
+    pub async fn redis_get_stream_pending(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        group: String,
+        cursor: Option<String>,
+        consumer: Option<String>,
+    ) -> Result<NativeRedisStreamPendingPage, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let consumer_bytes = consumer.as_deref().filter(|s| !s.is_empty()).map(|s| s.as_bytes());
+        let page = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_stream_pending").await?;
+                redis_driver::get_stream_pending_page(&mut conn, &key_bytes, group.as_bytes(), cursor.as_deref(), consumer_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::get_stream_pending_page(&mut conn, &key_bytes, group.as_bytes(), cursor.as_deref(), consumer_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_get_stream_pending is only valid for Redis connections".into(),
+                })
+            }
+        };
+        Ok(NativeRedisStreamPendingPage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|e| NativeRedisStreamPendingEntry {
+                    id: e.id,
+                    consumer: decode_redis_blob(&e.consumer),
+                    idle_ms: e.idle_ms,
+                    deliveries: e.deliveries,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    pub async fn redis_load_more_collection(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+        key_type: String,
+        cursor: u64,
+        count: u32,
+        filter_query: Option<String>,
+        sort_direction: Option<String>,
+    ) -> Result<NativeRedisCollectionPage, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let page = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_load_more_collection").await?;
+                redis_driver::load_more_collection(
+                    &mut conn,
+                    &key_bytes,
+                    &key_type,
+                    cursor,
+                    count.max(1) as usize,
+                    filter_query.as_deref(),
+                    sort_direction.as_deref(),
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::load_more_collection(
+                    &mut conn,
+                    &key_bytes,
+                    &key_type,
+                    cursor,
+                    count.max(1) as usize,
+                    filter_query.as_deref(),
+                    sort_direction.as_deref(),
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_load_more_collection is only valid for Redis connections".into(),
+                })
+            }
+        };
+
+        let (entries, next_cursor) = match page {
+            redis_driver::RedisCollectionPage::Hash { items, scan_cursor } => (
+                items
+                    .into_iter()
+                    .map(|item| NativeRedisEntry {
+                        field: Some(decode_redis_blob(&item.field)),
+                        value: decode_redis_blob(&item.value),
+                        score: None,
+                        index: None,
+                        field_ttl: item.field_ttl,
+                        value_raw_base64: Some(item.value.raw_base64),
+                    })
+                    .collect(),
+                scan_cursor,
+            ),
+            redis_driver::RedisCollectionPage::List { items, scan_cursor } => (
+                items
+                    .into_iter()
+                    .map(|item| NativeRedisEntry {
+                        field: None,
+                        value: decode_redis_blob(&item.value),
+                        score: None,
+                        index: Some(item.index as i64),
+                        field_ttl: None,
+                        value_raw_base64: Some(item.value.raw_base64),
+                    })
+                    .collect(),
+                scan_cursor,
+            ),
+            redis_driver::RedisCollectionPage::Set { items, scan_cursor } => (
+                items
+                    .into_iter()
+                    .map(|item| NativeRedisEntry {
+                        field: None,
+                        value: decode_redis_blob(&item.member),
+                        score: None,
+                        index: None,
+                        field_ttl: None,
+                        value_raw_base64: Some(item.member.raw_base64),
+                    })
+                    .collect(),
+                scan_cursor,
+            ),
+            redis_driver::RedisCollectionPage::Zset { items, scan_cursor } => (
+                items
+                    .into_iter()
+                    .map(|item| NativeRedisEntry {
+                        field: None,
+                        value: decode_redis_blob(&item.member),
+                        score: item.score.parse::<f64>().ok(),
+                        index: None,
+                        field_ttl: None,
+                        value_raw_base64: Some(item.member.raw_base64),
+                    })
+                    .collect(),
+                scan_cursor,
+            ),
+        };
+        Ok(NativeRedisCollectionPage { entries, next_cursor })
+    }
+
+    pub async fn redis_get_raw_value(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        key: String,
+        key_raw_base64: Option<String>,
+    ) -> Result<NativeRedisRawValue, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes = resolve_redis_key_bytes(&key, key_raw_base64.as_deref())?;
+        let blob = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_get_raw_value").await?;
+                redis_driver::get_raw_value(&mut conn, &key_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, &key_bytes, db_index)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                redis_driver::get_raw_value(&mut conn, &key_bytes)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_get_raw_value is only valid for Redis connections".into(),
+                })
+            }
+        };
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &blob.raw_base64)
+            .unwrap_or_default();
+        let (text_lossy, is_binary) = decode_redis_blob_with_flag(&blob);
+        Ok(NativeRedisRawValue {
+            raw_base64: blob.raw_base64,
+            is_binary,
+            text_lossy,
+            byte_len: bytes.len() as u64,
+        })
+    }
+
+    pub async fn redis_delete_keys(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        keys_raw_base64: Vec<String>,
+    ) -> Result<u64, DbxError> {
+        if keys_raw_base64.is_empty() {
+            return Ok(0);
+        }
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes_list: Vec<Vec<u8>> = keys_raw_base64
+            .iter()
+            .map(|raw| redis_driver::redis_key_raw_to_bytes(raw))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DbxError::Query { message: e })?;
+
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_delete_keys").await?;
+                let mut total = 0u64;
+                for chunk in key_bytes_list.chunks(512) {
+                    total += redis_driver::delete_keys(&mut conn, chunk)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                }
+                Ok(total)
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut total = 0u64;
+                for key_bytes in &key_bytes_list {
+                    let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, key_bytes, db_index)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                    redis_driver::delete_key(&mut conn, key_bytes)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                    total += 1;
+                }
+                Ok(total)
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_delete_keys is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_delete_keys_by_pattern(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        pattern: String,
+    ) -> Result<u64, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let mut limit = redis_driver::RedisScanCountLimit::new();
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_delete_keys_by_pattern").await?;
+                redis_driver::delete_keys_by_pattern(
+                    &mut conn,
+                    &pattern,
+                    redis_driver::DELETE_KEYS_BY_PATTERN_SCAN_COUNT,
+                    &mut limit,
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let nodes = redis_driver::cluster_master_nodes(cluster_pool)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                let mut total = 0u64;
+                for node in nodes {
+                    let mut conn = redis_driver::connect_cluster_node_in_db(cluster_pool, &node, db_index)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                    total += redis_driver::delete_keys_by_pattern(
+                        &mut conn,
+                        &pattern,
+                        redis_driver::DELETE_KEYS_BY_PATTERN_SCAN_COUNT,
+                        &mut limit,
+                    )
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                }
+                Ok(total)
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_delete_keys_by_pattern is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    /// Batch sets expiry via Pipeline. `mode`: "persist", "ttl" (seconds), or "expire_at" (unix timestamp seconds).
+    pub async fn redis_set_keys_expiry(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        keys_raw_base64: Vec<String>,
+        mode: String,
+        value: i64,
+    ) -> Result<NativeRedisKeysExpiryResult, DbxError> {
+        if keys_raw_base64.is_empty() {
+            return Ok(NativeRedisKeysExpiryResult {
+                applied: 0,
+                missing_keys: Vec::new(),
+            });
+        }
+        let expiry = match mode.to_ascii_lowercase().as_str() {
+            "persist" => redis_driver::RedisKeysExpiry::Persist,
+            "expire_at" | "at" => redis_driver::RedisKeysExpiry::At(value),
+            _ => {
+                if value < 0 {
+                    redis_driver::RedisKeysExpiry::Persist
+                } else {
+                    redis_driver::RedisKeysExpiry::Ttl(value)
+                }
+            }
+        };
+        let entry = self.get_entry(&connection_id).await?;
+        let key_bytes_list: Vec<Vec<u8>> = keys_raw_base64
+            .iter()
+            .map(|raw| redis_driver::redis_key_raw_to_bytes(raw))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DbxError::Query { message: e })?;
+
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_set_keys_expiry").await?;
+                let res = redis_driver::set_keys_expiry(&mut conn, &key_bytes_list, expiry)
+                    .await
+                    .map_err(|e| DbxError::Query { message: e })?;
+                Ok(NativeRedisKeysExpiryResult {
+                    applied: res.applied as u64,
+                    missing_keys: res.missing_key_raws,
+                })
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut applied = 0u64;
+                let mut missing = Vec::new();
+                for key_bytes in &key_bytes_list {
+                    let mut conn = redis_driver::cluster_key_connection_in_db(cluster_pool, key_bytes, db_index)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                    let res = redis_driver::set_keys_expiry(&mut conn, std::slice::from_ref(key_bytes), expiry)
+                        .await
+                        .map_err(|e| DbxError::Query { message: e })?;
+                    applied += res.applied as u64;
+                    missing.extend(res.missing_key_raws);
+                }
+                Ok(NativeRedisKeysExpiryResult {
+                    applied,
+                    missing_keys: missing,
+                })
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_set_keys_expiry is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    pub async fn redis_scan_values_page(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        cursor: u64,
+        pattern: String,
+        value_query: String,
+        include_key_matches: bool,
+        count: u32,
+    ) -> Result<NativeRedisScanPage, DbxError> {
+        let entry = self.get_entry(&connection_id).await?;
+        let mut limit = redis_driver::RedisScanCountLimit::new();
+        let page = match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_scan_values_page").await?;
+                redis_driver::scan_values_page_with_limit(
+                    &mut conn,
+                    cursor,
+                    &pattern,
+                    &value_query,
+                    include_key_matches,
+                    count.max(1) as usize,
+                    &mut limit,
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e })?
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                redis_driver::scan_cluster_values_page_controlled(
+                    cluster_pool,
+                    db_index,
+                    cursor,
+                    &pattern,
+                    &value_query,
+                    include_key_matches,
+                    count.max(1) as usize,
+                    &mut limit,
+                    redis_driver::RedisValueScanControl::default(),
+                )
+                .await
+                .map_err(|e| DbxError::Query { message: e })?
+                .result
+            }
+            _ => {
+                return Err(DbxError::Unsupported {
+                    message: "redis_scan_values_page is only valid for Redis connections".into(),
+                })
+            }
+        };
+        Ok(NativeRedisScanPage {
+            next_cursor: page.cursor,
+            keys: page
+                .keys
+                .into_iter()
+                .map(|k| NativeRedisKey {
+                    key: k.key_display,
+                    key_raw_base64: k.key_raw,
+                    key_type: k.key_type,
+                    ttl: k.ttl,
+                })
+                .collect(),
+        })
+    }
+
+    /// Pipeline `MEMORY USAGE <key> SAMPLES 5` for a batch of binary-safe base64 keys.
+    pub async fn redis_memory_usage_batch(
+        &self,
+        connection_id: String,
+        db_index: u32,
+        keys_raw_base64: Vec<String>,
+    ) -> Result<Vec<NativeRedisMemoryUsageItem>, DbxError> {
+        if keys_raw_base64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entry = self.get_entry(&connection_id).await?;
+        let decoded_keys: Vec<(String, Vec<u8>)> = keys_raw_base64
+            .into_iter()
+            .filter_map(|raw| redis_driver::redis_key_raw_to_bytes(&raw).ok().map(|b| (raw, b)))
+            .collect();
+
+        match &entry.pool {
+            ActivePool::Redis(RedisActivePool::Direct(_)) => {
+                let mut conn = get_redis_direct_conn(&entry, db_index, "redis_memory_usage_batch").await?;
+                let mut out = Vec::with_capacity(decoded_keys.len());
+                for chunk in decoded_keys.chunks(200) {
+                    let mut pipe = redis::pipe();
+                    for (_, bytes) in chunk {
+                        pipe.cmd("MEMORY").arg("USAGE").arg(bytes.as_slice()).arg("SAMPLES").arg(5);
+                    }
+                    let replies: Vec<Option<u64>> = pipe.query_async(&mut conn).await.unwrap_or_else(|_| vec![None; chunk.len()]);
+                    for ((raw, _), mem) in chunk.iter().zip(replies.into_iter()) {
+                        out.push(NativeRedisMemoryUsageItem {
+                            key_raw_base64: raw.clone(),
+                            bytes: mem,
+                        });
+                    }
+                }
+                Ok(out)
+            }
+            ActivePool::Redis(RedisActivePool::Cluster(cluster_pool)) => {
+                let mut out = Vec::with_capacity(decoded_keys.len());
+                for (raw, bytes) in decoded_keys {
+                    let mem = match redis_driver::cluster_key_connection_in_db(cluster_pool, &bytes, db_index).await {
+                        Ok(mut conn) => redis::cmd("MEMORY")
+                            .arg("USAGE")
+                            .arg(bytes.as_slice())
+                            .arg("SAMPLES")
+                            .arg(5)
+                            .query_async::<Option<u64>>(&mut conn)
+                            .await
+                            .ok()
+                            .flatten(),
+                        Err(_) => None,
+                    };
+                    out.push(NativeRedisMemoryUsageItem {
+                        key_raw_base64: raw,
+                        bytes: mem,
+                    });
+                }
+                Ok(out)
+            }
+            _ => Err(DbxError::Unsupported {
+                message: "redis_memory_usage_batch is only valid for Redis connections".into(),
+            }),
+        }
+    }
+
+    /// Starts a Redis MONITOR streaming session in the background; events are drained via `redis_monitor_poll`.
+    pub async fn redis_monitor_start(
+        &self,
+        connection_id: String,
+        session_id: String,
+    ) -> Result<(), DbxError> {
+        if let Some(prev) = self.monitor_sessions.write().await.remove(&session_id) {
+            prev.cancel_token.cancel();
+        }
+        let entry = self.get_entry(&connection_id).await?;
+        let driver_cfg = to_redis_driver_config(&entry.config, &entry.effective_host, entry.effective_port);
+        let mut monitor = redis_driver::connect_monitor(
+            &driver_cfg,
+            &entry.effective_host,
+            entry.effective_port,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| DbxError::Connection { message: e })?;
+
+        let cancel_token = CancellationToken::new();
+        let messages = Arc::new(std::sync::Mutex::new(MonitorMessageBuffer::new()));
+        let session = Arc::new(MonitorSessionEntry {
+            connection_id,
+            cancel_token: cancel_token.clone(),
+            messages: Arc::clone(&messages),
+        });
+        self.monitor_sessions
+            .write()
+            .await
+            .insert(session_id.clone(), Arc::clone(&session));
+
+        let task_token = cancel_token;
+        let task_messages = messages;
+        let task_sessions = Arc::clone(&self.monitor_sessions);
+        let task_session_ptr = Arc::downgrade(&session);
+
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut stream = monitor.on_message::<String>();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_token.cancelled() => break,
+                    maybe_line = stream.next() => {
+                        let Some(line) = maybe_line else { break };
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        if let Ok(mut guard) = task_messages.lock() {
+                            guard.push(NativeRedisMonitorMessage {
+                                raw_line: line,
+                                timestamp_ms: ts,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(live_session) = task_session_ptr.upgrade() {
+                let mut guard = task_sessions.write().await;
+                if guard
+                    .get(&session_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &live_session))
+                {
+                    guard.remove(&session_id);
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Drains buffered MONITOR lines received since the last poll.
+    pub async fn redis_monitor_poll(&self, session_id: String) -> Vec<NativeRedisMonitorMessage> {
+        let session = {
+            let guard = self.monitor_sessions.read().await;
+            guard.get(&session_id).cloned()
+        };
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        let drained = if let Ok(mut guard) = session.messages.lock() {
+            guard.drain_all()
+        } else {
+            Vec::new()
+        };
+        drained
+    }
+
+    /// Stops and cleans up a Redis MONITOR session.
+    pub async fn redis_monitor_stop(&self, session_id: String) {
+        if let Some(session) = self.monitor_sessions.write().await.remove(&session_id) {
+            session.cancel_token.cancel();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4313,12 +6103,24 @@ mod tests {
             database: database.map(|s| s.to_string()),
             use_tls,
             ssh_tunnel: None,
+            http_tunnel: None,
             redis_mode: None,
             redis_nodes: None,
             redis_sentinel_master: None,
+            redis_sentinel_username: None,
             redis_sentinel_password: None,
+            redis_sentinel_tls: None,
             tls_mode: None,
             tls_insecure: None,
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            legacy_tls: None,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+            keepalive_secs: None,
+            init_script: None,
+            extra_params: None,
         }
     }
 
@@ -4462,12 +6264,24 @@ mod tests {
             database: database.map(|s| s.to_string()),
             use_tls: false,
             ssh_tunnel: None,
+            http_tunnel: None,
             redis_mode: None,
             redis_nodes: None,
             redis_sentinel_master: None,
+            redis_sentinel_username: None,
             redis_sentinel_password: None,
+            redis_sentinel_tls: None,
             tls_mode: None,
             tls_insecure: None,
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            legacy_tls: None,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+            keepalive_secs: None,
+            init_script: None,
+            extra_params: None,
         }
     }
 
@@ -4803,6 +6617,7 @@ mod tests {
             password: None,
             private_key_path: None,
             passphrase: None,
+            proxy_jump: None,
         };
         let mut pg_cfg = sample_config(NativeEngineKind::PostgreSql, true, Some("prod"));
         pg_cfg.ssh_tunnel = Some(ssh.clone());
@@ -4823,5 +6638,108 @@ mod tests {
             mysql_url,
             "mysql://admin:p%40ss@prod-mysql.internal.example.com:33061/app?ssl-mode=verify_identity&verify_ca=true&verify_identity=true&hostaddr=127.0.0.1"
         );
+    }
+
+    #[test]
+    fn m6_tls_mtls_and_sentinel_options_mapping() {
+        let mut pg_disable = sample_config(NativeEngineKind::PostgreSql, false, Some("app"));
+        pg_disable.tls_mode = Some("disable".to_string());
+        pg_disable.connect_timeout_secs = Some(15);
+        pg_disable.keepalive_secs = Some(60);
+        assert_eq!(
+            build_connection_url(&pg_disable, "10.0.0.5", 5432, None),
+            "postgres://admin:p%40ss@10.0.0.5:5432/app?sslmode=disable&connect_timeout=15&keepalives_idle=60"
+        );
+
+        let mut pg_mtls = sample_config(NativeEngineKind::PostgreSql, true, Some("app"));
+        pg_mtls.tls_mode = Some("verify-full".to_string());
+        pg_mtls.ca_cert_path = Some("/etc/ssl/ca.pem".to_string());
+        pg_mtls.client_cert_path = Some("/etc/ssl/client.pem".to_string());
+        pg_mtls.client_key_path = Some("/etc/ssl/client.key".to_string());
+        pg_mtls.legacy_tls = Some(true);
+        let pg_mtls_url = build_connection_url(&pg_mtls, "pg.local", 5432, None);
+        assert!(pg_mtls_url.contains("sslrootcert=%2Fetc%2Fssl%2Fca%2Epem"));
+        assert!(pg_mtls_url.contains("sslcert=%2Fetc%2Fssl%2Fclient%2Epem"));
+        assert!(pg_mtls_url.contains("sslkey=%2Fetc%2Fssl%2Fclient%2Ekey"));
+        assert!(pg_mtls_url.contains("legacy_tls=true"));
+
+        let mut redis_cfg = sample_config(NativeEngineKind::Redis, true, Some("0"));
+        redis_cfg.redis_mode = Some(NativeRedisMode::Sentinel);
+        redis_cfg.redis_sentinel_master = Some("mymaster".to_string());
+        redis_cfg.redis_sentinel_username = Some("sentinel-user".to_string());
+        redis_cfg.redis_sentinel_tls = Some(false);
+        redis_cfg.ca_cert_path = Some("/tmp/ca.pem".to_string());
+        let mapped = to_redis_driver_config(&redis_cfg, "10.0.0.2", 26379);
+        assert_eq!(mapped.redis_sentinel_username, "sentinel-user");
+        assert!(!mapped.redis_sentinel_tls);
+        assert_eq!(mapped.ca_cert_path, "/tmp/ca.pem");
+    }
+
+    #[test]
+    fn sql_intelligence_exports_work_across_dialects() {
+        // 1. Diagnostics: syntax error + unknown qualifier warning
+        let syntax_diags = analyze_sql_diagnostics(
+            NativeEngineKind::MySql,
+            "SELECT * FROM users WHERE".to_string(),
+        );
+        assert!(
+            syntax_diags.iter().any(|d| d.severity == "error"),
+            "expected syntax error diagnostic, got: {syntax_diags:?}"
+        );
+
+        let semantic_diags = analyze_sql_diagnostics(
+            NativeEngineKind::PostgreSql,
+            "SELECT x.id FROM users u".to_string(),
+        );
+        assert!(
+            semantic_diags.iter().any(|d| d.severity == "warning"),
+            "expected unknown qualifier warning, got: {semantic_diags:?}"
+        );
+
+        // 2. Error location parsing
+        let loc = parse_sql_error_location(
+            "syntax error at or near \"FROM\"\nLINE 2: FROM users".to_string(),
+            "SELECT id\nFROM users".to_string(),
+        );
+        assert_eq!(loc.line, Some(2));
+
+        // 3. DML preview SQL
+        let preview = build_dml_preview_sql(
+            NativeEngineKind::MySql,
+            "UPDATE users SET status = 'inactive' WHERE id = 1".to_string(),
+            Some(vec!["id".to_string(), "status".to_string()]),
+        )
+        .expect("preview should succeed");
+        assert_eq!(preview.operation, "update");
+        assert!(preview.preview_sql.to_uppercase().contains("SELECT"));
+        assert!(preview.has_new_value_columns);
+
+        // 4. Query editability
+        let editable = analyze_query_editability("SELECT id, name FROM users WHERE id = 1".to_string());
+        assert!(editable.editable);
+        assert_eq!(editable.table_name.as_deref(), Some("users"));
+
+        let readonly = analyze_query_editability(
+            "SELECT status, COUNT(*) FROM users GROUP BY status".to_string(),
+        );
+        assert!(!readonly.editable);
+        assert!(readonly.reason.is_some());
+
+        // 5. Statement at cursor (UTF-16 offset)
+        let multi = "SELECT 1;\nSELECT '你好';\nSELECT 3;";
+        let stmt = find_sql_statement_at_cursor(NativeEngineKind::MySql, multi.to_string(), 14);
+        assert_eq!(stmt, "SELECT '你好'");
+
+        // 6. SQL file decoding
+        let utf8_bom = b"\xEF\xBB\xBFSELECT 1;".to_vec();
+        let decoded = decode_sql_file_bytes(utf8_bom, "auto".to_string()).expect("utf8 bom decode");
+        assert_eq!(decoded, "SELECT 1;");
+
+        // 7. Read-only proof
+        assert!(is_read_only_sql(NativeEngineKind::PostgreSql, "SELECT 1".to_string()));
+        assert!(!is_read_only_sql(
+            NativeEngineKind::PostgreSql,
+            "DELETE FROM users WHERE id = 1".to_string()
+        ));
     }
 }

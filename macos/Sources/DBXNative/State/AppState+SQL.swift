@@ -103,12 +103,33 @@ extension AppState {
         )
     }
 
-    func closeTab(_ tabID: UUID, forceDiscard: Bool = false) {
+    func closeTab(_ tabID: UUID, forceDiscard: Bool = false, forceCloseTx: Bool = false) {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
         if !forceDiscard && (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
             guardPendingGridChanges(tabID: tabID, actionName: "关闭标签页") { [weak self] in
-                self?.closeTab(tabID, forceDiscard: true)
+                self?.closeTab(tabID, forceDiscard: true, forceCloseTx: forceCloseTx)
             }
+            return
+        }
+        if !forceCloseTx && sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction {
+            let tabTitle = sqlTabs[idx].title
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "标签页「\(tabTitle)」当前仍有未提交的手动事务，关闭前请选择提交或回滚：",
+                actionName: "关闭标签页",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    let ok = await self.commitTransaction(tabID: tabID, reopen: false)
+                    if ok {
+                        self.closeTab(tabID, forceDiscard: true, forceCloseTx: true)
+                    }
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    await self.rollbackTransaction(tabID: tabID, reopen: false)
+                    self.closeTab(tabID, forceDiscard: true, forceCloseTx: true)
+                }
+            )
             return
         }
         if runningQueriesByTab[tabID] != nil {
@@ -252,6 +273,33 @@ extension AppState {
                     self.selectedTable = nil
                 }
             }
+        }
+
+        let openTxTargets = targets.filter { $0.manualTransactionMode && $0.hasOpenTransaction }
+        if !openTxTargets.isEmpty {
+            let names = openTxTargets.prefix(3).map(\.title).joined(separator: "、")
+            let suffix = openTxTargets.count > 3 ? " 等 \(openTxTargets.count) 个标签页" : ""
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "待关闭的标签页（\(names)\(suffix)）存在未提交的手动事务，关闭前请选择提交或回滚：",
+                actionName: "关闭标签页",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTargets {
+                        let ok = await self.commitTransaction(tabID: tab.id, reopen: false)
+                        if !ok { return }
+                    }
+                    performClose()
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTargets {
+                        await self.rollbackTransaction(tabID: tab.id, reopen: false)
+                    }
+                    performClose()
+                }
+            )
+            return
         }
 
         if dirtyTargets.isEmpty {
@@ -501,8 +549,12 @@ extension AppState {
     }
 
     func toggleSort(column: String) async {
-        guard let idx = activeTabIndex, sqlTabs[idx].tableName != nil else { return }
-        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+        guard let idx = activeTabIndex else { return }
+        if sqlTabs[idx].tableName == nil {
+            toggleClientSort(column: column, tabID: sqlTabs[idx].id)
+            return
+        }
+        if sqlTabs[idx].hasAnyPendingGridChanges {
             let targetID = sqlTabs[idx].id
             guardPendingGridChanges(tabID: targetID, actionName: "切换排序") { [weak self] in
                 await self?.toggleSort(column: column)
@@ -524,9 +576,79 @@ extension AppState {
         await rebuildTableSQLAndRun()
     }
 
+    /// Client-side instant sort for custom SQL query result sets (M3-04).
+    func toggleClientSort(column: String, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              let colIdx = result.columns.firstIndex(of: column)
+        else { return }
+        let ascending: Bool
+        if sqlTabs[idx].sortColumn == column {
+            ascending = !sqlTabs[idx].sortAscending
+        } else {
+            ascending = true
+        }
+        sqlTabs[idx].sortColumn = column
+        sqlTabs[idx].sortAscending = ascending
+
+        let sortedRows = result.rows.sorted { lhs, rhs in
+            let lv = colIdx < lhs.count ? lhs[colIdx] : nil
+            let rv = colIdx < rhs.count ? rhs[colIdx] : nil
+            switch (lv, rv) {
+            case (nil, nil): return false
+            case (nil, _): return false // NULLs last
+            case (_, nil): return true
+            case let (l?, r?):
+                if let ld = Decimal(string: l), let rd = Decimal(string: r), ld != rd {
+                    return ascending ? (ld < rd) : (ld > rd)
+                }
+                let cmp = l.localizedStandardCompare(r)
+                return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
+        }
+        sqlTabs[idx].result = QueryResultSet(
+            columns: result.columns,
+            columnTypes: result.columnTypes,
+            rows: sortedRows,
+            affectedRows: result.affectedRows,
+            executionTimeMs: result.executionTimeMs,
+            truncated: result.truncated
+        )
+        statusMessage = "已按「\(column)」\(ascending ? "升序" : "降序")排序（本地）"
+    }
+
+    func applyQuickCellFilter(column: String, op: TableFilterOperator, value: String, tabID: UUID? = nil) async {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID), sqlTabs[idx].tableName != nil else { return }
+        if sqlTabs[idx].hasAnyPendingGridChanges {
+            guardPendingGridChanges(tabID: resolvedID!, actionName: "快速筛选") { [weak self] in
+                await self?.applyQuickCellFilter(column: column, op: op, value: value, tabID: resolvedID)
+            }
+            return
+        }
+        let connEngine = engine(for: sqlTabs[idx].connectionID)
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
+        let colIdent = quoteIdent(column, isPG: doubleQuotes)
+        let clause: String
+        switch op {
+        case .isNull:
+            clause = "\(colIdent) IS NULL"
+        case .isNotNull:
+            clause = "\(colIdent) IS NOT NULL"
+        case .notEquals:
+            clause = "\(colIdent) != \(sqlLiteral(value, isPG: doubleQuotes))"
+        default:
+            clause = "\(colIdent) = \(sqlLiteral(value, isPG: doubleQuotes))"
+        }
+        sqlTabs[idx].filterWhere = clause
+        sqlTabs[idx].pageIndex = 0
+        await rebuildTableSQLAndRun()
+        await fetchCurrentTableRowCount(tabID: resolvedID)
+    }
+
     func refreshCurrentTableData() async {
-        if let idx = activeTabIndex,
-           (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
+        if let idx = activeTabIndex, sqlTabs[idx].hasAnyPendingGridChanges {
             let targetID = sqlTabs[idx].id
             guardPendingGridChanges(tabID: targetID, actionName: "刷新数据") { [weak self] in
                 await self?.rebuildTableSQLAndRun()
@@ -536,9 +658,24 @@ extension AppState {
         await rebuildTableSQLAndRun()
     }
 
+    func goToPage(_ targetPageIndex: Int) async {
+        guard let idx = activeTabIndex else { return }
+        let clamped = max(0, targetPageIndex)
+        guard clamped != sqlTabs[idx].pageIndex else { return }
+        if sqlTabs[idx].hasAnyPendingGridChanges {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "跳转页码") { [weak self] in
+                await self?.goToPage(clamped)
+            }
+            return
+        }
+        sqlTabs[idx].pageIndex = clamped
+        await rebuildTableSQLAndRun()
+    }
+
     func nextPage() async {
         guard let idx = activeTabIndex else { return }
-        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+        if sqlTabs[idx].hasAnyPendingGridChanges {
             let targetID = sqlTabs[idx].id
             guardPendingGridChanges(tabID: targetID, actionName: "翻到下一页") { [weak self] in
                 await self?.nextPage()
@@ -551,7 +688,7 @@ extension AppState {
 
     func prevPage() async {
         guard let idx = activeTabIndex, sqlTabs[idx].pageIndex > 0 else { return }
-        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+        if sqlTabs[idx].hasAnyPendingGridChanges {
             let targetID = sqlTabs[idx].id
             guardPendingGridChanges(tabID: targetID, actionName: "翻到上一页") { [weak self] in
                 await self?.prevPage()
@@ -564,7 +701,7 @@ extension AppState {
 
     func setPageSize(_ size: Int) async {
         guard let idx = activeTabIndex else { return }
-        if !sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty {
+        if sqlTabs[idx].hasAnyPendingGridChanges {
             let targetID = sqlTabs[idx].id
             guardPendingGridChanges(tabID: targetID, actionName: "调整分页大小") { [weak self] in
                 await self?.setPageSize(size)
@@ -638,11 +775,33 @@ extension AppState {
 
     // MARK: - 编辑器连接 / 数据库 / Schema 切换 & 多结果集切换
 
-    func switchTabConnection(tabID: UUID, toConnectionID: String) async {
-        guard sqlTabs.contains(where: { $0.id == tabID }),
+    func switchTabConnection(tabID: UUID, toConnectionID: String, forceCloseTx: Bool = false) async {
+        guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }),
               let targetProfile = profile(for: toConnectionID),
               targetProfile.engine.isSQL
         else { return }
+
+        if !forceCloseTx && sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction {
+            let tabTitle = sqlTabs[idx].title
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "标签页「\(tabTitle)」当前仍有未提交的手动事务，切换连接前请选择提交或回滚：",
+                actionName: "切换连接",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    let ok = await self.commitTransaction(tabID: tabID, reopen: false)
+                    if ok {
+                        await self.switchTabConnection(tabID: tabID, toConnectionID: toConnectionID, forceCloseTx: true)
+                    }
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    await self.rollbackTransaction(tabID: tabID, reopen: false)
+                    await self.switchTabConnection(tabID: tabID, toConnectionID: toConnectionID, forceCloseTx: true)
+                }
+            )
+            return
+        }
 
         let busyToken = beginBusy()
         errorMessage = nil
@@ -687,7 +846,7 @@ extension AppState {
             let dbs = databasesByConnection[toConnectionID] ?? []
             let defDB = targetProfile.database.trimmingCharacters(in: .whitespacesAndNewlines)
             if !defDB.isEmpty, dbs.contains(where: { $0.name == defDB }) {
-                await switchTabDatabase(tabID: tabID, toDatabase: defDB)
+                await switchTabDatabase(tabID: tabID, toDatabase: defDB, forceCloseTx: true)
             } else {
                 statusMessage = "已切换连接至「\(targetProfile.name)」，请选择数据库"
             }
@@ -696,7 +855,7 @@ extension AppState {
             if let prompt = extractSSHHostKeyPrompt(from: error) {
                 pendingSSHHostKeyPrompt = prompt
                 pendingSSHHostKeyRetry = { [weak self] in
-                    await self?.switchTabConnection(tabID: tabID, toConnectionID: toConnectionID)
+                    await self?.switchTabConnection(tabID: tabID, toConnectionID: toConnectionID, forceCloseTx: forceCloseTx)
                 }
                 statusMessage = "等待确认 SSH 主机指纹"
                 return
@@ -707,8 +866,29 @@ extension AppState {
         }
     }
 
-    func switchTabDatabase(tabID: UUID, toDatabase: String) async {
+    func switchTabDatabase(tabID: UUID, toDatabase: String, forceCloseTx: Bool = false) async {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        if !forceCloseTx && sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction {
+            let tabTitle = sqlTabs[idx].title
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "标签页「\(tabTitle)」当前仍有未提交的手动事务，切换数据库前请选择提交或回滚：",
+                actionName: "切换数据库",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    let ok = await self.commitTransaction(tabID: tabID, reopen: false)
+                    if ok {
+                        await self.switchTabDatabase(tabID: tabID, toDatabase: toDatabase, forceCloseTx: true)
+                    }
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    await self.rollbackTransaction(tabID: tabID, reopen: false)
+                    await self.switchTabDatabase(tabID: tabID, toDatabase: toDatabase, forceCloseTx: true)
+                }
+            )
+            return
+        }
         if sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode {
             sqlTabs[idx].hasOpenTransaction = false
             sqlTabs[idx].manualTransactionMode = false
@@ -927,34 +1107,69 @@ extension AppState {
         defaultSchema: String?
     ) async {
         let isPG = isPostgreSQL(connectionID: connectionID)
-        guard let inferred = inferSingleTableTarget(
-            from: sql,
-            defaultDatabase: defaultDatabase,
-            defaultSchema: defaultSchema,
-            isPG: isPG
-        ), let targetDB = inferred.database, !targetDB.isEmpty else {
+        let astInfo = backend.analyzeQueryEditability(sql: sql)
+
+        let targetTableName: String?
+        let targetDB: String?
+        let targetSchema: String?
+
+        if astInfo.editable, let tbl = astInfo.tableName, !tbl.isEmpty {
+            targetTableName = tbl
+            if isPG {
+                targetDB = astInfo.database ?? defaultDatabase
+                targetSchema = astInfo.schema ?? defaultSchema ?? "public"
+            } else {
+                targetDB = astInfo.schema ?? astInfo.database ?? defaultDatabase
+                targetSchema = nil
+            }
+        } else if !astInfo.editable, let reason = astInfo.reason, !reason.isEmpty {
             if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
                 sqlTabs[idx].inferredTableName = nil
                 sqlTabs[idx].inferredDatabase = nil
                 sqlTabs[idx].inferredSchema = nil
+                sqlTabs[idx].editabilityReason = reason
+            }
+            return
+        } else if let inferred = inferSingleTableTarget(
+            from: sql,
+            defaultDatabase: defaultDatabase,
+            defaultSchema: defaultSchema,
+            isPG: isPG
+        ) {
+            targetTableName = inferred.tableName
+            targetDB = inferred.database
+            targetSchema = inferred.schema
+        } else {
+            targetTableName = nil
+            targetDB = nil
+            targetSchema = nil
+        }
+
+        guard let resolvedTable = targetTableName, !resolvedTable.isEmpty,
+              let resolvedDB = targetDB, !resolvedDB.isEmpty else {
+            if let idx = tabIndex(for: tabID), sqlTabs[idx].tableName == nil {
+                sqlTabs[idx].inferredTableName = nil
+                sqlTabs[idx].inferredDatabase = nil
+                sqlTabs[idx].inferredSchema = nil
+                sqlTabs[idx].editabilityReason = astInfo.reason ?? "无法识别可编辑的目标单表，结果集为只读"
             }
             return
         }
 
         let cacheKey = tableCacheKey(
             connectionID: connectionID,
-            database: targetDB,
-            schema: inferred.schema,
-            table: inferred.tableName
+            database: resolvedDB,
+            schema: targetSchema,
+            table: resolvedTable
         )
         let cols: [ColumnMetadata]
         if let cached = columnsByTable[cacheKey], !cached.isEmpty {
             cols = cached
         } else if let loaded = try? await backend.getColumns(
             connectionId: connectionID,
-            database: targetDB,
-            schema: inferred.schema,
-            table: inferred.tableName
+            database: resolvedDB,
+            schema: targetSchema,
+            table: resolvedTable
         ), !loaded.isEmpty {
             cacheTableColumns(loaded, forKey: cacheKey)
             cols = loaded
@@ -963,6 +1178,7 @@ extension AppState {
                 sqlTabs[idx].inferredTableName = nil
                 sqlTabs[idx].inferredDatabase = nil
                 sqlTabs[idx].inferredSchema = nil
+                sqlTabs[idx].editabilityReason = "无法获取目标表「\(resolvedTable)」的列元数据"
             }
             return
         }
@@ -971,10 +1187,20 @@ extension AppState {
            sqlTabs[idx].tableName == nil,
            sqlTabs[idx].connectionID == connectionID,
            sqlTabs[idx].lastResultSQL == sql {
-            sqlTabs[idx].inferredTableName = inferred.tableName
-            sqlTabs[idx].inferredDatabase = targetDB
-            sqlTabs[idx].inferredSchema = inferred.schema
+            sqlTabs[idx].inferredTableName = resolvedTable
+            sqlTabs[idx].inferredDatabase = resolvedDB
+            sqlTabs[idx].inferredSchema = targetSchema
             sqlTabs[idx].columns = cols
+            let hasPK = cols.contains(where: \.isPrimaryKey)
+            let resultCols = Set((sqlTabs[idx].result?.columns ?? []).map { $0.lowercased() })
+            let pkPresent = cols.filter(\.isPrimaryKey).allSatisfy { resultCols.contains($0.name.lowercased()) }
+            if !hasPK {
+                sqlTabs[idx].editabilityReason = "目标表「\(resolvedTable)」无主键，行内编辑可能受限"
+            } else if !pkPresent {
+                sqlTabs[idx].editabilityReason = "查询结果未包含主键列，无法安全回写修改"
+            } else {
+                sqlTabs[idx].editabilityReason = nil
+            }
         }
     }
 
@@ -1076,16 +1302,33 @@ extension AppState {
             }
         } else {
             let hadOpen = sqlTabs[idx].hasOpenTransaction
-            sqlTabs[idx].manualTransactionMode = false
             if hadOpen {
-                let committed = await commitTransaction(tabID: targetTabID)
-                guard committed else {
-                    if let currentIdx = tabIndex(for: targetTabID) {
-                        sqlTabs[currentIdx].manualTransactionMode = true
-                        sqlTabs[currentIdx].hasOpenTransaction = true
+                let tabTitle = sqlTabs[idx].title
+                pendingTransactionPrompt = PendingTransactionPrompt(
+                    title: "退出手动事务模式",
+                    message: "标签页「\(tabTitle)」当前存在未提交的手动事务，切换回自动提交模式前请选择提交或回滚：",
+                    actionName: "切换为自动提交",
+                    onCommitAndProceed: { [weak self] in
+                        guard let self else { return }
+                        let committed = await self.commitTransaction(tabID: targetTabID, reopen: false)
+                        guard committed else { return }
+                        if let currentIdx = self.tabIndex(for: targetTabID) {
+                            self.sqlTabs[currentIdx].manualTransactionMode = false
+                            self.sqlTabs[currentIdx].hasOpenTransaction = false
+                        }
+                        self.statusMessage = "已提交事务并切换回自动提交模式"
+                    },
+                    onRollbackAndProceed: { [weak self] in
+                        guard let self else { return }
+                        await self.rollbackTransaction(tabID: targetTabID, reopen: false)
+                        if let currentIdx = self.tabIndex(for: targetTabID) {
+                            self.sqlTabs[currentIdx].manualTransactionMode = false
+                            self.sqlTabs[currentIdx].hasOpenTransaction = false
+                        }
+                        self.statusMessage = "已回滚事务并切换回自动提交模式"
                     }
-                    return
-                }
+                )
+                return
             } else {
                 await backend.closeTransactionSession(sessionId: sessionID)
             }
@@ -1098,13 +1341,13 @@ extension AppState {
     }
 
     @discardableResult
-    func commitTransaction(tabID: UUID? = nil) async -> Bool {
+    func commitTransaction(tabID: UUID? = nil, reopen: Bool? = nil) async -> Bool {
         let resolvedTabID = tabID ?? activeTabID
         guard let idx = tabIndex(for: resolvedTabID) else { return false }
         let tab = sqlTabs[idx]
         let targetTabID = tab.id
         let sessionID = targetTabID.uuidString
-        let shouldReopen = tab.manualTransactionMode
+        let shouldReopen = reopen ?? tab.manualTransactionMode
         do {
             try await backend.commitTransactionSession(
                 sessionId: sessionID,
@@ -1113,6 +1356,9 @@ extension AppState {
             )
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
+                if !shouldReopen {
+                    sqlTabs[currentIdx].manualTransactionMode = false
+                }
                 appendExecutionLog(
                     QueryLogEntry(
                         timestamp: Date(),
@@ -1134,13 +1380,13 @@ extension AppState {
         }
     }
 
-    func rollbackTransaction(tabID: UUID? = nil) async {
+    func rollbackTransaction(tabID: UUID? = nil, reopen: Bool? = nil) async {
         let resolvedTabID = tabID ?? activeTabID
         guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
         let targetTabID = tab.id
         let sessionID = targetTabID.uuidString
-        let shouldReopen = tab.manualTransactionMode
+        let shouldReopen = reopen ?? tab.manualTransactionMode
         do {
             try await backend.rollbackTransactionSession(
                 sessionId: sessionID,
@@ -1149,6 +1395,9 @@ extension AppState {
             )
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
+                if !shouldReopen {
+                    sqlTabs[currentIdx].manualTransactionMode = false
+                }
                 appendExecutionLog(
                     QueryLogEntry(
                         timestamp: Date(),
@@ -1195,15 +1444,34 @@ extension AppState {
     }
 
     func openSQLFileIntoEditor() {
-        guard let connID = selectedProfileID else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "sql") ?? .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        openSQLFile(at: url)
+    }
+
+    func openSQLFile(at url: URL) {
+        let connID = activeTab?.connectionID
+            ?? selectedProfileID
+            ?? profiles.first(where: { $0.engine.isSQL })?.id
+        guard let connID else {
+            errorMessage = "请先创建一个 SQL 连接后再打开 .sql 文件。"
+            return
+        }
+
+        if let existing = sqlTabs.first(where: { $0.fileURL == url }) {
+            activeTabID = existing.id
+            activeDesignerID = nil
+            showingObjectBrowser = false
+            return
+        }
 
         do {
-            let content = try String(contentsOf: url, encoding: .utf8)
+            let data = try Data(contentsOf: url)
+            let content = (try? backend.decodeSQLFileBytes(bytes: data, encoding: "auto"))
+                ?? (String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self))
             let tab = SQLWorkspaceTab(
                 title: url.lastPathComponent,
                 connectionID: connID,
@@ -1213,6 +1481,8 @@ extension AppState {
                 sqlText: content,
                 statusMessage: "已打开 \(url.lastPathComponent)"
             )
+            tab.fileURL = url
+            tab.savedSQLSnapshot = content
             sqlTabs.append(tab)
             activeTabID = tab.id
             activeDesignerID = nil
@@ -1233,14 +1503,126 @@ extension AppState {
 
         do {
             try tab.sqlText.write(to: url, atomically: true, encoding: .utf8)
+            tab.fileURL = url
+            tab.title = url.lastPathComponent
+            tab.savedSQLSnapshot = tab.sqlText
             statusMessage = "已保存 SQL 至 \(url.lastPathComponent)"
         } catch {
             errorMessage = "保存 SQL 失败：\(error.localizedDescription)"
         }
     }
 
-    func runExplainSQL(overrideSQL: String? = nil) async {
-        guard let idx = activeTabIndex else { return }
+    /// ⌘S 原地保存：已关联文件则直接写回磁盘，已关联保存查询则原地更新，否则弹出另存为面板
+    func saveCurrentSQLInPlace() {
+        guard let tab = activeTab, tab.tableName == nil else { return }
+        if let url = tab.fileURL {
+            do {
+                try tab.sqlText.write(to: url, atomically: true, encoding: .utf8)
+                tab.savedSQLSnapshot = tab.sqlText
+                statusMessage = "已保存至 \(url.lastPathComponent)"
+            } catch {
+                errorMessage = "保存 SQL 失败：\(error.localizedDescription)"
+            }
+            return
+        }
+        if let savedID = tab.savedQueryID,
+           let idx = savedQueries.firstIndex(where: { $0.id == savedID }) {
+            savedQueries[idx].sql = tab.sqlText
+            savedQueries[idx].database = tab.database ?? selectedDatabase
+            savedQueries[idx].schema = tab.schema ?? selectedSchema
+            savedQueries[idx].updatedAt = Date()
+            tab.savedSQLSnapshot = tab.sqlText
+            AppStorageFiles.saveJSONAsync(savedQueries, filename: Self.savedQueriesFile)
+            statusMessage = "已更新保存的查询「\(savedQueries[idx].name)」"
+            return
+        }
+        saveCurrentSQLToFile()
+    }
+
+    /// M2-03: 将 UPDATE / DELETE / INSERT 转换为只读预览 SELECT 并展示即将影响的数据行（Dry-Run）
+    func previewDMLChanges(overrideSQL: String? = nil, targetTabID: UUID? = nil) async {
+        let resolvedTabID = targetTabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID) else { return }
+        let tab = sqlTabs[idx]
+        let source = (overrideSQL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? overrideSQL!
+            : tab.sqlText
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let connID = tab.connectionID
+        let connEngine = engine(for: connID)
+        let stmts = backend.splitSQLStatements(engine: connEngine, sql: trimmed)
+        let firstStmt = stmts.first ?? trimmed
+
+        dmlPreviewOriginalSQL = firstStmt
+        dmlPreviewGeneratedSQL = ""
+        dmlPreviewOperation = ""
+        dmlPreviewTargetTable = nil
+        dmlPreviewResult = nil
+        dmlPreviewError = nil
+        isLoadingDMLPreview = true
+        showDMLPreviewSheet = true
+
+        do {
+            // Try to supply known columns for the target table if already cached
+            let previewMeta = try backend.buildDMLPreviewSQL(
+                engine: connEngine,
+                sql: firstStmt,
+                columns: nil
+            )
+            var finalMeta = previewMeta
+            if let tbl = previewMeta.targetTable, let db = tab.database {
+                let targetSchema = isPostgreSQL(connectionID: connID)
+                    ? (previewMeta.targetSchema ?? tab.schema ?? "public")
+                    : nil
+                let targetDB = isPostgreSQL(connectionID: connID)
+                    ? db
+                    : (previewMeta.targetSchema ?? db)
+                let cols = try? await backend.getColumns(
+                    connectionId: connID,
+                    database: targetDB,
+                    schema: targetSchema,
+                    table: tbl
+                )
+                if let cols, !cols.isEmpty {
+                    if let enriched = try? backend.buildDMLPreviewSQL(
+                        engine: connEngine,
+                        sql: firstStmt,
+                        columns: cols.map(\.name)
+                    ) {
+                        finalMeta = enriched
+                    }
+                }
+            }
+
+            dmlPreviewGeneratedSQL = finalMeta.previewSQL
+            dmlPreviewOperation = finalMeta.operation.uppercased()
+            dmlPreviewTargetTable = finalMeta.targetTable
+
+            let res = try await backend.executeSQL(
+                connectionId: connID,
+                sql: finalMeta.previewSQL,
+                database: tab.database,
+                schema: tab.schema,
+                queryId: nil,
+                maxRows: 500
+            )
+            dmlPreviewResult = res
+        } catch {
+            dmlPreviewError = formatError(error)
+        }
+        isLoadingDMLPreview = false
+    }
+
+    func runExplainSQL(
+        overrideSQL: String? = nil,
+        targetTabID: UUID? = nil,
+        analyze: Bool = false,
+        formatJSON: Bool = false
+    ) async {
+        let resolvedTabID = targetTabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID) else { return }
         let tab = sqlTabs[idx]
         let source = (overrideSQL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? overrideSQL!
@@ -1250,15 +1632,58 @@ extension AppState {
         let connEngine = engine(for: tab.connectionID)
         let stmts = backend.splitSQLStatements(engine: connEngine, sql: trimmed)
         let firstStmt = stmts.first ?? trimmed
+
+        // Strip leading line/block comments before checking EXPLAIN prefix
+        var stripped = firstStmt.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            if stripped.hasPrefix("--") || (connEngine != .postgresql && stripped.hasPrefix("#")) {
+                if let nl = stripped.firstIndex(of: "\n") {
+                    stripped = String(stripped[stripped.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+                break
+            }
+            if stripped.hasPrefix("/*"), let endRange = stripped.range(of: "*/") {
+                stripped = String(stripped[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+
+        let upperStripped = stripped.uppercased()
         let explainSQL: String
-        if firstStmt.uppercased().hasPrefix("EXPLAIN") {
+        if upperStripped.hasPrefix("EXPLAIN") {
             explainSQL = firstStmt
         } else if connEngine == .sqlite {
             explainSQL = "EXPLAIN QUERY PLAN \(firstStmt)"
+        } else if connEngine == .postgresql {
+            if analyze && formatJSON {
+                explainSQL = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) \(firstStmt)"
+            } else if analyze {
+                explainSQL = "EXPLAIN (ANALYZE, BUFFERS) \(firstStmt)"
+            } else if formatJSON {
+                explainSQL = "EXPLAIN (FORMAT JSON) \(firstStmt)"
+            } else {
+                explainSQL = "EXPLAIN \(firstStmt)"
+            }
         } else {
-            explainSQL = "EXPLAIN \(firstStmt)"
+            if analyze {
+                explainSQL = "EXPLAIN ANALYZE \(firstStmt)"
+            } else {
+                explainSQL = "EXPLAIN \(firstStmt)"
+            }
         }
-        await runCurrentSQL(overrideSQL: explainSQL, bypassSafetyCheck: true)
+
+        // Only bypass safety check when EXPLAIN is genuinely read-only (never for EXPLAIN ANALYZE <DML/DDL>)
+        let tokens = explainSQL.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }).map(String.init)
+        let mutatingKeywords: Set<String> = ["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE"]
+        let isExplainAnalyzeWrite = tokens.contains("ANALYZE") && tokens.contains(where: { mutatingKeywords.contains($0) })
+        let isSafeReadOnlyExplain = !isExplainAnalyzeWrite && !backend.isWriteSQL(engine: connEngine, sql: explainSQL)
+        await runCurrentSQL(
+            overrideSQL: explainSQL,
+            bypassSafetyCheck: isSafeReadOnlyExplain,
+            targetTabID: tab.id
+        )
     }
 
     func runCurrentSQL(
@@ -1350,8 +1775,14 @@ extension AppState {
             task: nil
         )
         errorMessage = nil
+        let configuredMaxRows = UInt32(max(100, min(preferences.maxQueryRows, 1_000_000)))
+        let isTableBrowseTab: Bool = {
+            guard let idx = tabIndex(for: resolvedTabID) else { return false }
+            return sqlTabs[idx].tableName != nil
+        }()
         if let idx = tabIndex(for: resolvedTabID) {
             sqlTabs[idx].errorMessage = nil
+            sqlTabs[idx].lastErrorLocation = nil
             sqlTabs[idx].showingMessages = false
         }
 
@@ -1363,8 +1794,11 @@ extension AppState {
                 }
             }
 
+            var collectedResults: [NamedQueryResult] = []
+            var currentStmtIdx = 0
+            var currentStmtSQL = trimmed
+
             do {
-                var collectedResults: [NamedQueryResult] = []
                 var lastResult: QueryResultSet?
                 var totalAffected: UInt64 = 0
                 var totalTimeMs: UInt64 = 0
@@ -1376,6 +1810,8 @@ extension AppState {
                 let pinnedSessionID = resolvedTabID?.uuidString
 
                 for (stmtIdx, stmt) in execList.enumerated() {
+                    currentStmtIdx = stmtIdx
+                    currentStmtSQL = stmt
                     try Task.checkCancellation()
                     let res: QueryResultSet
                     if usePinnedTxSession, let pinnedSessionID {
@@ -1383,7 +1819,7 @@ extension AppState {
                             sessionId: pinnedSessionID,
                             sql: stmt,
                             queryId: queryID,
-                            maxRows: 10_000
+                            maxRows: configuredMaxRows
                         )
                     } else {
                         res = try await backend.executeSQL(
@@ -1391,7 +1827,8 @@ extension AppState {
                             sql: stmt,
                             database: db,
                             schema: schema,
-                            queryId: queryID
+                            queryId: queryID,
+                            maxRows: configuredMaxRows
                         )
                     }
                     try Task.checkCancellation()
@@ -1494,6 +1931,7 @@ extension AppState {
                                 sqlTabs[idx].inferredTableName = nil
                                 sqlTabs[idx].inferredDatabase = nil
                                 sqlTabs[idx].inferredSchema = nil
+                                sqlTabs[idx].editabilityReason = nil
                             }
                         }
 
@@ -1515,13 +1953,17 @@ extension AppState {
                         statusMessage = "执行成功 · 影响 \(totalAffected) 行 · \(totalTimeMs) ms"
                     }
 
-                    recordHistory(
-                        sql: trimmed,
-                        database: db,
-                        durationMs: totalTimeMs,
-                        rowCount: combinedResult.rows.count,
-                        error: nil
-                    )
+                    if !isTableBrowseTab {
+                        recordHistory(
+                            sql: trimmed,
+                            connectionID: connID,
+                            database: db,
+                            schema: schema,
+                            durationMs: totalTimeMs,
+                            rowCount: combinedResult.rows.count,
+                            error: nil
+                        )
+                    }
                 }
 
                 let upper = trimmed.uppercased()
@@ -1551,21 +1993,41 @@ extension AppState {
                     }
                     return
                 }
-                let formatted = formatError(error)
+                let rawFormatted = formatError(error)
+                let parsedLoc = backend.parseSQLErrorLocation(message: rawFormatted, sql: currentStmtSQL)
+                let prefix = execList.count > 1 ? "第 \(currentStmtIdx + 1)/\(execList.count) 条语句执行失败：" : ""
+                let formatted = prefix + parsedLoc.cleanMessage
+
                 if let idx = tabIndex(for: resolvedTabID) {
+                    let priorTabular: [NamedQueryResult] = collectedResults
+                        .filter { !$0.result.columns.isEmpty }
+                        .enumerated()
+                        .map { i, item in
+                            NamedQueryResult(title: "结果 \(i + 1)", sql: item.sql, result: item.result)
+                        }
                     if sqlTabs[idx].tableName == nil {
-                        sqlTabs[idx].result = nil
-                        sqlTabs[idx].resultSets = []
-                        sqlTabs[idx].activeResultIndex = 0
+                        if !priorTabular.isEmpty {
+                            sqlTabs[idx].resultSets = priorTabular.count > 1 ? priorTabular : []
+                            sqlTabs[idx].activeResultIndex = 0
+                            sqlTabs[idx].result = priorTabular[0].result
+                            sqlTabs[idx].lastResultSQL = priorTabular[0].sql
+                        } else {
+                            sqlTabs[idx].result = nil
+                            sqlTabs[idx].resultSets = []
+                            sqlTabs[idx].activeResultIndex = 0
+                            sqlTabs[idx].selectedRowIndex = nil
+                        }
                         sqlTabs[idx].pendingEdits = [:]
-                        sqlTabs[idx].selectedRowIndex = nil
                     }
                     sqlTabs[idx].errorMessage = formatted
-                    sqlTabs[idx].statusMessage = "查询出错"
+                    sqlTabs[idx].lastErrorLocation = (parsedLoc.line != nil || parsedLoc.offset != nil) ? parsedLoc : nil
+                    sqlTabs[idx].statusMessage = execList.count > 1
+                        ? "第 \(currentStmtIdx + 1)/\(execList.count) 条语句出错（已保留前序结果）"
+                        : "查询出错"
                     appendExecutionLog(
                         QueryLogEntry(
                             timestamp: Date(),
-                            sql: trimmed,
+                            sql: currentStmtSQL,
                             succeeded: false,
                             durationMs: 0,
                             affectedRows: 0,
@@ -1577,13 +2039,17 @@ extension AppState {
                 }
                 errorMessage = formatted
                 statusMessage = "查询出错"
-                recordHistory(
-                    sql: trimmed,
-                    database: db,
-                    durationMs: 0,
-                    rowCount: 0,
-                    error: formatted
-                )
+                if !isTableBrowseTab {
+                    recordHistory(
+                        sql: trimmed,
+                        connectionID: connID,
+                        database: db,
+                        schema: schema,
+                        durationMs: 0,
+                        rowCount: 0,
+                        error: formatted
+                    )
+                }
             }
         }
         if runningQueriesByTab[queryKey]?.runID == runID {
@@ -1661,6 +2127,7 @@ extension AppState {
                     contentsOf: repeatElement(nil, count: result.columns.count - sqlTabs[idx].pendingInserts[draftIdx].count)
                 )
             }
+            pushGridUndoSnapshot(forTabAt: idx)
             sqlTabs[idx].pendingInserts[draftIdx][col] = newValue
             return
         }
@@ -1668,10 +2135,227 @@ extension AppState {
         guard col < result.rows[row].count else { return }
         let coord = CellCoordinate(row: row, col: col)
         let original = result.rows[row][col]
+        pushGridUndoSnapshot(forTabAt: idx)
         if newValue == original {
             sqlTabs[idx].pendingEdits.removeValue(forKey: coord)
+            sqlTabs[idx].pendingExpressionCells.remove(coord)
         } else {
             sqlTabs[idx].pendingEdits[coord] = newValue
+            sqlTabs[idx].pendingExpressionCells.remove(coord)
+        }
+    }
+
+    func pushGridUndoSnapshot(forTabAt idx: Int) {
+        let snap = GridEditSnapshot(
+            pendingEdits: sqlTabs[idx].pendingEdits,
+            pendingInserts: sqlTabs[idx].pendingInserts,
+            pendingDeletes: sqlTabs[idx].pendingDeletes,
+            pendingExpressionCells: sqlTabs[idx].pendingExpressionCells
+        )
+        sqlTabs[idx].gridUndoStack.append(snap)
+        if sqlTabs[idx].gridUndoStack.count > 50 {
+            sqlTabs[idx].gridUndoStack.removeFirst(sqlTabs[idx].gridUndoStack.count - 50)
+        }
+        sqlTabs[idx].gridRedoStack.removeAll()
+    }
+
+    func undoGridEdit(tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let prev = sqlTabs[idx].gridUndoStack.popLast()
+        else { return }
+        let current = GridEditSnapshot(
+            pendingEdits: sqlTabs[idx].pendingEdits,
+            pendingInserts: sqlTabs[idx].pendingInserts,
+            pendingDeletes: sqlTabs[idx].pendingDeletes,
+            pendingExpressionCells: sqlTabs[idx].pendingExpressionCells
+        )
+        sqlTabs[idx].gridRedoStack.append(current)
+        sqlTabs[idx].pendingEdits = prev.pendingEdits
+        sqlTabs[idx].pendingInserts = prev.pendingInserts
+        sqlTabs[idx].pendingDeletes = prev.pendingDeletes
+        sqlTabs[idx].pendingExpressionCells = prev.pendingExpressionCells
+        statusMessage = "已撤销表格编辑"
+    }
+
+    func redoGridEdit(tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let next = sqlTabs[idx].gridRedoStack.popLast()
+        else { return }
+        let current = GridEditSnapshot(
+            pendingEdits: sqlTabs[idx].pendingEdits,
+            pendingInserts: sqlTabs[idx].pendingInserts,
+            pendingDeletes: sqlTabs[idx].pendingDeletes,
+            pendingExpressionCells: sqlTabs[idx].pendingExpressionCells
+        )
+        sqlTabs[idx].gridUndoStack.append(current)
+        sqlTabs[idx].pendingEdits = next.pendingEdits
+        sqlTabs[idx].pendingInserts = next.pendingInserts
+        sqlTabs[idx].pendingDeletes = next.pendingDeletes
+        sqlTabs[idx].pendingExpressionCells = next.pendingExpressionCells
+        statusMessage = "已重做表格编辑"
+    }
+
+    func stageCellExpression(row: Int, col: Int, expression: String, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              canEditGrid(for: sqlTabs[idx])
+        else { return }
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, row >= 0, row < result.rows.count, col >= 0, col < result.columns.count else { return }
+        pushGridUndoSnapshot(forTabAt: idx)
+        let coord = CellCoordinate(row: row, col: col)
+        sqlTabs[idx].pendingEdits[coord] = trimmed
+        sqlTabs[idx].pendingExpressionCells.insert(coord)
+        statusMessage = "已设置 SQL 表达式：\(trimmed)"
+    }
+
+    func stageDeleteRows(at rowIndices: [Int], tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              canEditGrid(for: sqlTabs[idx])
+        else { return }
+        let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "暂存删除行") else { return }
+
+        let existingRows = rowIndices.filter { $0 >= 0 && $0 < result.rows.count }
+        let draftRows = rowIndices.filter { $0 >= result.rows.count }
+        guard !existingRows.isEmpty || !draftRows.isEmpty else { return }
+
+        pushGridUndoSnapshot(forTabAt: idx)
+        for r in existingRows {
+            if sqlTabs[idx].pendingDeletes.contains(r) {
+                sqlTabs[idx].pendingDeletes.remove(r)
+            } else {
+                sqlTabs[idx].pendingDeletes.insert(r)
+            }
+        }
+        if !draftRows.isEmpty {
+            let base = result.rows.count
+            let draftIndices = Array(Set(draftRows.compactMap { r -> Int? in
+                let d = r - base
+                return (d >= 0 && d < sqlTabs[idx].pendingInserts.count) ? d : nil
+            })).sorted(by: >)
+            for d in draftIndices {
+                sqlTabs[idx].pendingInserts.remove(at: d)
+            }
+        }
+        let delCount = sqlTabs[idx].pendingDeletes.count
+        statusMessage = delCount > 0 ? "已暂存 \(delCount) 行待删除，点击「提交修改」统一执行" : "已更新暂存删除状态"
+    }
+
+    func revertCellEdit(row: Int, col: Int, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID) else { return }
+        let coord = CellCoordinate(row: row, col: col)
+        guard sqlTabs[idx].pendingEdits.keys.contains(coord) else { return }
+        pushGridUndoSnapshot(forTabAt: idx)
+        sqlTabs[idx].pendingEdits.removeValue(forKey: coord)
+        sqlTabs[idx].pendingExpressionCells.remove(coord)
+        statusMessage = "已还原该单元格修改"
+    }
+
+    func revertRowEdits(row: Int, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID) else { return }
+        let rowKeys = sqlTabs[idx].pendingEdits.keys.filter { $0.row == row }
+        let wasDeleted = sqlTabs[idx].pendingDeletes.contains(row)
+        guard !rowKeys.isEmpty || wasDeleted else { return }
+        pushGridUndoSnapshot(forTabAt: idx)
+        for key in rowKeys {
+            sqlTabs[idx].pendingEdits.removeValue(forKey: key)
+            sqlTabs[idx].pendingExpressionCells.remove(key)
+        }
+        sqlTabs[idx].pendingDeletes.remove(row)
+        statusMessage = "已还原第 \(row + 1) 行所有未提交修改"
+    }
+
+    func batchEditColumn(rows: [Int], col: Int, value: String?, isExpression: Bool = false, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              canEditGrid(for: sqlTabs[idx]),
+              col >= 0, col < result.columns.count
+        else { return }
+        let validRows = Array(Set(rows)).filter { $0 >= 0 && $0 < result.rows.count }.sorted()
+        guard !validRows.isEmpty else { return }
+        pushGridUndoSnapshot(forTabAt: idx)
+        for r in validRows {
+            let coord = CellCoordinate(row: r, col: col)
+            if !isExpression && value == result.rows[r][col] {
+                sqlTabs[idx].pendingEdits.removeValue(forKey: coord)
+                sqlTabs[idx].pendingExpressionCells.remove(coord)
+            } else {
+                sqlTabs[idx].pendingEdits[coord] = value
+                if isExpression {
+                    sqlTabs[idx].pendingExpressionCells.insert(coord)
+                } else {
+                    sqlTabs[idx].pendingExpressionCells.remove(coord)
+                }
+            }
+        }
+        statusMessage = "已批量更新 \(validRows.count) 行的「\(result.columns[col])」列"
+    }
+
+    func fillDownColumn(rows: [Int], col: Int, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              canEditGrid(for: sqlTabs[idx]),
+              col >= 0, col < result.columns.count
+        else { return }
+        let sorted = Array(Set(rows)).filter { $0 >= 0 && $0 < result.rows.count }.sorted()
+        guard sorted.count >= 2, let firstRow = sorted.first else { return }
+        let firstCoord = CellCoordinate(row: firstRow, col: col)
+        let sourceValue: String? = sqlTabs[idx].pendingEdits.keys.contains(firstCoord)
+            ? (sqlTabs[idx].pendingEdits[firstCoord] ?? nil)
+            : (col < result.rows[firstRow].count ? result.rows[firstRow][col] : nil)
+        let sourceIsExpr = sqlTabs[idx].pendingExpressionCells.contains(firstCoord)
+        batchEditColumn(rows: Array(sorted.dropFirst()), col: col, value: sourceValue, isExpression: sourceIsExpr, tabID: resolvedID)
+    }
+
+    func pasteTSVIntoGrid(startingAtRow startRow: Int, col startCol: Int, tsv: String, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              canEditGrid(for: sqlTabs[idx])
+        else { return }
+        let lines = tsv
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return }
+
+        pushGridUndoSnapshot(forTabAt: idx)
+        var changed = 0
+        for (rOff, line) in lines.enumerated() {
+            let targetRow = startRow + rOff
+            guard targetRow >= 0 && targetRow < result.rows.count else { break }
+            let cells = line.components(separatedBy: "\t")
+            for (cOff, rawCell) in cells.enumerated() {
+                let targetCol = startCol + cOff
+                guard targetCol >= 0 && targetCol < result.columns.count else { break }
+                if result.columns[targetCol] == "__dbx_ctid" || result.columns[targetCol] == "__dbx_rowid" {
+                    continue
+                }
+                let val: String? = (rawCell == "NULL") ? nil : rawCell
+                let coord = CellCoordinate(row: targetRow, col: targetCol)
+                if val == result.rows[targetRow][targetCol] {
+                    sqlTabs[idx].pendingEdits.removeValue(forKey: coord)
+                    sqlTabs[idx].pendingExpressionCells.remove(coord)
+                } else {
+                    sqlTabs[idx].pendingEdits[coord] = val
+                    sqlTabs[idx].pendingExpressionCells.remove(coord)
+                }
+                changed += 1
+            }
+        }
+        if changed > 0 {
+            statusMessage = "已粘贴 \(changed) 个单元格到暂存区，点击「提交修改」入库"
         }
     }
 
@@ -1683,6 +2367,7 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "新增数据行") else { return }
 
+        pushGridUndoSnapshot(forTabAt: idx)
         let emptyRow = [String?](repeating: nil, count: result.columns.count)
         sqlTabs[idx].pendingInserts.append(emptyRow)
         sqlTabs[idx].selectedRowIndex = result.rows.count + sqlTabs[idx].pendingInserts.count - 1
@@ -1700,6 +2385,7 @@ extension AppState {
         let uniqueRows = Array(Set(rowIndices)).filter { $0 >= 0 && $0 < result.rows.count }.sorted()
         guard !uniqueRows.isEmpty else { return }
 
+        pushGridUndoSnapshot(forTabAt: idx)
         let metaByName = Dictionary(
             sqlTabs[idx].columns.map { ($0.name, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -1712,7 +2398,7 @@ extension AppState {
             cloned.reserveCapacity(result.columns.count)
             for colIdx in 0..<result.columns.count {
                 let colName = result.columns[colIdx]
-                if colName == "__dbx_ctid" {
+                if colName == "__dbx_ctid" || colName == "__dbx_rowid" {
                     cloned.append(nil)
                     continue
                 }
@@ -1748,6 +2434,7 @@ extension AppState {
         })).sorted(by: >)
         guard !draftIndices.isEmpty else { return }
 
+        pushGridUndoSnapshot(forTabAt: idx)
         for d in draftIndices {
             sqlTabs[idx].pendingInserts.remove(at: d)
         }
@@ -1760,15 +2447,20 @@ extension AppState {
 
     func discardPendingEdits() {
         guard let idx = activeTabIndex else { return }
+        if sqlTabs[idx].hasAnyPendingGridChanges {
+            pushGridUndoSnapshot(forTabAt: idx)
+        }
         sqlTabs[idx].pendingEdits = [:]
         sqlTabs[idx].pendingInserts = []
+        sqlTabs[idx].pendingDeletes = []
+        sqlTabs[idx].pendingExpressionCells = []
         errorMessage = nil
         if let result = sqlTabs[idx].result,
            let sel = sqlTabs[idx].selectedRowIndex,
            sel >= result.rows.count {
             sqlTabs[idx].selectedRowIndex = result.rows.isEmpty ? nil : result.rows.count - 1
         }
-        statusMessage = "已放弃未提交的修改与新增行"
+        statusMessage = "已放弃未提交的修改、新增与删除"
     }
 
     private func buildRowLocator(
@@ -1800,10 +2492,15 @@ extension AppState {
             return ("ctid = \(sqlLiteral(ctidVal, isPG: true))::tid", false)
         }
 
-        // MySQL / MariaDB / SQLite 无主键表：按全列原值匹配（MySQL 追加 LIMIT 1）
+        // SQLite 无主键表：使用内部查询的 rowid 精准定位单行
+        if isSQLite, let rowidIdx = result.columns.firstIndex(of: "__dbx_rowid"), rowidIdx < row.count, let rowidVal = row[rowidIdx], !rowidVal.isEmpty {
+            return ("rowid = \(rowidVal)", false)
+        }
+
+        // MySQL / MariaDB / SQLite 无主键表回退：按全列原值匹配（MySQL 追加 LIMIT 1）
         if !isPG {
             var clauses: [String] = []
-            for (cIdx, col) in result.columns.enumerated() where col != "__dbx_ctid" {
+            for (cIdx, col) in result.columns.enumerated() where col != "__dbx_ctid" && col != "__dbx_rowid" {
                 guard cIdx < row.count else { continue }
                 let colIdent = quoteIdent(col, isPG: doubleQuotes)
                 if let val = row[cIdx] {
@@ -1820,24 +2517,30 @@ extension AppState {
         return nil
     }
 
-    func commitPendingEdits() async {
-        guard let idx = activeTabIndex,
-              let result = sqlTabs[idx].result,
-              let db = sqlTabs[idx].effectiveEditableDatabase,
-              let table = sqlTabs[idx].effectiveEditableTableName
-        else { return }
+    /// Generates the exact transactional SQL statements for all staged updates, inserts, and deletes.
+    func buildPendingCommitStatements(for tab: SQLWorkspaceTab) -> (
+        statements: [String],
+        updateCount: Int,
+        insertCount: Int,
+        deleteCount: Int,
+        error: String?
+    ) {
+        guard let result = tab.result,
+              let db = tab.effectiveEditableDatabase,
+              let table = tab.effectiveEditableTableName
+        else { return ([], 0, 0, 0, nil) }
 
-        let targetTabID = sqlTabs[idx].id
-        let isQueryTab = sqlTabs[idx].tableName == nil
-        let refreshSQL = isQueryTab ? sqlTabs[idx].lastResultSQL : nil
-        let edits = sqlTabs[idx].pendingEdits
-        let inserts = sqlTabs[idx].pendingInserts
-        guard !edits.isEmpty || !inserts.isEmpty else { return }
+        let edits = tab.pendingEdits
+        let inserts = tab.pendingInserts
+        let deletes = tab.pendingDeletes
+        let exprCells = tab.pendingExpressionCells
+        guard !edits.isEmpty || !inserts.isEmpty || !deletes.isEmpty else {
+            return ([], 0, 0, 0, nil)
+        }
 
-        let connID = sqlTabs[idx].connectionID
-        guard !blockIfSQLReadOnly(connID, action: "提交数据修改") else { return }
-        let schema = sqlTabs[idx].effectiveEditableSchema
-        let tableColumns = sqlTabs[idx].columns
+        let connID = tab.connectionID
+        let schema = tab.effectiveEditableSchema
+        let tableColumns = tab.columns
         let connEngine = engine(for: connID)
         let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
@@ -1845,14 +2548,18 @@ extension AppState {
         var statements: [String] = []
         var updateCount = 0
         var insertCount = 0
+        var deleteCount = 0
 
         let colMetaByName = Dictionary(
             tableColumns.map { ($0.name.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
-        func sqlLiteralForCell(_ value: String?, columnName: String) -> String {
+        func sqlLiteralForCell(_ value: String?, columnName: String, isExpression: Bool) -> String {
             guard let val = value else { return "NULL" }
+            if isExpression {
+                return val
+            }
             if val.isEmpty,
                let meta = colMetaByName[columnName.lowercased()],
                meta.isNullable,
@@ -1862,23 +2569,24 @@ extension AppState {
             return sqlLiteral(val, isPG: doubleQuotes)
         }
 
+        // 1. UPDATE statements (skip rows that are also staged for deletion)
         for (rowIdx, coords) in editsByRow.sorted(by: { $0.key < $1.key }) {
-            guard rowIdx < result.rows.count else { continue }
+            guard rowIdx < result.rows.count, !deletes.contains(rowIdx) else { continue }
             let row = result.rows[rowIdx]
 
             let setClauses: [String] = coords.compactMap { coord in
                 guard coord.col < result.columns.count else { return nil }
                 let rawCol = result.columns[coord.col]
-                guard rawCol != "__dbx_ctid" else { return nil }
+                guard rawCol != "__dbx_ctid" && rawCol != "__dbx_rowid" else { return nil }
                 let colName = quoteIdent(rawCol, isPG: doubleQuotes)
                 let newVal = edits[coord] ?? nil
-                return "\(colName) = \(sqlLiteralForCell(newVal, columnName: rawCol))"
+                let isExpr = exprCells.contains(coord)
+                return "\(colName) = \(sqlLiteralForCell(newVal, columnName: rawCol, isExpression: isExpr))"
             }
             guard !setClauses.isEmpty else { continue }
 
             guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
-                errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法生成安全的 UPDATE 语句。"
-                return
+                return ([], 0, 0, 0, "当前结果集缺少主键或行定位标识（ctid / rowid），无法生成安全的 UPDATE 语句。")
             }
 
             let limitSuffix = locator.needsLimitOne ? " LIMIT 1" : ""
@@ -1886,13 +2594,14 @@ extension AppState {
             updateCount += 1
         }
 
+        // 2. INSERT statements
         for draftRow in inserts {
             var colIdents: [String] = []
             var valLiterals: [String] = []
-            for (colIdx, rawCol) in result.columns.enumerated() where rawCol != "__dbx_ctid" {
+            for (colIdx, rawCol) in result.columns.enumerated() where rawCol != "__dbx_ctid" && rawCol != "__dbx_rowid" {
                 guard colIdx < draftRow.count, let val = draftRow[colIdx] else { continue }
                 colIdents.append(quoteIdent(rawCol, isPG: doubleQuotes))
-                valLiterals.append(sqlLiteralForCell(val, columnName: rawCol))
+                valLiterals.append(sqlLiteralForCell(val, columnName: rawCol, isExpression: false))
             }
             if colIdents.isEmpty {
                 statements.append(
@@ -1908,7 +2617,39 @@ extension AppState {
             insertCount += 1
         }
 
-        guard !statements.isEmpty else { return }
+        // 3. DELETE statements (staged deletes)
+        for rowIdx in deletes.sorted() {
+            guard rowIdx >= 0, rowIdx < result.rows.count else { continue }
+            let row = result.rows[rowIdx]
+            guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
+                return ([], 0, 0, 0, "当前结果集缺少主键或行定位标识（ctid / rowid），无法生成安全的 DELETE 语句。")
+            }
+            let limitSuffix = locator.needsLimitOne ? " LIMIT 1" : ""
+            statements.append("DELETE FROM \(target) WHERE \(locator.whereSQL)\(limitSuffix);")
+            deleteCount += 1
+        }
+
+        return (statements, updateCount, insertCount, deleteCount, nil)
+    }
+
+    func commitPendingEdits() async {
+        guard let idx = activeTabIndex,
+              let db = sqlTabs[idx].effectiveEditableDatabase
+        else { return }
+
+        let targetTabID = sqlTabs[idx].id
+        let isQueryTab = sqlTabs[idx].tableName == nil
+        let refreshSQL = isQueryTab ? sqlTabs[idx].lastResultSQL : nil
+        let connID = sqlTabs[idx].connectionID
+        guard !blockIfSQLReadOnly(connID, action: "提交数据修改") else { return }
+        let schema = sqlTabs[idx].effectiveEditableSchema
+
+        let plan = buildPendingCommitStatements(for: sqlTabs[idx])
+        if let planError = plan.error {
+            errorMessage = planError
+            return
+        }
+        guard !plan.statements.isEmpty else { return }
 
         let busyToken = beginBusy()
         errorMessage = nil
@@ -1916,7 +2657,7 @@ extension AppState {
 
         do {
             let (affected, inManualTx) = try await executeGridDML(
-                statements: statements,
+                statements: plan.statements,
                 tabID: targetTabID,
                 connectionId: connID,
                 database: db,
@@ -1925,20 +2666,30 @@ extension AppState {
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].pendingEdits = [:]
                 sqlTabs[currentIdx].pendingInserts = []
+                sqlTabs[currentIdx].pendingDeletes = []
+                sqlTabs[currentIdx].pendingExpressionCells = []
+                sqlTabs[currentIdx].gridUndoStack = []
+                sqlTabs[currentIdx].gridRedoStack = []
             }
             var summaryParts: [String] = []
-            if updateCount > 0 { summaryParts.append("\(updateCount) 条更新") }
-            if insertCount > 0 { summaryParts.append("\(insertCount) 条新增") }
-            if affected == 0 && updateCount > 0 && insertCount == 0 {
-                statusMessage = "事务已执行，但实际影响 0 行（目标行可能已被修改，或无主键表浮点/JSON 列未精确匹配）"
+            if plan.updateCount > 0 { summaryParts.append("\(plan.updateCount) 条更新") }
+            if plan.insertCount > 0 { summaryParts.append("\(plan.insertCount) 条新增") }
+            if plan.deleteCount > 0 { summaryParts.append("\(plan.deleteCount) 条删除") }
+            let postStatus: String
+            if affected == 0 && plan.updateCount > 0 && plan.insertCount == 0 && plan.deleteCount == 0 {
+                postStatus = "事务已执行，但实际影响 0 行（目标行可能已被修改，或无主键表浮点/JSON 列未精确匹配）"
             } else if inManualTx {
-                statusMessage = "已在当前手动事务中执行 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行，待提交）"
+                postStatus = "已在当前手动事务中执行 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行，待提交）"
             } else {
-                statusMessage = "已事务提交 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行）"
+                postStatus = "已事务提交 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行）"
             }
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if insertCount > 0 && !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
+            statusMessage = postStatus
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].statusMessage = postStatus
             }
         } catch {
             errorMessage = formatError(error)
@@ -1989,8 +2740,43 @@ extension AppState {
         return (affected, false)
     }
 
-    func deleteRow(at rowIdx: Int) async {
-        guard let idx = activeTabIndex,
+    func requestDeleteRows(at rowIndices: [Int], tabID: UUID? = nil) {
+        let uniqueRows = Array(Set(rowIndices)).sorted()
+        guard !uniqueRows.isEmpty else { return }
+        let resolvedTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID) else { return }
+        let tab = sqlTabs[idx]
+        guard !blockIfSQLReadOnly(tab.connectionID, action: "删除数据行") else { return }
+        let tableName = tab.effectiveEditableTableName ?? tab.title
+
+        let showDeleteConfirm: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let count = uniqueRows.count
+            let title = count == 1 ? "确认删除数据行？" : "确认批量删除 \(count) 行数据？"
+            let message = count == 1
+                ? "将从表「\(tableName)」中删除第 #\(uniqueRows[0] + 1) 行数据，此操作会直接执行 DELETE 语句。"
+                : "将从表「\(tableName)」中删除选中的 \(count) 行数据，此操作会直接执行 DELETE 事务。"
+            self.pendingRowDeletePrompt = PendingRowDeletePrompt(
+                title: title,
+                message: message,
+                onConfirm: { [weak self] in
+                    await self?.deleteRows(at: uniqueRows, tabID: tab.id)
+                }
+            )
+        }
+
+        if !tab.pendingEdits.isEmpty || !tab.pendingInserts.isEmpty {
+            guardPendingGridChanges(tabID: tab.id, actionName: "删除数据行") {
+                showDeleteConfirm()
+            }
+            return
+        }
+        showDeleteConfirm()
+    }
+
+    func deleteRow(at rowIdx: Int, tabID: UUID? = nil) async {
+        let resolvedTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID),
               let result = sqlTabs[idx].result,
               let db = sqlTabs[idx].effectiveEditableDatabase,
               let table = sqlTabs[idx].effectiveEditableTableName,
@@ -2008,7 +2794,7 @@ extension AppState {
         let row = result.rows[rowIdx]
 
         guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
-            errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法安全删除该行。"
+            errorMessage = "当前结果集缺少主键或行定位标识（ctid / rowid），无法安全删除该行。"
             return
         }
 
@@ -2029,14 +2815,16 @@ extension AppState {
                 database: db,
                 schema: schema
             )
-            if affected == 0 {
-                statusMessage = "未匹配到第 #\(rowIdx + 1) 行（影响 0 行，可能已被删除或无主键列值不精确匹配）"
-            } else {
-                statusMessage = inManualTx ? "已在当前手动事务中删除第 #\(rowIdx + 1) 行（待提交）" : "已删除第 #\(rowIdx + 1) 行"
-            }
+            let postStatus = affected == 0
+                ? "未匹配到第 #\(rowIdx + 1) 行（影响 0 行，可能已被删除或无主键列值不精确匹配）"
+                : (inManualTx ? "已在当前手动事务中删除第 #\(rowIdx + 1) 行（待提交）" : "已删除第 #\(rowIdx + 1) 行")
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
+            statusMessage = postStatus
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].statusMessage = postStatus
             }
         } catch {
             errorMessage = formatError(error)
@@ -2044,15 +2832,16 @@ extension AppState {
         }
     }
 
-    func deleteRows(at rowIndices: [Int]) async {
+    func deleteRows(at rowIndices: [Int], tabID: UUID? = nil) async {
         let uniqueRows = Array(Set(rowIndices)).sorted()
         guard !uniqueRows.isEmpty else { return }
         if uniqueRows.count == 1, let only = uniqueRows.first {
-            await deleteRow(at: only)
+            await deleteRow(at: only, tabID: tabID)
             return
         }
 
-        guard let idx = activeTabIndex,
+        let resolvedTabID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedTabID),
               let result = sqlTabs[idx].result,
               let db = sqlTabs[idx].effectiveEditableDatabase,
               let table = sqlTabs[idx].effectiveEditableTableName
@@ -2073,7 +2862,7 @@ extension AppState {
             guard rowIdx >= 0, rowIdx < result.rows.count else { continue }
             let row = result.rows[rowIdx]
             guard let locator = buildRowLocator(row: row, result: result, columns: tableColumns, engine: connEngine) else {
-                errorMessage = "当前结果集缺少主键或行定位标识（ctid），无法批量删除。"
+                errorMessage = "当前结果集缺少主键或行定位标识（ctid / rowid），无法批量删除。"
                 return
             }
             statements.append(
@@ -2097,10 +2886,14 @@ extension AppState {
                 database: db,
                 schema: schema
             )
-            statusMessage = inManualTx ? "已在当前手动事务中删除 \(statements.count) 行（待提交）" : "已事务删除 \(statements.count) 行"
+            let postStatus = inManualTx ? "已在当前手动事务中删除 \(statements.count) 行（待提交）" : "已事务删除 \(statements.count) 行"
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             if !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
+            }
+            statusMessage = postStatus
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].statusMessage = postStatus
             }
         } catch {
             errorMessage = formatError(error)
@@ -2121,7 +2914,12 @@ extension AppState {
         return nonTextTokens.contains { lower.contains($0) }
     }
 
-    func insertRow(values: [String: String], nullColumns: Set<String> = []) async {
+    func insertRow(
+        values: [String: String],
+        nullColumns: Set<String> = [],
+        expressionColumns: Set<String> = [],
+        explicitEmptyColumns: Set<String> = []
+    ) async {
         guard let idx = activeTabIndex,
               let db = sqlTabs[idx].database,
               let table = sqlTabs[idx].tableName
@@ -2131,22 +2929,36 @@ extension AppState {
         let connID = sqlTabs[idx].connectionID
         guard !blockIfSQLReadOnly(connID, action: "插入数据行") else { return }
         let schema = sqlTabs[idx].schema
-        let isPG = isPostgreSQL(connectionID: connID)
+        let connEngine = engine(for: connID)
+        let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let nonEmpty = values.filter { !$0.value.isEmpty }
         let target = qualifiedTableTarget(connectionID: connID, database: db, schema: schema, tableName: table)
 
-        let orderedCols = sqlTabs[idx].columns.map(\.name).filter { nonEmpty[$0] != nil || nullColumns.contains($0) }
+        let orderedCols = sqlTabs[idx].columns.map(\.name).filter {
+            nonEmpty[$0] != nil
+                || nullColumns.contains($0)
+                || explicitEmptyColumns.contains($0)
+                || (expressionColumns.contains($0) && !(values[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+        }
         let sql: String
         if orderedCols.isEmpty {
-            sql = isPG ? "INSERT INTO \(target) DEFAULT VALUES;" : "INSERT INTO \(target) () VALUES ();"
+            sql = doubleQuotes ? "INSERT INTO \(target) DEFAULT VALUES;" : "INSERT INTO \(target) () VALUES ();"
         } else {
-            let colList = orderedCols.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+            let colList = orderedCols.map { quoteIdent($0, isPG: doubleQuotes) }.joined(separator: ", ")
             let valList = orderedCols.map { colName -> String in
                 if nullColumns.contains(colName) {
                     return "NULL"
                 }
+                if expressionColumns.contains(colName),
+                   let expr = values[colName]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !expr.isEmpty {
+                    return expr
+                }
+                if explicitEmptyColumns.contains(colName) && (values[colName] ?? "").isEmpty {
+                    return "''"
+                }
                 let raw = nonEmpty[colName] ?? ""
-                return sqlLiteral(raw, isPG: isPG)
+                return sqlLiteral(raw, isPG: doubleQuotes)
             }.joined(separator: ", ")
             sql = "INSERT INTO \(target) (\(colList)) VALUES (\(valList));"
         }
@@ -2163,9 +2975,13 @@ extension AppState {
                 database: db,
                 schema: schema
             )
-            statusMessage = inManualTx ? "已在当前手动事务中插入 1 行新数据（待提交）" : "已插入 1 行新数据"
+            let postStatus = inManualTx ? "已在当前手动事务中插入 1 行新数据（待提交）" : "已插入 1 行新数据"
             await runCurrentSQL(bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
             await fetchCurrentTableRowCount(tabID: targetTabID)
+            statusMessage = postStatus
+            if let currentIdx = tabIndex(for: targetTabID) {
+                sqlTabs[currentIdx].statusMessage = postStatus
+            }
         } catch {
             errorMessage = formatError(error)
             statusMessage = "插入行失败"
@@ -2235,6 +3051,241 @@ extension AppState {
         }
     }
 
+    func exportResultWithOptions(
+        _ options: GridExportOptions,
+        result rawResult: QueryResultSet,
+        tab: SQLWorkspaceTab?,
+        visibleColumnIndices: [Int]?,
+        filteredRowIndices: [Int]?,
+        selectedDisplayRowIndices: Set<Int>
+    ) {
+        let baseColIndices: [Int] = {
+            if options.visibleColumnsOnly, let vis = visibleColumnIndices, !vis.isEmpty {
+                return vis.filter { $0 >= 0 && $0 < rawResult.columns.count && rawResult.columns[$0] != "__dbx_ctid" && rawResult.columns[$0] != "__dbx_rowid" }
+            }
+            return rawResult.columns.indices.filter { rawResult.columns[$0] != "__dbx_ctid" && rawResult.columns[$0] != "__dbx_rowid" }
+        }()
+        guard !baseColIndices.isEmpty else { return }
+
+        let allRowIndices = filteredRowIndices ?? Array(rawResult.rows.indices)
+        let targetRowIndices: [Int] = {
+            if options.selectedRowsOnly && !selectedDisplayRowIndices.isEmpty {
+                return selectedDisplayRowIndices.sorted().compactMap { displayIdx -> Int? in
+                    guard displayIdx >= 0 && displayIdx < allRowIndices.count else { return nil }
+                    return allRowIndices[displayIdx]
+                }
+            }
+            return allRowIndices
+        }()
+
+        let projected = QueryResultSet(
+            columns: baseColIndices.map { rawResult.columns[$0] },
+            columnTypes: baseColIndices.map { $0 < rawResult.columnTypes.count ? rawResult.columnTypes[$0] : "" },
+            rows: targetRowIndices.compactMap { rIdx -> [String?]? in
+                guard rIdx >= 0 && rIdx < rawResult.rows.count else { return nil }
+                let row = rawResult.rows[rIdx]
+                return baseColIndices.map { $0 < row.count ? row[$0] : nil }
+            },
+            affectedRows: rawResult.affectedRows,
+            executionTimeMs: rawResult.executionTimeMs,
+            truncated: rawResult.truncated
+        )
+
+        let panel = NSSavePanel()
+        let baseName = tab?.tableName ?? selectedTable ?? tab?.title ?? "query_result"
+        panel.nameFieldStringValue = "\(baseName).\(options.format.fileExtension)"
+        switch options.format {
+        case .csv: panel.allowedContentTypes = [.commaSeparatedText]
+        case .tsv: panel.allowedContentTypes = [.tabSeparatedText]
+        case .json, .ndjson: panel.allowedContentTypes = [.json]
+        case .html: panel.allowedContentTypes = [.html]
+        case .sqlInsert, .sqlUpsert, .markdown: panel.allowedContentTypes = [.plainText]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let connID = tab?.connectionID ?? selectedProfileID ?? ""
+        let isPG = isPostgreSQL(connectionID: connID)
+        let isSQLite = isSQLite(connectionID: connID)
+        let tableIdent = quoteIdent(tab?.tableName ?? selectedTable ?? "exported_table", isPG: isPG)
+        let pkCols = tab?.primaryKeys.filter { projected.columns.contains($0) } ?? []
+
+        Task { @MainActor in
+            let busyToken = beginBusy()
+            errorMessage = nil
+            statusMessage = "正在导出 \(url.lastPathComponent)..."
+            defer { endBusy(busyToken) }
+
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let rendered = Self.staticRenderExtendedResult(
+                        projected,
+                        options: options,
+                        tableIdent: tableIdent,
+                        primaryKeys: pkCols,
+                        isPG: isPG,
+                        isSQLite: isSQLite
+                    )
+                    if options.format == .csv && options.includeUTF8BOM {
+                        var data = Data([0xEF, 0xBB, 0xBF])
+                        data.append(Data(rendered.utf8))
+                        try data.write(to: url, options: .atomic)
+                    } else {
+                        try rendered.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                }.value
+                statusMessage = "已导出 \(projected.rows.count) 行至 \(url.lastPathComponent)"
+            } catch {
+                errorMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    nonisolated private static func staticRenderExtendedResult(
+        _ result: QueryResultSet,
+        options: GridExportOptions,
+        tableIdent: String,
+        primaryKeys: [String],
+        isPG: Bool,
+        isSQLite: Bool
+    ) -> String {
+        let q: (String) -> String = { ident in
+            if isPG || isSQLite {
+                return "\"\(ident.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return "`\(ident.replacingOccurrences(of: "`", with: "``"))`"
+        }
+        let sqlVal: (String?) -> String = { raw in
+            guard let raw else { return "NULL" }
+            let escaped = raw.replacingOccurrences(of: "'", with: "''")
+            return "'\(escaped)'"
+        }
+
+        switch options.format {
+        case .csv, .tsv:
+            let delim = options.format == .tsv ? "\t" : options.csvDelimiter
+            let escapeCell: (String) -> String = { s in
+                if s.contains(delim) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+                    return "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return s
+            }
+            var lines: [String] = []
+            if options.includeHeaders {
+                lines.append(result.columns.map(escapeCell).joined(separator: delim))
+            }
+            for row in result.rows {
+                let cells = result.columns.indices.map { idx -> String in
+                    let raw = idx < row.count ? row[idx] : nil
+                    return escapeCell(raw ?? options.nullRepresentation)
+                }
+                lines.append(cells.joined(separator: delim))
+            }
+            return lines.joined(separator: "\n")
+
+        case .json:
+            let objs: [[String: Any]] = result.rows.map { row in
+                var dict: [String: Any] = [:]
+                for (i, col) in result.columns.enumerated() {
+                    let val = i < row.count ? row[i] : nil
+                    dict[col] = val ?? NSNull()
+                }
+                return dict
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: objs, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8)
+            {
+                return str
+            }
+            return "[]"
+
+        case .ndjson:
+            var lines: [String] = []
+            for row in result.rows {
+                var dict: [String: Any] = [:]
+                for (i, col) in result.columns.enumerated() {
+                    let val = i < row.count ? row[i] : nil
+                    dict[col] = val ?? NSNull()
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+                   let str = String(data: data, encoding: .utf8)
+                {
+                    lines.append(str)
+                }
+            }
+            return lines.joined(separator: "\n")
+
+        case .sqlInsert, .sqlUpsert:
+            let colList = result.columns.map(q).joined(separator: ", ")
+            let conflictCols = primaryKeys.isEmpty ? (result.columns.first.map { [$0] } ?? []) : primaryKeys
+            let updateCols = result.columns.filter { !conflictCols.contains($0) }
+            var lines: [String] = []
+            for row in result.rows {
+                let vals = result.columns.indices.map { idx -> String in
+                    sqlVal(idx < row.count ? row[idx] : nil)
+                }.joined(separator: ", ")
+                if options.format == .sqlInsert {
+                    lines.append("INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals));")
+                } else if isPG || isSQLite {
+                    let conflictTarget = conflictCols.map(q).joined(separator: ", ")
+                    if updateCols.isEmpty {
+                        lines.append("INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals)) ON CONFLICT (\(conflictTarget)) DO NOTHING;")
+                    } else {
+                        let setList = updateCols.map { "\(q($0)) = EXCLUDED.\(q($0))" }.joined(separator: ", ")
+                        lines.append("INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals)) ON CONFLICT (\(conflictTarget)) DO UPDATE SET \(setList);")
+                    }
+                } else {
+                    if updateCols.isEmpty {
+                        lines.append("INSERT IGNORE INTO \(tableIdent) (\(colList)) VALUES (\(vals));")
+                    } else {
+                        let setList = updateCols.map { "\(q($0)) = VALUES(\(q($0)))" }.joined(separator: ", ")
+                        lines.append("INSERT INTO \(tableIdent) (\(colList)) VALUES (\(vals)) ON DUPLICATE KEY UPDATE \(setList);")
+                    }
+                }
+            }
+            return lines.joined(separator: "\n")
+
+        case .markdown:
+            let escMD: (String) -> String = { s in
+                s.replacingOccurrences(of: "|", with: "\\|")
+                    .replacingOccurrences(of: "\n", with: " ")
+            }
+            var lines: [String] = []
+            lines.append("| " + result.columns.map(escMD).joined(separator: " | ") + " |")
+            lines.append("| " + result.columns.map { _ in "---" }.joined(separator: " | ") + " |")
+            for row in result.rows {
+                let cells = result.columns.indices.map { idx -> String in
+                    let raw = idx < row.count ? row[idx] : nil
+                    return escMD(raw ?? "NULL")
+                }
+                lines.append("| " + cells.joined(separator: " | ") + " |")
+            }
+            return lines.joined(separator: "\n")
+
+        case .html:
+            let escHTML: (String) -> String = { s in
+                s.replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                    .replacingOccurrences(of: "\"", with: "&quot;")
+            }
+            var html = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><style>table{border-collapse:collapse;font-family:-apple-system,sans-serif;font-size:13px}th,td{border:1px solid #ddd;padding:6px 10px;text-align:left}th{background:#f5f5f7}</style></head><body><table>\n<thead><tr>"
+            for col in result.columns {
+                html += "<th>\(escHTML(col))</th>"
+            }
+            html += "</tr></thead>\n<tbody>\n"
+            for row in result.rows {
+                html += "<tr>"
+                for idx in result.columns.indices {
+                    let raw = idx < row.count ? row[idx] : nil
+                    html += "<td>\(escHTML(raw ?? "NULL"))</td>"
+                }
+                html += "</tr>\n"
+            }
+            html += "</tbody></table></body></html>"
+            return html
+        }
+    }
+
     func exportTableData(
         connectionID: String,
         database: String,
@@ -2256,7 +3307,7 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
 
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let isPG = engine(for: connectionID).usesDoubleQuoteIdentifiers
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
         let tableIdent = quoteIdent(tableName, isPG: isPG)
 

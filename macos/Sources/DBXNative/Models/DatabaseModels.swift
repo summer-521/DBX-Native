@@ -83,6 +83,67 @@ struct SSHTunnelProfile: Hashable, Codable, Sendable {
     var port: UInt16 = 22
     var username: String = "root"
     var privateKeyPath: String = ""
+    var proxyJump: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, host, port, username, privateKeyPath, proxyJump
+    }
+
+    init(
+        enabled: Bool = false,
+        host: String = "",
+        port: UInt16 = 22,
+        username: String = "root",
+        privateKeyPath: String = "",
+        proxyJump: String = ""
+    ) {
+        self.enabled = enabled
+        self.host = host
+        self.port = port
+        self.username = username
+        self.privateKeyPath = privateKeyPath
+        self.proxyJump = proxyJump
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 22
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? "root"
+        privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath) ?? ""
+        proxyJump = try c.decodeIfPresent(String.self, forKey: .proxyJump) ?? ""
+    }
+}
+
+enum HTTPTunnelMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case dbx = "dbx"
+    case navicatMysql = "navicat_mysql"
+    case sqlyogMysql = "sqlyog_mysql"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .dbx: "DBX TCP 隧道脚本"
+        case .navicatMysql: "Navicat MySQL PHP 隧道"
+        case .sqlyogMysql: "SQLyog MySQL PHP 隧道"
+        }
+    }
+}
+
+struct HTTPTunnelProfile: Hashable, Codable, Sendable {
+    var enabled: Bool = false
+    var mode: HTTPTunnelMode = .dbx
+    var url: String = ""
+}
+
+struct SSHKnownHostEntry: Identifiable, Hashable, Sendable {
+    var id: UInt32 { lineNumber }
+    let lineNumber: UInt32
+    let hostPattern: String
+    let keyType: String
+    let fingerprint: String
 }
 
 struct ConnectionGroup: Identifiable, Hashable, Codable, Sendable {
@@ -160,14 +221,27 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
     var database: String
     var useTLS: Bool = false
     var sshTunnel: SSHTunnelProfile? = nil
+    var httpTunnel: HTTPTunnelProfile? = nil
     var groupID: String? = nil
     var environment: ConnectionEnvironment = .none
     var isReadOnly: Bool = false
     var redisMode: RedisConnectionMode = .standalone
     var redisNodes: String = ""
     var redisSentinelMaster: String = ""
+    var redisSentinelUsername: String = ""
+    var redisSentinelTLS: Bool? = nil
+    var redisKeySeparator: String = ":"
+    var redisDBAliases: [String: String] = [:]
     var tlsMode: String = "require"
     var tlsInsecure: Bool = false
+    var caCertPath: String = ""
+    var clientCertPath: String = ""
+    var clientKeyPath: String = ""
+    var legacyTLS: Bool = false
+    var connectTimeoutSeconds: Int = 10
+    var keepaliveSeconds: Int = 0
+    var initScript: String = ""
+    var extraParams: String = ""
     /// 侧边栏白名单过滤；为 `nil` 时表示显示全部（受 `showSystemDatabases` 约束）
     var visibleDatabases: [String]? = nil
     /// 侧边栏是否显示系统库（如 information_schema / performance_schema / template0 等）
@@ -180,13 +254,21 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
             if trimmed.caseInsensitiveCompare(":memory:") == .orderedSame { return ":memory:" }
             return URL(fileURLWithPath: trimmed).lastPathComponent
         }
+        if engine == .redis && redisMode != .standalone {
+            let nodes = redisNodes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nodes.isEmpty {
+                let first = nodes.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? nodes
+                return redisMode == .cluster ? "Cluster (\(first)…)" : "Sentinel (\(redisSentinelMaster.isEmpty ? first : redisSentinelMaster))"
+            }
+        }
         return "\(host):\(port)"
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, engine, host, port, username, database, useTLS, sshTunnel, groupID, environment, isReadOnly
-        case redisMode, redisNodes, redisSentinelMaster
-        case tlsMode, tlsInsecure
+        case id, name, engine, host, port, username, database, useTLS, sshTunnel, httpTunnel, groupID, environment, isReadOnly
+        case redisMode, redisNodes, redisSentinelMaster, redisSentinelUsername, redisSentinelTLS, redisKeySeparator, redisDBAliases
+        case tlsMode, tlsInsecure, caCertPath, clientCertPath, clientKeyPath, legacyTLS
+        case connectTimeoutSeconds, keepaliveSeconds, initScript, extraParams
         case visibleDatabases, showSystemDatabases
     }
 
@@ -200,14 +282,27 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         database: String,
         useTLS: Bool = false,
         sshTunnel: SSHTunnelProfile? = nil,
+        httpTunnel: HTTPTunnelProfile? = nil,
         groupID: String? = nil,
         environment: ConnectionEnvironment = .none,
         isReadOnly: Bool = false,
         redisMode: RedisConnectionMode = .standalone,
         redisNodes: String = "",
         redisSentinelMaster: String = "",
+        redisSentinelUsername: String = "",
+        redisSentinelTLS: Bool? = nil,
+        redisKeySeparator: String = ":",
+        redisDBAliases: [String: String] = [:],
         tlsMode: String = "require",
         tlsInsecure: Bool = false,
+        caCertPath: String = "",
+        clientCertPath: String = "",
+        clientKeyPath: String = "",
+        legacyTLS: Bool = false,
+        connectTimeoutSeconds: Int = 10,
+        keepaliveSeconds: Int = 0,
+        initScript: String = "",
+        extraParams: String = "",
         visibleDatabases: [String]? = nil,
         showSystemDatabases: Bool = false
     ) {
@@ -220,14 +315,27 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         self.database = database
         self.useTLS = useTLS
         self.sshTunnel = sshTunnel
+        self.httpTunnel = httpTunnel
         self.groupID = groupID
         self.environment = environment
         self.isReadOnly = isReadOnly
         self.redisMode = redisMode
         self.redisNodes = redisNodes
         self.redisSentinelMaster = redisSentinelMaster
+        self.redisSentinelUsername = redisSentinelUsername
+        self.redisSentinelTLS = redisSentinelTLS
+        self.redisKeySeparator = redisKeySeparator.isEmpty ? ":" : redisKeySeparator
+        self.redisDBAliases = redisDBAliases
         self.tlsMode = tlsMode
         self.tlsInsecure = tlsInsecure
+        self.caCertPath = caCertPath
+        self.clientCertPath = clientCertPath
+        self.clientKeyPath = clientKeyPath
+        self.legacyTLS = legacyTLS
+        self.connectTimeoutSeconds = connectTimeoutSeconds
+        self.keepaliveSeconds = keepaliveSeconds
+        self.initScript = initScript
+        self.extraParams = extraParams
         self.visibleDatabases = visibleDatabases
         self.showSystemDatabases = showSystemDatabases
     }
@@ -243,14 +351,28 @@ struct ConnectionProfile: Identifiable, Hashable, Codable, Sendable {
         database = try c.decode(String.self, forKey: .database)
         useTLS = try c.decodeIfPresent(Bool.self, forKey: .useTLS) ?? false
         sshTunnel = try c.decodeIfPresent(SSHTunnelProfile.self, forKey: .sshTunnel)
+        httpTunnel = try c.decodeIfPresent(HTTPTunnelProfile.self, forKey: .httpTunnel)
         groupID = try c.decodeIfPresent(String.self, forKey: .groupID)
         environment = try c.decodeIfPresent(ConnectionEnvironment.self, forKey: .environment) ?? .none
         isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
         redisMode = try c.decodeIfPresent(RedisConnectionMode.self, forKey: .redisMode) ?? .standalone
         redisNodes = try c.decodeIfPresent(String.self, forKey: .redisNodes) ?? ""
         redisSentinelMaster = try c.decodeIfPresent(String.self, forKey: .redisSentinelMaster) ?? ""
+        redisSentinelUsername = try c.decodeIfPresent(String.self, forKey: .redisSentinelUsername) ?? ""
+        redisSentinelTLS = try c.decodeIfPresent(Bool.self, forKey: .redisSentinelTLS)
+        let rawSep = try c.decodeIfPresent(String.self, forKey: .redisKeySeparator) ?? ":"
+        redisKeySeparator = rawSep.isEmpty ? ":" : rawSep
+        redisDBAliases = try c.decodeIfPresent([String: String].self, forKey: .redisDBAliases) ?? [:]
         tlsMode = try c.decodeIfPresent(String.self, forKey: .tlsMode) ?? "require"
         tlsInsecure = try c.decodeIfPresent(Bool.self, forKey: .tlsInsecure) ?? false
+        caCertPath = try c.decodeIfPresent(String.self, forKey: .caCertPath) ?? ""
+        clientCertPath = try c.decodeIfPresent(String.self, forKey: .clientCertPath) ?? ""
+        clientKeyPath = try c.decodeIfPresent(String.self, forKey: .clientKeyPath) ?? ""
+        legacyTLS = try c.decodeIfPresent(Bool.self, forKey: .legacyTLS) ?? false
+        connectTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectTimeoutSeconds) ?? 10
+        keepaliveSeconds = try c.decodeIfPresent(Int.self, forKey: .keepaliveSeconds) ?? 0
+        initScript = try c.decodeIfPresent(String.self, forKey: .initScript) ?? ""
+        extraParams = try c.decodeIfPresent(String.self, forKey: .extraParams) ?? ""
         visibleDatabases = try c.decodeIfPresent([String].self, forKey: .visibleDatabases)
         showSystemDatabases = try c.decodeIfPresent(Bool.self, forKey: .showSystemDatabases) ?? false
     }
@@ -331,7 +453,7 @@ enum ObjectBrowserFilter: Hashable, Sendable {
 }
 
 struct DatabaseObjectItem: Identifiable, Hashable, Sendable {
-    var id: String { "\(kind.rawValue)::\(name)" }
+    var id: String { "\(kind.rawValue)::\(name)::\(engine ?? "")::\(comment ?? "")" }
     let name: String
     let kind: DatabaseObjectKind
     let engine: String?
@@ -597,8 +719,17 @@ final class SQLWorkspaceTab: Identifiable {
     var inferredTableName: String? = nil
     var inferredDatabase: String? = nil
     var inferredSchema: String? = nil
+    var editabilityReason: String? = nil
+    var lastErrorLocation: SQLErrorLocation? = nil
+    var fileURL: URL? = nil
+    var savedQueryID: UUID? = nil
+    var savedSQLSnapshot: String = ""
     var lastResultSQL: String? = nil
     var hasSQLContent: Bool
+
+    var isModified: Bool {
+        tableName == nil && (fileURL != nil || savedQueryID != nil) && sqlText != savedSQLSnapshot
+    }
 
     var effectiveEditableTableName: String? { tableName ?? inferredTableName }
     var effectiveEditableDatabase: String? { database ?? inferredDatabase }
@@ -624,9 +755,14 @@ final class SQLWorkspaceTab: Identifiable {
     var selectedRowIndex: Int?
     var pendingEdits: [CellCoordinate: String?] = [:]
     var pendingInserts: [[String?]] = []
+    var pendingDeletes: Set<Int> = []
+    var pendingExpressionCells: Set<CellCoordinate> = []
+    var gridUndoStack: [GridEditSnapshot] = []
+    var gridRedoStack: [GridEditSnapshot] = []
     var errorMessage: String?
     var statusMessage: String = "就绪"
     var viewMode: TableTabMode = .data
+    var isTransposeMode: Bool = false
     var pageIndex: Int = 0
     var pageSize: Int = 1000
     var filterWhere: String = ""
@@ -635,13 +771,19 @@ final class SQLWorkspaceTab: Identifiable {
     var filterRules: [TableFilterRule] = []
     var hiddenColumns: Set<String> = []
     var pinnedColumns: [String] = []
+    var columnWidths: [String: CGFloat] = [:]
     var sortColumn: String? = nil
     var sortAscending: Bool = true
+    var sortClauses: [GridSortClause] = []
     var totalRowCount: Int64? = nil
     var indexes: [IndexMetadata] = []
     var foreignKeys: [ForeignKeyMetadata] = []
     var tableDDL: String = ""
     var isPinned: Bool = false
+
+    var hasAnyPendingGridChanges: Bool {
+        !pendingEdits.isEmpty || !pendingInserts.isEmpty || !pendingDeletes.isEmpty
+    }
 
     init(
         title: String,
@@ -713,6 +855,7 @@ struct SavedQueryItem: Identifiable, Codable, Hashable, Sendable {
     var schema: String?
     var sql: String
     var updatedAt: Date
+    var folder: String? = nil
 }
 
 struct RedisKeyItem: Identifiable, Hashable, Sendable {
@@ -749,6 +892,8 @@ struct RedisEntryItem: Identifiable, Hashable, Sendable {
     var value: String
     var score: Double?
     var index: Int64?
+    var fieldTTL: Int64? = nil
+    var valueRawBase64: String? = nil
 }
 
 struct RedisValueDetail: Sendable {
@@ -763,6 +908,8 @@ struct RedisValueDetail: Sendable {
     let truncated: Bool
     let totalBytes: UInt64?
     let totalCount: UInt64?
+    let nextCursor: UInt64?
+    let streamNextCursor: String?
 
     init(
         key: String,
@@ -775,7 +922,9 @@ struct RedisValueDetail: Sendable {
         rawBase64: String? = nil,
         truncated: Bool = false,
         totalBytes: UInt64? = nil,
-        totalCount: UInt64? = nil
+        totalCount: UInt64? = nil,
+        nextCursor: UInt64? = nil,
+        streamNextCursor: String? = nil
     ) {
         self.key = key
         self.keyRawBase64 = keyRawBase64
@@ -788,7 +937,67 @@ struct RedisValueDetail: Sendable {
         self.truncated = truncated
         self.totalBytes = totalBytes
         self.totalCount = totalCount
+        self.nextCursor = nextCursor
+        self.streamNextCursor = streamNextCursor
     }
+}
+
+struct RedisMonitorMessage: Identifiable, Hashable, Sendable {
+    let id: UUID = UUID()
+    let rawLine: String
+    let timestampMs: UInt64
+}
+
+struct RedisCollectionPage: Sendable {
+    let entries: [RedisEntryItem]
+    let nextCursor: UInt64?
+}
+
+struct RedisStreamPage: Sendable {
+    let entries: [RedisEntryItem]
+    let nextCursor: String?
+}
+
+struct RedisStreamGroupInfo: Identifiable, Hashable, Sendable {
+    var id: String { name }
+    let name: String
+    let consumers: UInt64
+    let pending: UInt64
+    let lastDeliveredId: String
+    let entriesRead: UInt64?
+    let lag: UInt64?
+}
+
+struct RedisStreamConsumerInfo: Identifiable, Hashable, Sendable {
+    var id: String { name }
+    let name: String
+    let pending: UInt64
+    let idleMs: UInt64
+    let inactiveMs: UInt64?
+}
+
+struct RedisStreamPendingEntryInfo: Identifiable, Hashable, Sendable {
+    let id: String
+    let consumer: String
+    let idleMs: UInt64
+    let deliveries: UInt64
+}
+
+struct RedisStreamPendingPageInfo: Sendable {
+    let entries: [RedisStreamPendingEntryInfo]
+    let nextCursor: String?
+}
+
+struct RedisRawValueResult: Sendable {
+    let rawBase64: String
+    let isBinary: Bool
+    let textLossy: String
+    let byteLen: UInt64
+}
+
+struct RedisKeysExpiryResult: Sendable {
+    let applied: UInt64
+    let missingKeys: [String]
 }
 
 enum ExportFormat {
@@ -839,12 +1048,38 @@ enum ImportMode: String, CaseIterable, Identifiable, Sendable {
 struct QueryHistoryItem: Identifiable, Codable, Hashable, Sendable {
     var id: UUID = UUID()
     let sql: String
+    var connectionID: String? = nil
     let database: String?
+    var schema: String? = nil
     let executedAt: Date
     let durationMs: UInt64
     let rowCount: Int
     let succeeded: Bool
     let errorMessage: String?
+
+    init(
+        id: UUID = UUID(),
+        sql: String,
+        connectionID: String? = nil,
+        database: String?,
+        schema: String? = nil,
+        executedAt: Date,
+        durationMs: UInt64,
+        rowCount: Int,
+        succeeded: Bool,
+        errorMessage: String?
+    ) {
+        self.id = id
+        self.sql = sql
+        self.connectionID = connectionID
+        self.database = database
+        self.schema = schema
+        self.executedAt = executedAt
+        self.durationMs = durationMs
+        self.rowCount = rowCount
+        self.succeeded = succeeded
+        self.errorMessage = errorMessage
+    }
 }
 
 enum SQLCompletionKind: String, Hashable, Sendable {
@@ -920,6 +1155,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var functionCompletionWithParams: Bool = true
     var autoAddTableAlias: Bool = false
     var preferredTableAlias: String = ""
+    var editorWordWrap: Bool = true
+    var maxQueryRows: Int = 10_000
+    var queryTimeoutSeconds: Int = 60
+    var gridDensity: GridDensity = .standard
 
     enum CodingKeys: String, CodingKey {
         case editorFontSize
@@ -932,6 +1171,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case functionCompletionWithParams
         case autoAddTableAlias
         case preferredTableAlias
+        case editorWordWrap
+        case maxQueryRows
+        case queryTimeoutSeconds
+        case gridDensity
     }
 
     init(
@@ -944,7 +1187,11 @@ struct AppPreferences: Codable, Equatable, Sendable {
         autoSpaceAfterCompletion: Bool = true,
         functionCompletionWithParams: Bool = true,
         autoAddTableAlias: Bool = false,
-        preferredTableAlias: String = ""
+        preferredTableAlias: String = "",
+        editorWordWrap: Bool = true,
+        maxQueryRows: Int = 10_000,
+        queryTimeoutSeconds: Int = 60,
+        gridDensity: GridDensity = .standard
     ) {
         self.editorFontSize = editorFontSize
         self.defaultPageSize = defaultPageSize
@@ -956,6 +1203,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         self.functionCompletionWithParams = functionCompletionWithParams
         self.autoAddTableAlias = autoAddTableAlias
         self.preferredTableAlias = preferredTableAlias
+        self.editorWordWrap = editorWordWrap
+        self.maxQueryRows = maxQueryRows
+        self.queryTimeoutSeconds = queryTimeoutSeconds
+        self.gridDensity = gridDensity
     }
 
     init(from decoder: Decoder) throws {
@@ -970,6 +1221,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         functionCompletionWithParams = try c.decodeIfPresent(Bool.self, forKey: .functionCompletionWithParams) ?? true
         autoAddTableAlias = try c.decodeIfPresent(Bool.self, forKey: .autoAddTableAlias) ?? false
         preferredTableAlias = try c.decodeIfPresent(String.self, forKey: .preferredTableAlias) ?? ""
+        editorWordWrap = try c.decodeIfPresent(Bool.self, forKey: .editorWordWrap) ?? true
+        maxQueryRows = try c.decodeIfPresent(Int.self, forKey: .maxQueryRows) ?? 10_000
+        queryTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .queryTimeoutSeconds) ?? 60
+        gridDensity = try c.decodeIfPresent(GridDensity.self, forKey: .gridDensity) ?? .standard
     }
 }
 
@@ -1005,4 +1260,137 @@ struct SSHHostKeyPrompt: Identifiable, Sendable {
     let previousFingerprint: String?
 
     var isChanged: Bool { previousFingerprint != nil }
+}
+
+struct SQLDiagnostic: Identifiable, Hashable, Sendable {
+    var id: String { "\(severity):\(startLine):\(startColumn):\(endLine):\(endColumn):\(message)" }
+    let message: String
+    let severity: String // "error" | "warning"
+    let startLine: Int
+    let startColumn: Int
+    let endLine: Int
+    let endColumn: Int
+
+    var isError: Bool { severity == "error" }
+}
+
+struct SQLErrorLocation: Hashable, Sendable {
+    let cleanMessage: String
+    let line: Int?
+    let column: Int?
+    let offset: Int?
+}
+
+struct DMLPreviewResult: Hashable, Sendable {
+    let previewSQL: String
+    let operation: String
+    let hasNewValueColumns: Bool
+    let targetTable: String?
+    let targetSchema: String?
+}
+
+struct QueryEditabilityInfo: Hashable, Sendable {
+    let editable: Bool
+    let tableName: String?
+    let schema: String?
+    let database: String?
+    let selectStar: Bool
+    let editableResultColumns: [String]
+    let reason: String?
+}
+
+struct GridEditSnapshot: Sendable {
+    let pendingEdits: [CellCoordinate: String?]
+    let pendingInserts: [[String?]]
+    let pendingDeletes: Set<Int>
+    let pendingExpressionCells: Set<CellCoordinate>
+}
+
+struct GridSortClause: Hashable, Codable, Sendable {
+    let column: String
+    var ascending: Bool
+}
+
+enum GridDensity: String, CaseIterable, Codable, Identifiable, Sendable {
+    case compact
+    case standard
+    case comfortable
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .compact: "紧凑"
+        case .standard: "标准"
+        case .comfortable: "宽松"
+        }
+    }
+
+    var rowHeight: CGFloat {
+        switch self {
+        case .compact: 21
+        case .standard: 25
+        case .comfortable: 30
+        }
+    }
+}
+
+struct TableLayoutSnapshot: Codable, Hashable, Sendable {
+    var hiddenColumns: [String] = []
+    var pinnedColumns: [String] = []
+    var columnWidths: [String: Double] = [:]
+}
+
+enum ExtendedExportFormat: String, CaseIterable, Identifiable, Sendable {
+    case csv = "CSV"
+    case tsv = "TSV"
+    case json = "JSON"
+    case ndjson = "NDJSON"
+    case sqlInsert = "SQL INSERT"
+    case sqlUpsert = "SQL UPSERT"
+    case markdown = "Markdown"
+    case html = "HTML"
+
+    var id: String { rawValue }
+
+    var fileExtension: String {
+        switch self {
+        case .csv: "csv"
+        case .tsv: "tsv"
+        case .json: "json"
+        case .ndjson: "ndjson"
+        case .sqlInsert, .sqlUpsert: "sql"
+        case .markdown: "md"
+        case .html: "html"
+        }
+    }
+}
+
+struct GridExportOptions: Sendable {
+    var format: ExtendedExportFormat = .csv
+    var csvDelimiter: String = ","
+    var includeUTF8BOM: Bool = true
+    var includeHeaders: Bool = true
+    var nullRepresentation: String = ""
+    var visibleColumnsOnly: Bool = true
+    var selectedRowsOnly: Bool = false
+}
+
+enum BackgroundTaskStatus: String, Sendable {
+    case running = "运行中"
+    case completed = "已完成"
+    case failed = "失败"
+    case cancelled = "已取消"
+}
+
+struct BackgroundTaskItem: Identifiable, Sendable {
+    let id: UUID
+    var title: String
+    var kind: String
+    var status: BackgroundTaskStatus
+    var progress: Double?
+    var detail: String
+    var logs: [String]
+    let startedAt: Date
+    var finishedAt: Date?
 }

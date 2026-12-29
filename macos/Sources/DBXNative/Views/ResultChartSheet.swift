@@ -1,6 +1,7 @@
 import AppKit
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum ResultChartKind: String, CaseIterable, Identifiable {
     case bar = "柱状图"
@@ -60,10 +61,11 @@ struct ResultChartSheet: View {
     @State private var topLimit: Int = 20
     @State private var showValueLabels: Bool = false
     @State private var exportStatus: String? = nil
+    @State private var hoveredPointLabel: String? = nil
 
     private var visibleColumns: [(index: Int, name: String)] {
         result.columns.enumerated().compactMap { idx, name in
-            name == "__dbx_ctid" ? nil : (idx, name)
+            (name == "__dbx_ctid" || name == "__dbx_rowid") ? nil : (idx, name)
         }
     }
 
@@ -207,12 +209,26 @@ struct ResultChartSheet: View {
                 .controlSize(.small)
                 .disabled(chartPoints.isEmpty)
 
-                Button {
-                    exportChartPNG()
+                Menu {
+                    Button {
+                        exportChartPNG()
+                    } label: {
+                        Label("导出高清 PNG 图片…", systemImage: "photo")
+                    }
+                    Button {
+                        exportChartCSV()
+                    } label: {
+                        Label("导出图表聚合数据 (CSV)…", systemImage: "tablecells")
+                    }
+                    Button {
+                        exportChartSVG()
+                    } label: {
+                        Label("导出矢量图 (SVG)…", systemImage: "scribble.variable")
+                    }
                 } label: {
-                    Label("导出 PNG…", systemImage: "square.and.arrow.up")
+                    Label("导出…", systemImage: "square.and.arrow.up")
                 }
-                .buttonStyle(.borderedProminent)
+                .menuStyle(.borderedButton)
                 .controlSize(.small)
                 .disabled(chartPoints.isEmpty)
 
@@ -352,10 +368,27 @@ struct ResultChartSheet: View {
 
     @ViewBuilder
     private func chartCanvasView(points: [ResultChartPoint], isExport: Bool) -> some View {
+        let totalSum = points.reduce(0.0) { $0 + $1.value }
+        let hoveredPoint = isExport ? nil : points.first(where: { $0.label == hoveredPointLabel })
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(yColumnName)  按  \(xColumnName)")
                     .font(.headline)
+                if let pt = hoveredPoint {
+                    let pctText: String = totalSum > 0
+                        ? String(format: " (%.1f%%)", (pt.value / totalSum) * 100)
+                        : ""
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                        Text("\(pt.label): \(formatNumber(pt.value))\(pctText)")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
                 Spacer()
                 Text(aggregation.rawValue)
                     .font(.caption)
@@ -369,18 +402,26 @@ struct ResultChartSheet: View {
                         x: .value(xColumnName, pt.label),
                         y: .value(yColumnName, pt.value)
                     )
-                    .foregroundStyle(Color.accentColor.gradient)
+                    .foregroundStyle(
+                        (!isExport && hoveredPointLabel == pt.label)
+                            ? AnyShapeStyle(Color.accentColor)
+                            : AnyShapeStyle(Color.accentColor.gradient)
+                    )
+                    .opacity((!isExport && hoveredPointLabel != nil && hoveredPointLabel != pt.label) ? 0.55 : 1.0)
                     .cornerRadius(4)
                     .annotation(position: .top) {
-                        if showValueLabels {
+                        if showValueLabels || (!isExport && hoveredPointLabel == pt.label) {
                             Text(formatNumber(pt.value))
-                                .font(.system(size: 9.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 9.5, weight: hoveredPointLabel == pt.label ? .bold : .regular).monospacedDigit())
+                                .foregroundStyle(hoveredPointLabel == pt.label ? Color.primary : Color.secondary)
                         }
                     }
                 }
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
+                .chartOverlay { proxy in
+                    chartHoverOverlay(proxy: proxy, isExport: isExport)
+                }
 
             case .line:
                 Chart(points) { pt in
@@ -396,17 +437,27 @@ struct ResultChartSheet: View {
                         x: .value(xColumnName, pt.label),
                         y: .value(yColumnName, pt.value)
                     )
+                    .symbolSize((!isExport && hoveredPointLabel == pt.label) ? 80 : 36)
                     .foregroundStyle(Color.accentColor)
                     .annotation(position: .top) {
-                        if showValueLabels {
+                        if showValueLabels || (!isExport && hoveredPointLabel == pt.label) {
                             Text(formatNumber(pt.value))
-                                .font(.system(size: 9.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 9.5, weight: hoveredPointLabel == pt.label ? .bold : .regular).monospacedDigit())
+                                .foregroundStyle(hoveredPointLabel == pt.label ? Color.primary : Color.secondary)
                         }
+                    }
+
+                    if !isExport, let hovered = hoveredPoint {
+                        RuleMark(x: .value(xColumnName, hovered.label))
+                            .foregroundStyle(Color.secondary.opacity(0.35))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     }
                 }
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
+                .chartOverlay { proxy in
+                    chartHoverOverlay(proxy: proxy, isExport: isExport)
+                }
 
             case .area:
                 Chart(points) { pt in
@@ -430,9 +481,24 @@ struct ResultChartSheet: View {
                     .interpolationMethod(.catmullRom)
                     .foregroundStyle(Color.accentColor)
                     .lineStyle(StrokeStyle(lineWidth: 2))
+
+                    if !isExport, let hovered = hoveredPoint {
+                        RuleMark(x: .value(xColumnName, hovered.label))
+                            .foregroundStyle(Color.secondary.opacity(0.35))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        PointMark(
+                            x: .value(xColumnName, hovered.label),
+                            y: .value(yColumnName, hovered.value)
+                        )
+                        .symbolSize(72)
+                        .foregroundStyle(Color.accentColor)
+                    }
                 }
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
+                .chartOverlay { proxy in
+                    chartHoverOverlay(proxy: proxy, isExport: isExport)
+                }
 
             case .pie:
                 let positivePoints = points.filter { $0.value > 0 }
@@ -532,6 +598,134 @@ struct ResultChartSheet: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects([image])
         exportStatus = "图表图片已复制到剪贴板"
+    }
+
+    @ViewBuilder
+    private func chartHoverOverlay(proxy: ChartProxy, isExport: Bool) -> some View {
+        if !isExport {
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(.clear)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            guard let plotFrame = proxy.plotFrame else { return }
+                            let origin = geo[plotFrame].origin
+                            let xPos = location.x - origin.x
+                            if let label: String = proxy.value(atX: xPos) {
+                                hoveredPointLabel = label
+                            }
+                        case .ended:
+                            hoveredPointLabel = nil
+                        }
+                    }
+            }
+        }
+    }
+
+    @MainActor
+    private func exportChartCSV() {
+        let points = chartPoints
+        guard !points.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "dbx-chart-\(chartKind.rawValue).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let esc: (String) -> String = { s in
+            if s.contains(",") || s.contains("\"") || s.contains("\n") {
+                return "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return s
+        }
+        var lines = ["\(esc(xColumnName)),\(esc(yColumnName))"]
+        for pt in points {
+            lines.append("\(esc(pt.label)),\(formatNumber(pt.value))")
+        }
+        do {
+            var data = Data([0xEF, 0xBB, 0xBF])
+            data.append(Data(lines.joined(separator: "\n").utf8))
+            try data.write(to: url, options: .atomic)
+            exportStatus = "已导出 \(url.lastPathComponent)"
+        } catch {
+            exportStatus = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func exportChartSVG() {
+        let points = chartPoints
+        guard !points.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "dbx-chart-\(chartKind.rawValue).svg"
+        panel.allowedContentTypes = [.svg]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let width: Double = 960
+        let height: Double = 520
+        let padL: Double = 70
+        let padR: Double = 30
+        let padT: Double = 50
+        let padB: Double = 70
+        let plotW = width - padL - padR
+        let plotH = height - padT - padB
+        let maxVal = max(points.map(\.value).max() ?? 1, 1e-9)
+        let escXML: (String) -> String = { s in
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+
+        var svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="\(Int(width))" height="\(Int(height))" viewBox="0 0 \(Int(width)) \(Int(height))">
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <text x="\(Int(padL))" y="30" font-family="-apple-system,sans-serif" font-size="16" font-weight="600" fill="#1d1d1f">\(escXML(yColumnName)) 按 \(escXML(xColumnName)) (\(escXML(aggregation.rawValue)))</text>
+        <line x1="\(padL)" y1="\(padT + plotH)" x2="\(padL + plotW)" y2="\(padT + plotH)" stroke="#d2d2d7" stroke-width="1"/>
+        <line x1="\(padL)" y1="\(padT)" x2="\(padL)" y2="\(padT + plotH)" stroke="#d2d2d7" stroke-width="1"/>
+        """
+
+        let count = points.count
+        let slotW = plotW / Double(max(count, 1))
+        if chartKind == .line || chartKind == .area {
+            var polyPts: [String] = []
+            for (i, pt) in points.enumerated() {
+                let cx = padL + slotW * (Double(i) + 0.5)
+                let cy = padT + plotH - (max(0, pt.value) / maxVal) * plotH
+                polyPts.append(String(format: "%.1f,%.1f", cx, cy))
+            }
+            if chartKind == .area, let firstX = polyPts.first?.split(separator: ",").first, let lastX = polyPts.last?.split(separator: ",").first {
+                let areaPts = "\(firstX),\(padT + plotH) " + polyPts.joined(separator: " ") + " \(lastX),\(padT + plotH)"
+                svg += "\n<polygon points=\"\(areaPts)\" fill=\"#007aff\" fill-opacity=\"0.18\"/>"
+            }
+            svg += "\n<polyline fill=\"none\" stroke=\"#007aff\" stroke-width=\"2.5\" points=\"\(polyPts.joined(separator: " "))\"/>"
+            for (i, pt) in points.enumerated() {
+                let cx = padL + slotW * (Double(i) + 0.5)
+                let cy = padT + plotH - (max(0, pt.value) / maxVal) * plotH
+                svg += "\n<circle cx=\"\(String(format: "%.1f", cx))\" cy=\"\(String(format: "%.1f", cy))\" r=\"3.5\" fill=\"#007aff\"/>"
+                if count <= 25 {
+                    svg += "\n<text x=\"\(String(format: "%.1f", cx))\" y=\"\(Int(padT + plotH + 18))\" font-family=\"-apple-system,sans-serif\" font-size=\"10\" text-anchor=\"middle\" fill=\"#6e6e73\">\(escXML(pt.label))</text>"
+                }
+            }
+        } else {
+            let barW = max(6, slotW * 0.65)
+            for (i, pt) in points.enumerated() {
+                let bx = padL + slotW * Double(i) + (slotW - barW) / 2
+                let bh = (max(0, pt.value) / maxVal) * plotH
+                let by = padT + plotH - bh
+                svg += "\n<rect x=\"\(String(format: "%.1f", bx))\" y=\"\(String(format: "%.1f", by))\" width=\"\(String(format: "%.1f", barW))\" height=\"\(String(format: "%.1f", bh))\" rx=\"3\" fill=\"#007aff\"/>"
+                if count <= 25 {
+                    svg += "\n<text x=\"\(String(format: "%.1f", bx + barW / 2))\" y=\"\(Int(padT + plotH + 18))\" font-family=\"-apple-system,sans-serif\" font-size=\"10\" text-anchor=\"middle\" fill=\"#6e6e73\">\(escXML(pt.label))</text>"
+                }
+            }
+        }
+        svg += "\n</svg>"
+
+        do {
+            try svg.write(to: url, atomically: true, encoding: .utf8)
+            exportStatus = "已导出 \(url.lastPathComponent)"
+        } catch {
+            exportStatus = "导出失败：\(error.localizedDescription)"
+        }
     }
 
     private func truncateLabel(_ s: String) -> String {

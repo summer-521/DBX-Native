@@ -358,6 +358,28 @@ struct SQLParameterPromptSheet: View {
                                         executeNow()
                                     }
 
+                                let isNullVal = entry.value.trimmingCharacters(in: .whitespaces).uppercased() == "NULL"
+                                Button {
+                                    if isNullVal {
+                                        entry.value = ""
+                                    } else {
+                                        entry.value = "NULL"
+                                        entry.mode = .auto
+                                    }
+                                } label: {
+                                    Text("NULL")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(isNullVal ? Color.white : Color.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            isNullVal ? Color.orange : Color.secondary.opacity(0.14),
+                                            in: RoundedRectangle(cornerRadius: 4)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("快捷切换为 SQL NULL")
+
                                 Picker("", selection: $entry.mode) {
                                     ForEach(SQLParameterValueMode.allCases) { mode in
                                         Text(mode.rawValue).tag(mode)

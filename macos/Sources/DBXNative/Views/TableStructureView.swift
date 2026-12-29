@@ -15,6 +15,7 @@ struct TableStructureView: View {
     @State private var newColDefault: String = ""
     @State private var newColComment: String = ""
     @State private var selectedColumnID: String?
+    @State private var pendingDropColumnName: String? = nil
 
     private static let customTypeTag = "__custom__"
 
@@ -23,7 +24,15 @@ struct TableStructureView: View {
         return appState.isPostgreSQL(connectionID: connID)
     }
 
+    private var isSQLite: Bool {
+        guard let connID = appState.activeTab?.connectionID ?? appState.selectedProfileID else { return false }
+        return appState.isSQLite(connectionID: connID)
+    }
+
     private var presetTypes: [String] {
+        if isSQLite {
+            return ["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "BOOLEAN", "DATETIME", "DATE"]
+        }
         if isPostgreSQL {
             return [
                 "varchar", "text", "char",
@@ -159,9 +168,28 @@ struct TableStructureView: View {
                         }
                         Divider()
                         Button("删除列「\(name)」", role: .destructive) {
-                            Task { await appState.dropColumn(name: name) }
+                            pendingDropColumnName = name
                         }
+                        .disabled(appState.activeTab.map { appState.isReadOnlyConnection($0.connectionID) } ?? false)
                     }
+                }
+                .alert(
+                    "确认删除列？",
+                    isPresented: Binding(
+                        get: { pendingDropColumnName != nil },
+                        set: { if !$0 { pendingDropColumnName = nil } }
+                    ),
+                    presenting: pendingDropColumnName
+                ) { colName in
+                    Button("取消", role: .cancel) {
+                        pendingDropColumnName = nil
+                    }
+                    Button("确认删除列 (DROP COLUMN)", role: .destructive) {
+                        pendingDropColumnName = nil
+                        Task { await appState.dropColumn(name: colName) }
+                    }
+                } message: { colName in
+                    Text("将从表「\(appState.activeTab?.tableName ?? "")」中永久删除列「\(colName)」及其全部数据，此操作不可撤销。")
                 }
             }
             .frame(minHeight: 200)
@@ -276,14 +304,16 @@ struct TableStructureView: View {
                             }
                         }
                     }
-                    if !isPostgreSQL && spec.supportsUnsigned {
+                    if !isPostgreSQL && !isSQLite && spec.supportsUnsigned {
                         Toggle("无符号 (UNSIGNED)", isOn: $newColUnsigned)
                     }
                 }
 
                 Toggle("允许为 NULL", isOn: $newColNullable)
                 TextField("默认值（可选）", text: $newColDefault, prompt: Text("例如：'' 或 0"))
-                TextField("注释（可选）", text: $newColComment)
+                if !isSQLite {
+                    TextField("注释（可选）", text: $newColComment)
+                }
             }
             .formStyle(.grouped)
 
@@ -303,7 +333,9 @@ struct TableStructureView: View {
                             defaultValue: newColDefault,
                             comment: newColComment
                         )
-                        showAddColumnSheet = false
+                        if appState.errorMessage == nil {
+                            showAddColumnSheet = false
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)

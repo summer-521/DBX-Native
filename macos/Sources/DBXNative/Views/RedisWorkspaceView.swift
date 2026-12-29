@@ -4,11 +4,13 @@ import SwiftUI
 private enum RedisDetailTab: String, CaseIterable, Identifiable {
     case detail = "键详情"
     case cli = "命令行"
+    case monitor = "实时监控"
     case pubsub = "Pub/Sub"
     case memory = "内存分析"
     case lua = "Lua 脚本"
     case advancedTypes = "高级类型"
     case slowlog = "慢日志"
+    case admin = "集群与配置"
     case serverInfo = "服务器信息"
 
     var id: String { rawValue }
@@ -17,11 +19,13 @@ private enum RedisDetailTab: String, CaseIterable, Identifiable {
         switch self {
         case .detail: "key.fill"
         case .cli: "terminal"
+        case .monitor: "waveform.path.ecg"
         case .pubsub: "antenna.radiowaves.left.and.right"
         case .memory: "memorychip"
         case .lua: "scroll"
         case .advancedTypes: "square.stack.3d.up"
         case .slowlog: "clock.arrow.circlepath"
+        case .admin: "server.rack"
         case .serverInfo: "gauge.with.dots.needle.67percent"
         }
     }
@@ -194,10 +198,54 @@ struct RedisWorkspaceView: View {
     @State private var cachedParsedRedisInfo: [String: String] = [:]
     @State private var cachedParsedSlowlog: [ParsedSlowlogEntry]? = nil
 
+    // M4 新增交互状态
+    @State private var searchByValueMode: Bool = false
+    @State private var valueSearchInput: String = ""
+    @State private var batchTTLUseExpireAt: Bool = false
+    @State private var batchExpireAtDate: Date = Date().addingTimeInterval(3600)
+    @State private var pendingDeletePatternPrefix: String? = nil
+    @State private var pendingRenamePrefix: String? = nil
+    @State private var renamePrefixNewInput: String = ""
+    @State private var showMoveKeyPopover: Bool = false
+    @State private var moveTargetDBIndex: Int = 0
+    @State private var showCopyKeyPopover: Bool = false
+    @State private var copyTargetKeyInput: String = ""
+    @State private var collectionFilterQuery: String = ""
+    @State private var zsetSortDesc: Bool = false
+    @State private var streamNewestFirst: Bool = false
+    @State private var showStreamGroupsSheet: Bool = false
+    @State private var showStreamTrimPopover: Bool = false
+    @State private var streamTrimMaxLenInput: String = "1000"
+    @State private var elementDecoderRequest: RedisElementDecoderRequest? = nil
+    @State private var editingHashOldField: String? = nil
+    @State private var editingHashNewField: String = ""
+    @State private var editingHashNewValue: String = ""
+    @State private var editingHashTTLField: String? = nil
+    @State private var editingHashTTLInput: String = "3600"
+    @State private var editingZSetOrigMember: String? = nil
+    @State private var editingZSetOrigScore: String = ""
+    @State private var editingZSetNewMember: String = ""
+    @State private var editingZSetNewScore: String = ""
+    @State private var hllAddInput: String = ""
+
     private static let jsonBoolRegex = try? NSRegularExpression(pattern: #":\s*(\btrue\b|\bfalse\b|\bnull\b)"#)
     private static let jsonNumberRegex = try? NSRegularExpression(pattern: #":\s*(-?\d+(\.\d+)?)"#)
     private static let jsonStringRegex = try? NSRegularExpression(pattern: #"\"([^\"\\]|\\.)*\""#)
     private static let jsonKeyRegex = try? NSRegularExpression(pattern: #"^\s*(\"([^\"\\]|\\.)*\")\s*:"#)
+
+    private var activeKeySeparator: String {
+        let sep = appState.selectedProfile?.redisKeySeparator ?? ":"
+        return sep.isEmpty ? ":" : sep
+    }
+
+    private func redisDBDisplayName(_ dbName: String) -> String {
+        guard let aliases = appState.selectedProfile?.redisDBAliases, !aliases.isEmpty else { return dbName }
+        let idxKey = dbName.replacingOccurrences(of: "db", with: "", options: [.caseInsensitive, .anchored])
+        if let alias = aliases[idxKey], !alias.isEmpty {
+            return "\(dbName) (\(alias))"
+        }
+        return dbName
+    }
 
     private var openedDBs: [String] {
         guard let connID = appState.selectedProfileID else { return [] }
@@ -246,15 +294,16 @@ struct RedisWorkspaceView: View {
             return
         }
 
+        let sep = activeKeySeparator
         let root = RedisTrieNode(segment: "", fullPath: "")
         for item in filtered {
-            let parts = item.key.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            let parts = item.key.components(separatedBy: sep)
             if parts.count <= 1 {
                 root.items.append(item)
             } else {
                 var current = root
                 for segment in parts.dropLast() {
-                    let nextPath = current.fullPath.isEmpty ? segment : "\(current.fullPath):\(segment)"
+                    let nextPath = current.fullPath.isEmpty ? segment : "\(current.fullPath)\(sep)\(segment)"
                     if let existing = current.children[segment] {
                         current = existing
                     } else {
@@ -278,6 +327,7 @@ struct RedisWorkspaceView: View {
             return
         }
 
+        let sep = activeKeySeparator
         var output: [RedisVisibleTreeRow] = []
         func flatten(node: RedisTrieNode, depth: Int) {
             let sortedChildren = node.children.values.sorted {
@@ -308,7 +358,7 @@ struct RedisWorkspaceView: View {
                 $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending
             }
             for item in sortedItems {
-                let leafName = item.key.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) ?? item.key
+                let leafName = item.key.components(separatedBy: sep).last ?? item.key
                 output.append(
                     RedisVisibleTreeRow(
                         id: "leaf::\(item.id)",
@@ -401,7 +451,17 @@ struct RedisWorkspaceView: View {
                 .padding(18)
 
                 Form {
-                    TextField("过期时间（秒，-1 表示永不过期）", text: $batchTTLInput)
+                    Picker("过期方式", selection: $batchTTLUseExpireAt) {
+                        Text("按秒数 (EXPIRE / PERSIST)").tag(false)
+                        Text("指定到期时间 (EXPIREAT)").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if batchTTLUseExpireAt {
+                        DatePicker("到期时间", selection: $batchExpireAtDate, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    } else {
+                        TextField("过期时间（秒，-1 表示永不过期）", text: $batchTTLInput)
+                    }
                 }
                 .formStyle(.grouped)
 
@@ -414,18 +474,83 @@ struct RedisWorkspaceView: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     Button("应用") {
-                        guard let ttl = Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) else { return }
                         let targets = Array(checkedKeys)
                         showBatchTTLSheet = false
-                        Task { await appState.batchUpdateRedisTTL(keys: targets, ttl: ttl) }
+                        if batchTTLUseExpireAt {
+                            let ts = Int64(batchExpireAtDate.timeIntervalSince1970)
+                            Task { await appState.batchUpdateRedisExpireAt(keys: targets, expireAt: ts) }
+                        } else {
+                            guard let ttl = Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) else { return }
+                            Task { await appState.batchUpdateRedisTTL(keys: targets, ttl: ttl) }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) == nil)
+                    .disabled(!batchTTLUseExpireAt && Int64(batchTTLInput.trimmingCharacters(in: .whitespaces)) == nil)
                 }
                 .padding(14)
             }
-            .frame(width: 400, height: 190)
+            .frame(width: 430, height: 245)
+        }
+        .alert(
+            "按前缀服务端删除全部键",
+            isPresented: Binding(
+                get: { pendingDeletePatternPrefix != nil },
+                set: { if !$0 { pendingDeletePatternPrefix = nil } }
+            ),
+            presenting: pendingDeletePatternPrefix
+        ) { pattern in
+            Button("取消", role: .cancel) { pendingDeletePatternPrefix = nil }
+            Button("确认删除 \(pattern)", role: .destructive) {
+                pendingDeletePatternPrefix = nil
+                Task { await appState.deleteRedisKeysByPattern(pattern) }
+            }
+        } message: { pattern in
+            Text("将在服务端通过 SCAN + DEL 批量删除匹配「\(pattern)」的全部键（包括尚未加载到前端列表的键）。此操作不可撤销。")
+        }
+        .sheet(isPresented: Binding(
+            get: { pendingRenamePrefix != nil },
+            set: { if !$0 { pendingRenamePrefix = nil } }
+        )) {
+            let oldPrefix = pendingRenamePrefix ?? ""
+            VStack(spacing: 0) {
+                HStack {
+                    Label("批量重命名前缀", systemImage: "pencil.line")
+                        .font(.headline)
+                    Spacer()
+                }
+                .padding(16)
+                Form {
+                    LabeledContent("原前缀") {
+                        Text(oldPrefix).font(.callout.monospaced())
+                    }
+                    TextField("新前缀", text: $renamePrefixNewInput)
+                }
+                .formStyle(.grouped)
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("取消") { pendingRenamePrefix = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Button("重命名已加载键") {
+                        let newP = renamePrefixNewInput
+                        pendingRenamePrefix = nil
+                        Task { await appState.batchRenameRedisPrefix(oldPrefix: oldPrefix, newPrefix: newP, keys: appState.redisKeys) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(renamePrefixNewInput.isEmpty || renamePrefixNewInput == oldPrefix)
+                }
+                .padding(14)
+            }
+            .frame(width: 400, height: 210)
+        }
+        .sheet(isPresented: $showStreamGroupsSheet) {
+            if let item = appState.selectedRedisKey {
+                RedisStreamGroupsSheet(appState: appState, key: item.key, keyRawBase64: item.keyRawBase64)
+            }
+        }
+        .sheet(item: $elementDecoderRequest) { req in
+            RedisElementDecoderSheet(request: req)
         }
         .alert("清空当前 Redis 库", isPresented: $showFlushDBAlert) {
             Button("取消", role: .cancel) {}
@@ -519,7 +644,7 @@ struct RedisWorkspaceView: View {
                                 Image(systemName: "cylinder")
                                     .font(.caption)
                                     .foregroundStyle(isActive ? .red : .secondary)
-                                Text(dbName)
+                                Text(redisDBDisplayName(dbName))
                                     .font(.callout.weight(isActive ? .semibold : .regular))
                                     .foregroundStyle(.primary)
                             }
@@ -650,34 +775,62 @@ struct RedisWorkspaceView: View {
             .padding(.vertical, 9)
             .background(.bar)
 
-            // 搜索模式 + 模糊 + 仅无过期
+            // 搜索模式（按键名 / 按值）+ 模糊 + 仅无过期
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: searchByValueMode ? "doc.text.magnifyingglass" : "magnifyingglass")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                    TextField("匹配模式（如 user:*）", text: $appState.redisPattern)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .onSubmit {
-                            Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                        .foregroundStyle(searchByValueMode ? Color.accentColor : .secondary)
+                    if searchByValueMode {
+                        TextField("按值内容搜索（回车扫描）…", text: $valueSearchInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .onSubmit {
+                                Task { await appState.searchRedisKeysByValue(valueQuery: valueSearchInput, reset: true) }
+                            }
+                        if !valueSearchInput.isEmpty {
+                            Button {
+                                valueSearchInput = ""
+                                Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                    if !appState.redisPattern.isEmpty && appState.redisPattern != "*" {
-                        Button {
-                            appState.redisPattern = "*"
-                            Task { await appState.loadRedisKeys(reset: true, patternOverride: "*") }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                    } else {
+                        TextField("匹配模式（如 user:*）", text: $appState.redisPattern)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .onSubmit {
+                                Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                            }
+                        if !appState.redisPattern.isEmpty && appState.redisPattern != "*" {
+                            Button {
+                                appState.redisPattern = "*"
+                                Task { await appState.loadRedisKeys(reset: true, patternOverride: "*") }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 9)
                 .frame(height: 27)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+
+                Toggle(isOn: $searchByValueMode) {
+                    Text("搜值")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.regular)
+                .help("切换按 Value 内容扫描搜索 Key")
 
                 Toggle(isOn: $fuzzyMatch) {
                     Text("模糊")
@@ -841,6 +994,20 @@ struct RedisWorkspaceView: View {
                     expandedFolders.remove(path)
                 } else {
                     expandedFolders.insert(path)
+                }
+            }
+            .contextMenu {
+                let prefixWithSep = path + activeKeySeparator
+                Button {
+                    pendingRenamePrefix = prefixWithSep
+                    renamePrefixNewInput = prefixWithSep
+                } label: {
+                    Label("批量重命名前缀「\(prefixWithSep)」…", systemImage: "pencil.line")
+                }
+                Button(role: .destructive) {
+                    pendingDeletePatternPrefix = prefixWithSep + "*"
+                } label: {
+                    Label("服务端删除「\(prefixWithSep)*」全部键…", systemImage: "trash.slash")
                 }
             }
 
@@ -1021,6 +1188,8 @@ struct RedisWorkspaceView: View {
                 keyDetailPane
             case .cli:
                 cliPane
+            case .monitor:
+                RedisMonitorView(appState: appState)
             case .pubsub:
                 RedisPubSubView(appState: appState)
             case .memory:
@@ -1034,6 +1203,8 @@ struct RedisWorkspaceView: View {
                 RedisAdvancedTypesView(appState: appState)
             case .slowlog:
                 slowlogPane
+            case .admin:
+                RedisClusterAndAdminView(appState: appState)
             case .serverInfo:
                 serverInfoPane
             }
@@ -1232,6 +1403,9 @@ struct RedisWorkspaceView: View {
                             }
 
                             let byteSize: Int = {
+                                if let tb = appState.redisValueDetail?.totalBytes {
+                                    return Int(clamping: tb)
+                                }
                                 if let detail = appState.redisValueDetail,
                                    detail.isBinary,
                                    let b64 = detail.rawBase64,
@@ -1283,6 +1457,72 @@ struct RedisWorkspaceView: View {
                                 .padding(12)
                             }
 
+                            Button {
+                                copyTargetKeyInput = keyItem.key + "_copy"
+                                showCopyKeyPopover = true
+                            } label: {
+                                Label("复制 Key", systemImage: "plus.square.on.square")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .popover(isPresented: $showCopyKeyPopover, arrowEdge: .bottom) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("复制键 (COPY)")
+                                        .font(.caption.weight(.semibold))
+                                    TextField("目标键名", text: $copyTargetKeyInput)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 240)
+                                    HStack {
+                                        Spacer()
+                                        Button("取消") { showCopyKeyPopover = false }
+                                        Button("复制") {
+                                            let dst = copyTargetKeyInput
+                                            showCopyKeyPopover = false
+                                            Task { await appState.copyCurrentRedisKey(to: dst) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(copyTargetKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    }
+                                }
+                                .padding(12)
+                            }
+
+                            if appState.selectedProfile?.redisMode != .cluster {
+                                Button {
+                                    moveTargetDBIndex = Int(appState.currentRedisDBIndex == 0 ? 1 : 0)
+                                    showMoveKeyPopover = true
+                                } label: {
+                                    Label("移动库", systemImage: "arrow.right.doc.on.clipboard")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .popover(isPresented: $showMoveKeyPopover, arrowEdge: .bottom) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("移动键到其它数据库 (MOVE)")
+                                            .font(.caption.weight(.semibold))
+                                        Picker("目标库", selection: $moveTargetDBIndex) {
+                                            ForEach(0..<16, id: \.self) { i in
+                                                Text(redisDBDisplayName("db\(i)")).tag(i)
+                                            }
+                                        }
+                                        .frame(width: 200)
+                                        HStack {
+                                            Spacer()
+                                            Button("取消") { showMoveKeyPopover = false }
+                                            Button("移动") {
+                                                let target = moveTargetDBIndex
+                                                showMoveKeyPopover = false
+                                                Task { await appState.moveCurrentRedisKey(toDB: target) }
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                        }
+                                    }
+                                    .padding(12)
+                                }
+                            }
+
                             Spacer()
                         }
                     }
@@ -1290,8 +1530,10 @@ struct RedisWorkspaceView: View {
 
                     Divider()
 
-                    if kind == "string" {
+                    if kind == "string" || kind == "rejson-rl" || kind == "json" || kind == "bitmap" {
                         stringDetailContent
+                    } else if kind == "hyperloglog" {
+                        hyperLogLogDetailContent
                     } else {
                         collectionDetailContent(kind: kind)
                     }
@@ -1561,10 +1803,20 @@ struct RedisWorkspaceView: View {
                         }
                         return ">64 KB"
                     }()
-                    Label("仅预览前 64 KB（共 \(totalLabel)），已禁用覆盖保存以防截断", systemImage: "exclamationmark.triangle.fill")
+                    Label("仅预览前 64 KB（共 \(totalLabel)）", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .lineLimit(1)
+                    Button("加载完整值") {
+                        Task { await appState.loadFullRedisRawValue() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("下载原文件…") {
+                        Task { await appState.downloadCurrentRedisRawValue() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 Spacer()
@@ -1591,6 +1843,44 @@ struct RedisWorkspaceView: View {
         }
     }
 
+    private var hyperLogLogDetailContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("HyperLogLog 基数估算 (PFCOUNT)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(appState.redisValueDetail?.totalCount.map { "\($0)" } ?? appState.redisValueText)
+                        .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                    Text("HyperLogLog 为概率基数数据结构，支持通过 PFADD 追加元素，不支持直接查看原始元素明细。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+            HStack(spacing: 8) {
+                TextField("输入要追加的元素（空格或逗号分隔，PFADD）…", text: $hllAddInput)
+                    .textFieldStyle(.roundedBorder)
+                Button("PFADD 追加") {
+                    let raw = hllAddInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty, let item = appState.selectedRedisKey, let connID = appState.selectedProfileID else { return }
+                    let elements = raw.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init).filter { !$0.isEmpty }
+                    guard !elements.isEmpty else { return }
+                    hllAddInput = ""
+                    Task {
+                        let escKey = item.key.replacingOccurrences(of: "\"", with: "\\\"")
+                        let args = elements.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: " ")
+                        _ = try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: appState.currentRedisDBIndex, command: "PFADD \"\(escKey)\" \(args)")
+                        await appState.selectRedisKey(item)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(hllAddInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || appState.selectedProfile?.isReadOnly == true)
+            }
+            Spacer()
+        }
+        .padding(16)
+    }
+
     private func jsonFormattedViewer(text: String) -> some View {
         RedisJSONFormattedView(
             text: text,
@@ -1602,12 +1892,33 @@ struct RedisWorkspaceView: View {
 
     private func collectionDetailContent(kind: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 collectionAddBar(kind: kind)
-                if let detail = appState.redisValueDetail, detail.truncated, let total = detail.totalCount {
-                    Text("已加载 \(detail.entries.count) / 共 \(total) 条")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.orange)
+                if let detail = appState.redisValueDetail, detail.truncated {
+                    if let total = detail.totalCount {
+                        Text("已加载 \(detail.entries.count) / 共 \(total) 条")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.orange)
+                    }
+                    if kind == "stream", detail.streamNextCursor != nil {
+                        Button("加载更多") {
+                            Task { await appState.loadMoreRedisStream(newestFirst: streamNewestFirst, reset: false) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else if detail.nextCursor != nil {
+                        Button("加载更多") {
+                            Task {
+                                await appState.loadMoreRedisCollection(
+                                    filterQuery: collectionFilterQuery,
+                                    sortDirection: kind == "zset" ? (zsetSortDesc ? "desc" : "asc") : nil,
+                                    reset: false
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
                 Toggle("JSON 视图", isOn: $collectionJSONPreview)
                     .toggleStyle(.switch)
@@ -1615,6 +1926,103 @@ struct RedisWorkspaceView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
+
+            // 集合内搜索 / ZSet 排序 / Stream 消费者组与裁剪工具条
+            HStack(spacing: 8) {
+                if kind == "hash" || kind == "list" || kind == "set" || kind == "zset" {
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("集合内过滤（回车执行服务端筛选）…", text: $collectionFilterQuery)
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                            .onSubmit {
+                                Task {
+                                    await appState.loadMoreRedisCollection(
+                                        filterQuery: collectionFilterQuery,
+                                        sortDirection: kind == "zset" ? (zsetSortDesc ? "desc" : "asc") : nil,
+                                        reset: true
+                                    )
+                                }
+                            }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
+                    .frame(maxWidth: 260)
+
+                    if kind == "zset" {
+                        Button {
+                            zsetSortDesc.toggle()
+                            Task {
+                                await appState.loadMoreRedisCollection(
+                                    filterQuery: collectionFilterQuery,
+                                    sortDirection: zsetSortDesc ? "desc" : "asc",
+                                    reset: true
+                                )
+                            }
+                        } label: {
+                            Label(zsetSortDesc ? "分值降序" : "分值升序", systemImage: zsetSortDesc ? "arrow.down" : "arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else if kind == "stream" {
+                    Button {
+                        streamNewestFirst.toggle()
+                        Task { await appState.loadMoreRedisStream(newestFirst: streamNewestFirst, reset: true) }
+                    } label: {
+                        Label(streamNewestFirst ? "最新优先 (XREVRANGE)" : "最旧优先 (XRANGE)", systemImage: "arrow.up.arrow.down")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        showStreamGroupsSheet = true
+                    } label: {
+                        Label("消费者组 / Pending", systemImage: "person.3.sequence.fill")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        showStreamTrimPopover = true
+                    } label: {
+                        Label("裁剪 (XTRIM)", systemImage: "scissors")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .popover(isPresented: $showStreamTrimPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("XTRIM MAXLEN ~（保留最新 N 条）")
+                                .font(.caption.weight(.semibold))
+                            TextField("最大条数（如 1000）", text: $streamTrimMaxLenInput)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 180)
+                            HStack {
+                                Spacer()
+                                Button("取消") { showStreamTrimPopover = false }
+                                Button("执行裁剪", role: .destructive) {
+                                    guard let n = UInt64(streamTrimMaxLenInput.trimmingCharacters(in: .whitespaces)) else { return }
+                                    showStreamTrimPopover = false
+                                    Task { await appState.trimRedisStream(maxLen: n, approximate: true) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(UInt64(streamTrimMaxLenInput.trimmingCharacters(in: .whitespaces)) == nil)
+                            }
+                        }
+                        .padding(12)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
 
             Divider()
 
@@ -1639,37 +2047,60 @@ struct RedisWorkspaceView: View {
 
     private func collectionAddBar(kind: String) -> some View {
         HStack(spacing: 8) {
-            if kind == "hash" || kind == "zset" {
+            if kind == "hash" || kind == "zset" || kind == "stream" {
                 TextField(
-                    kind == "hash" ? "字段名 (Field)" : "分值 (Score)",
+                    kind == "hash" ? "字段名 (Field)" : (kind == "zset" ? "分值 (Score)" : "消息 ID（默认 *）"),
                     text: $memberField
                 )
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 150)
             }
-            TextField(kind == "hash" ? "字段值 (Value)" : "新增成员值 (Value)", text: $memberValue)
-                .textFieldStyle(.roundedBorder)
-            Button("新增") {
-                let f = memberField
-                let v = memberValue
-                memberField = ""
-                memberValue = ""
-                Task {
-                    switch kind {
-                    case "hash":
-                        await appState.setRedisHashField(field: f, value: v)
-                    case "list":
-                        await appState.pushRedisListItem(value: v)
-                    case "set":
-                        await appState.addRedisSetMember(member: v)
-                    case "zset":
-                        await appState.addRedisZSetMember(member: v, score: Double(f) ?? 0)
-                    default:
-                        break
+            TextField(
+                kind == "hash" ? "字段值 (Value)" : (kind == "stream" ? "字段 JSON（如 {\"event\":\"login\",\"uid\":\"1\"}）" : "新增成员值 (Value)"),
+                text: $memberValue
+            )
+            .textFieldStyle(.roundedBorder)
+            if kind == "list" {
+                Button("LPUSH") {
+                    let v = memberValue
+                    memberValue = ""
+                    Task { await appState.pushRedisListItem(value: v, pushLeft: true) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(memberValue.isEmpty)
+                .help("从列表左侧（头部）推入元素")
+
+                Button("RPUSH") {
+                    let v = memberValue
+                    memberValue = ""
+                    Task { await appState.pushRedisListItem(value: v, pushLeft: false) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(memberValue.isEmpty)
+                .help("从列表右侧（尾部）追加元素")
+            } else {
+                Button("新增") {
+                    let f = memberField
+                    let v = memberValue
+                    memberField = ""
+                    memberValue = ""
+                    Task {
+                        switch kind {
+                        case "hash":
+                            await appState.setRedisHashField(field: f, value: v)
+                        case "set":
+                            await appState.addRedisSetMember(member: v)
+                        case "zset":
+                            await appState.addRedisZSetMember(member: v, score: Double(f) ?? 0)
+                        case "stream":
+                            await appState.addRedisStreamEntry(entryID: f.isEmpty ? "*" : f, fieldsJSON: v)
+                        default:
+                            break
+                        }
                     }
                 }
+                .disabled(memberValue.isEmpty || (kind == "hash" && memberField.isEmpty))
             }
-            .disabled(memberValue.isEmpty || (kind == "hash" && memberField.isEmpty))
         }
     }
 
@@ -1684,29 +2115,102 @@ struct RedisWorkspaceView: View {
                 ForEach(entries) { entry in
                     HStack(spacing: 10) {
                         if kind == "hash", let field = entry.field {
-                            Text(field)
-                                .font(.callout.monospaced().weight(.semibold))
-                                .foregroundStyle(.blue)
-                                .frame(width: 180, alignment: .leading)
-                                .textSelection(.enabled)
-                            Text(entry.value)
-                                .font(.callout.monospaced())
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button {
-                                memberField = field
-                                memberValue = entry.value
-                            } label: {
-                                Image(systemName: "pencil")
+                            if editingHashOldField == field {
+                                TextField("Field", text: $editingHashNewField)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.callout.monospaced())
+                                    .frame(width: 150)
+                                TextField("Value", text: $editingHashNewValue)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.callout.monospaced())
+                                Button("保存") {
+                                    let nf = editingHashNewField
+                                    let nv = editingHashNewValue
+                                    editingHashOldField = nil
+                                    Task { await appState.updateRedisHashField(oldField: field, newField: nf, value: nv) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button("取消") { editingHashOldField = nil }
+                                    .controlSize(.small)
+                            } else {
+                                Text(field)
+                                    .font(.callout.monospaced().weight(.semibold))
+                                    .foregroundStyle(.blue)
+                                    .frame(width: 170, alignment: .leading)
+                                    .textSelection(.enabled)
+                                Text(entry.value)
+                                    .font(.callout.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if let fTTL = entry.fieldTTL, fTTL >= 0 {
+                                    Text("TTL \(fTTL)s")
+                                        .font(.caption2.monospacedDigit())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.orange)
+                                }
+                                Button {
+                                    elementDecoderRequest = RedisElementDecoderRequest(
+                                        title: "Hash[\(field)]",
+                                        valueText: entry.value,
+                                        rawBase64: entry.valueRawBase64
+                                    )
+                                } label: {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                .buttonStyle(.plain)
+                                .help("解码预览元素（GZip/JSON/Protobuf/Msgpack/Hex）")
+
+                                Button {
+                                    editingHashTTLField = field
+                                    editingHashTTLInput = entry.fieldTTL.map { String($0) } ?? "3600"
+                                } label: {
+                                    Image(systemName: "clock")
+                                }
+                                .buttonStyle(.plain)
+                                .help("设置字段级 TTL (Redis 7.4+ HEXPIRE)")
+                                .popover(isPresented: Binding(
+                                    get: { editingHashTTLField == field },
+                                    set: { if !$0 { editingHashTTLField = nil } }
+                                ), arrowEdge: .bottom) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("字段「\(field)」TTL（秒，-1 为永不过期）")
+                                            .font(.caption.weight(.semibold))
+                                        TextField("3600", text: $editingHashTTLInput)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 180)
+                                        HStack {
+                                            Spacer()
+                                            Button("取消") { editingHashTTLField = nil }
+                                            Button("设置") {
+                                                guard let t = Int64(editingHashTTLInput.trimmingCharacters(in: .whitespaces)) else { return }
+                                                editingHashTTLField = nil
+                                                Task { await appState.setRedisHashFieldTTL(field: field, ttl: t) }
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                        }
+                                    }
+                                    .padding(12)
+                                }
+
+                                Button {
+                                    editingHashOldField = field
+                                    editingHashNewField = field
+                                    editingHashNewValue = entry.value
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.plain)
+                                .help("行内原子编辑字段名与值")
+                                Button(role: .destructive) {
+                                    Task { await appState.deleteRedisHashField(field: field) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
-                            .help("填入上方编辑")
-                            Button(role: .destructive) {
-                                Task { await appState.deleteRedisHashField(field: field) }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.plain)
                         } else if kind == "list", let index = entry.index {
                             Text("[\(index)]")
                                 .font(.caption.monospacedDigit().weight(.semibold))
@@ -1733,6 +2237,17 @@ struct RedisWorkspaceView: View {
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button {
+                                    elementDecoderRequest = RedisElementDecoderRequest(
+                                        title: "List[\(index)]",
+                                        valueText: entry.value,
+                                        rawBase64: entry.valueRawBase64
+                                    )
+                                } label: {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                .buttonStyle(.plain)
+                                .help("解码预览元素")
+                                Button {
                                     editingListIndex = index
                                     editingListValue = entry.value
                                 } label: {
@@ -1747,20 +2262,64 @@ struct RedisWorkspaceView: View {
                                 .buttonStyle(.plain)
                             }
                         } else if kind == "zset" {
-                            Text(entry.score.map { String($0) } ?? "0")
-                                .font(.callout.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.orange)
-                                .frame(width: 90, alignment: .leading)
-                            Text(entry.value)
-                                .font(.callout.monospaced())
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button(role: .destructive) {
-                                Task { await appState.removeRedisZSetMember(member: entry.value) }
-                            } label: {
-                                Image(systemName: "trash")
+                            if editingZSetOrigMember == entry.value {
+                                TextField("Score", text: $editingZSetNewScore)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.callout.monospacedDigit())
+                                    .frame(width: 90)
+                                TextField("Member", text: $editingZSetNewMember)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.callout.monospaced())
+                                Button("保存") {
+                                    let om = entry.value
+                                    let os = editingZSetOrigScore
+                                    let nm = editingZSetNewMember
+                                    let ns = editingZSetNewScore
+                                    editingZSetOrigMember = nil
+                                    Task { await appState.updateRedisZSetMember(originalMember: om, expectedScore: os, member: nm, score: ns) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button("取消") { editingZSetOrigMember = nil }
+                                    .controlSize(.small)
+                            } else {
+                                let scoreStr = entry.score.map { String($0) } ?? "0"
+                                Text(scoreStr)
+                                    .font(.callout.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                    .frame(width: 90, alignment: .leading)
+                                Text(entry.value)
+                                    .font(.callout.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    elementDecoderRequest = RedisElementDecoderRequest(
+                                        title: "ZSet 成员",
+                                        valueText: entry.value,
+                                        rawBase64: entry.valueRawBase64
+                                    )
+                                } label: {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                .buttonStyle(.plain)
+                                .help("解码预览元素")
+                                Button {
+                                    editingZSetOrigMember = entry.value
+                                    editingZSetOrigScore = scoreStr
+                                    editingZSetNewMember = entry.value
+                                    editingZSetNewScore = scoreStr
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.plain)
+                                .help("行内原子编辑分值与成员")
+                                Button(role: .destructive) {
+                                    Task { await appState.removeRedisZSetMember(member: entry.value) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         } else if kind == "stream" {
                             if let entryID = entry.field, !entryID.isEmpty {
                                 Text(entryID)
@@ -1773,11 +2332,31 @@ struct RedisWorkspaceView: View {
                                 .font(.callout.monospaced())
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            if let entryID = entry.field, !entryID.isEmpty {
+                                Button(role: .destructive) {
+                                    Task { await appState.deleteRedisStreamEntries([entryID]) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除此 Stream 消息 (XDEL)")
+                            }
                         } else {
                             Text(entry.value)
                                 .font(.callout.monospaced())
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                elementDecoderRequest = RedisElementDecoderRequest(
+                                    title: "Set 成员",
+                                    valueText: entry.value,
+                                    rawBase64: entry.valueRawBase64
+                                )
+                            } label: {
+                                Image(systemName: "wand.and.stars")
+                            }
+                            .buttonStyle(.plain)
+                            .help("解码预览元素")
                             Button(role: .destructive) {
                                 Task { await appState.removeRedisSetMember(member: entry.value) }
                             } label: {
@@ -1843,6 +2422,35 @@ struct RedisWorkspaceView: View {
 
             Divider()
 
+            let cliHints = matchingRedisCLISuggestions(for: appState.redisCLIInput)
+            if !cliHints.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(cliHints, id: \.0) { cmd, syntax in
+                            Button {
+                                appState.redisCLIInput = cmd + " "
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(cmd)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    Text(syntax)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                }
+                .background(.bar.opacity(0.6))
+                Divider()
+            }
+
             HStack(spacing: 8) {
                 Text("redis>")
                     .font(.callout.monospaced().weight(.semibold))
@@ -1872,6 +2480,54 @@ struct RedisWorkspaceView: View {
             .padding(.vertical, 8)
             .background(.bar)
         }
+    }
+
+    private func matchingRedisCLISuggestions(for input: String) -> [(String, String)] {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return [] }
+        let upper = trimmed.uppercased()
+        let catalog: [(String, String)] = [
+            ("GET", "key"),
+            ("SET", "key value [EX seconds]"),
+            ("MGET", "key [key ...]"),
+            ("DEL", "key [key ...]"),
+            ("TTL", "key"),
+            ("EXPIRE", "key seconds"),
+            ("EXPIREAT", "key unix-timestamp"),
+            ("PERSIST", "key"),
+            ("TYPE", "key"),
+            ("SCAN", "cursor [MATCH pattern] [COUNT count]"),
+            ("HGETALL", "key"),
+            ("HGET", "key field"),
+            ("HSET", "key field value"),
+            ("HTTL", "key FIELDS num field"),
+            ("HEXPIRE", "key seconds FIELDS num field"),
+            ("LRANGE", "key start stop"),
+            ("LPUSH", "key element [...]"),
+            ("RPUSH", "key element [...]"),
+            ("SMEMBERS", "key"),
+            ("ZRANGE", "key start stop [WITHSCORES]"),
+            ("XRANGE", "key - + [COUNT n]"),
+            ("XINFO GROUPS", "key"),
+            ("XPENDING", "key group"),
+            ("JSON.GET", "key [$]"),
+            ("JSON.SET", "key $ value"),
+            ("FT.SEARCH", "index query"),
+            ("EVAL_RO", "\"script\" numkeys [key ...]"),
+            ("INFO", "[section]"),
+            ("CLIENT LIST", ""),
+            ("SLOWLOG GET", "20"),
+            ("MEMORY USAGE", "key"),
+            ("CONFIG GET", "*"),
+            ("ACL LIST", ""),
+            ("CLUSTER NODES", ""),
+            ("CLUSTER INFO", ""),
+            ("PUBSUB CHANNELS", "*"),
+            ("PUBSUB SHARDCHANNELS", "*"),
+            ("MOVE", "key db"),
+            ("COPY", "source destination [REPLACE]")
+        ]
+        return catalog.filter { $0.0.hasPrefix(upper) }.prefix(8).map { $0 }
     }
 
     // MARK: - 慢日志标签页

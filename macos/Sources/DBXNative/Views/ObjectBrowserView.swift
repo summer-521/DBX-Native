@@ -231,8 +231,10 @@ struct ObjectBrowserView: View {
                                 appState.mockDataTarget = MockDataTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
                             Button("导入向导 (CSV / Excel / JSON / TXT)…") {
+                                guard !appState.blockIfSQLReadOnly(connID, action: "导入数据") else { return }
                                 appState.importTarget = ImportTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
+                            .disabled(appState.isReadOnlyConnection(connID))
                             Menu("导出向导") {
                                 Button("导出为 CSV…") {
                                     Task { await appState.exportTableData(connectionID: connID, database: db, schema: schema, tableName: item.name, format: .csv) }
@@ -255,6 +257,28 @@ struct ObjectBrowserView: View {
                                     Task { await appState.dumpSQLFile(connectionID: connID, database: db, schema: schema, tableName: item.name, includeData: false) }
                                 }
                             }
+                            Menu("表维护") {
+                                let engine = appState.engine(for: connID)
+                                Button("分析统计信息 (ANALYZE)") {
+                                    Task { await appState.runTableMaintenance(connectionID: connID, database: db, schema: schema, tableName: item.name, action: "ANALYZE") }
+                                }
+                                if engine == .postgresql {
+                                    Button("回收空间并分析 (VACUUM ANALYZE)") {
+                                        Task { await appState.runTableMaintenance(connectionID: connID, database: db, schema: schema, tableName: item.name, action: "VACUUM") }
+                                    }
+                                } else if engine == .sqlite {
+                                    Button("整理数据库文件 (VACUUM)") {
+                                        Task { await appState.runTableMaintenance(connectionID: connID, database: db, schema: schema, tableName: item.name, action: "VACUUM") }
+                                    }
+                                    Button("完整性检查 (PRAGMA integrity_check)") {
+                                        Task { await appState.runTableMaintenance(connectionID: connID, database: db, schema: schema, tableName: item.name, action: "INTEGRITY") }
+                                    }
+                                } else {
+                                    Button("优化表空间 (OPTIMIZE TABLE)") {
+                                        Task { await appState.runTableMaintenance(connectionID: connID, database: db, schema: schema, tableName: item.name, action: "OPTIMIZE") }
+                                    }
+                                }
+                            }
                             Divider()
                             Button("清空表 (DELETE)", role: .destructive) {
                                 appState.requestClearTable(connectionID: connID, database: db, schema: schema, tableName: item.name)
@@ -266,6 +290,20 @@ struct ObjectBrowserView: View {
                                 appState.requestDropTable(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
                         } else if let connID = appState.selectedProfileID, let db = appState.selectedDatabase {
+                            if item.kind == .view, item.engine?.uppercased().contains("MATERIALIZED") == true {
+                                Divider()
+                                Button("刷新物化视图 (REFRESH)") {
+                                    Task { await appState.refreshMaterializedView(connectionID: connID, database: db, schema: appState.selectedSchema, viewName: item.name, concurrently: false) }
+                                }
+                                Button("并发刷新物化视图 (CONCURRENTLY)") {
+                                    Task { await appState.refreshMaterializedView(connectionID: connID, database: db, schema: appState.selectedSchema, viewName: item.name, concurrently: true) }
+                                }
+                            } else if item.kind == .sequence {
+                                Divider()
+                                Button("重置序列值为 1 (setval)") {
+                                    Task { await appState.resetSequenceValue(connectionID: connID, database: db, schema: appState.selectedSchema, sequenceName: item.name, newValue: 1) }
+                                }
+                            }
                             Divider()
                             Button("删除\(item.kind.displayName) (DROP)", role: .destructive) {
                                 appState.requestDropObject(connectionID: connID, database: db, schema: appState.selectedSchema, object: item)

@@ -60,6 +60,7 @@ struct ResultDiffSheet: View {
     @State private var rightSourceID: String
     @State private var alignColumnName: String = "__ROW_INDEX__"
     @State private var onlyDifferences: Bool = true
+    @State private var statusFilter: DiffRowStatus? = nil
 
     @State private var rowDiffSourceID: String
     @State private var rowIndexA: Int
@@ -93,8 +94,8 @@ struct ResultDiffSheet: View {
 
     private var commonColumns: [String] {
         guard let l = leftSource?.result, let r = rightSource?.result else { return [] }
-        let rightSet = Set(r.columns.filter { $0 != "__dbx_ctid" })
-        return l.columns.filter { $0 != "__dbx_ctid" && rightSet.contains($0) }
+        let rightSet = Set(r.columns.filter { $0 != "__dbx_ctid" && $0 != "__dbx_rowid" })
+        return l.columns.filter { $0 != "__dbx_ctid" && $0 != "__dbx_rowid" && rightSet.contains($0) }
     }
 
     var body: some View {
@@ -148,6 +149,17 @@ struct ResultDiffSheet: View {
                 Text(copyNotice)
                     .font(.caption)
                     .foregroundStyle(.green)
+            }
+
+            if mode == .resultSets, let s = summary, (s.addedCount + s.removedCount + s.modifiedCount) > 0 {
+                Button {
+                    copySyncPatchSQL()
+                } label: {
+                    Label("复制同步 SQL 补丁", systemImage: "wand.and.stars")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("生成将基准 (A) 同步为对比 (B) 的 INSERT / UPDATE / DELETE SQL 补丁并复制到剪贴板")
             }
 
             Button {
@@ -284,9 +296,12 @@ struct ResultDiffSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let summary {
-            let visibleRows = onlyDifferences
+            let baseRows = onlyDifferences
                 ? summary.rows.filter { $0.status != .unchanged }
                 : summary.rows
+            let visibleRows = statusFilter == nil
+                ? baseRows
+                : baseRows.filter { $0.status == statusFilter }
 
             if visibleRows.isEmpty {
                 ContentUnavailableView(
@@ -497,12 +512,13 @@ struct ResultDiffSheet: View {
     // MARK: - 底部统计栏
 
     private var footerBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             if mode == .resultSets, let summary {
-                Text("新增：\(summary.addedCount)").foregroundStyle(.green)
-                Text("删除：\(summary.removedCount)").foregroundStyle(.red)
-                Text("变更：\(summary.modifiedCount)").foregroundStyle(.orange)
-                Text("相同：\(summary.unchangedCount)").foregroundStyle(.secondary)
+                diffFilterChip(label: "全部", count: summary.rows.count, target: nil, color: .primary)
+                diffFilterChip(label: "新增", count: summary.addedCount, target: .added, color: .green)
+                diffFilterChip(label: "删除", count: summary.removedCount, target: .removed, color: .red)
+                diffFilterChip(label: "变更", count: summary.modifiedCount, target: .modified, color: .orange)
+                diffFilterChip(label: "相同", count: summary.unchangedCount, target: .unchanged, color: .secondary)
                 if summary.truncated {
                     Text("（大结果集仅比对前 2,000 行）").foregroundStyle(.tertiary)
                 }
@@ -511,9 +527,9 @@ struct ResultDiffSheet: View {
                 let safeB = min(max(0, rowIndexB), src.result.rows.count - 1)
                 let rowA = src.result.rows[safeA]
                 let rowB = src.result.rows[safeB]
-                let totalCols = src.result.columns.filter { $0 != "__dbx_ctid" }.count
+                let totalCols = src.result.columns.filter { $0 != "__dbx_ctid" && $0 != "__dbx_rowid" }.count
                 let diffCount = src.result.columns.indices.filter { idx in
-                    src.result.columns[idx] != "__dbx_ctid"
+                    src.result.columns[idx] != "__dbx_ctid" && src.result.columns[idx] != "__dbx_rowid"
                         && ((idx < rowA.count ? rowA[idx] : nil) != (idx < rowB.count ? rowB[idx] : nil))
                 }.count
                 Text("共 \(totalCols) 列 · 差异字段 \(diffCount) 个")
@@ -525,6 +541,26 @@ struct ResultDiffSheet: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+
+    private func diffFilterChip(label: String, count: Int, target: DiffRowStatus?, color: Color) -> some View {
+        let isActive = statusFilter == target
+        return Button {
+            if target == .unchanged && onlyDifferences {
+                onlyDifferences = false
+            }
+            statusFilter = isActive ? nil : target
+        } label: {
+            Text("\(label)：\(count)")
+                .foregroundStyle(isActive ? .white : color)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(
+                    isActive ? color : color.opacity(0.1),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 后台 Diff 计算
@@ -564,8 +600,8 @@ struct ResultDiffSheet: View {
             mergedCols.append(c)
         }
 
-        let leftColMap = Dictionary(uniqueKeysWithValues: left.columns.enumerated().map { ($0.element, $0.offset) })
-        let rightColMap = Dictionary(uniqueKeysWithValues: right.columns.enumerated().map { ($0.element, $0.offset) })
+        let leftColMap = Dictionary(left.columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let rightColMap = Dictionary(right.columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
 
         func project(_ row: [String?], map: [String: Int]) -> [String?] {
             mergedCols.map { col in
@@ -729,5 +765,56 @@ struct ResultDiffSheet: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         copyNotice = "差异报告已复制"
+    }
+
+    private func copySyncPatchSQL() {
+        guard let summary else { return }
+        let tablePlaceholder = "target_table"
+        let sqlVal: (String?) -> String = { v in
+            guard let v else { return "NULL" }
+            return "'\(v.replacingOccurrences(of: "'", with: "''"))'"
+        }
+        let keyColIdx: Int? = alignColumnName == "__ROW_INDEX__"
+            ? (summary.columns.isEmpty ? nil : 0)
+            : summary.columns.firstIndex(of: alignColumnName)
+
+        var stmts: [String] = [
+            "-- Sync Patch SQL (将基准 A 同步至对比 B；请先替换表名 \(tablePlaceholder) 并核对 WHERE 条件)"
+        ]
+        for row in summary.rows {
+            switch row.status {
+            case .unchanged:
+                continue
+            case .added:
+                let cols = summary.columns.joined(separator: ", ")
+                let vals = summary.columns.indices.map { cIdx in
+                    sqlVal(cIdx < row.rightValues.count ? row.rightValues[cIdx] : nil)
+                }.joined(separator: ", ")
+                stmts.append("INSERT INTO \(tablePlaceholder) (\(cols)) VALUES (\(vals));")
+            case .removed:
+                if let kIdx = keyColIdx {
+                    let kCol = summary.columns[kIdx]
+                    let kVal = kIdx < row.leftValues.count ? row.leftValues[kIdx] : nil
+                    let whereClause = kVal == nil ? "\(kCol) IS NULL" : "\(kCol) = \(sqlVal(kVal))"
+                    stmts.append("DELETE FROM \(tablePlaceholder) WHERE \(whereClause);")
+                }
+            case .modified:
+                let setClauses = row.changedColumnIndices.sorted().compactMap { cIdx -> String? in
+                    guard cIdx < summary.columns.count else { return nil }
+                    let col = summary.columns[cIdx]
+                    let newVal = cIdx < row.rightValues.count ? row.rightValues[cIdx] : nil
+                    return "\(col) = \(sqlVal(newVal))"
+                }
+                guard !setClauses.isEmpty, let kIdx = keyColIdx else { continue }
+                let kCol = summary.columns[kIdx]
+                let kVal = kIdx < row.leftValues.count ? row.leftValues[kIdx] : nil
+                let whereClause = kVal == nil ? "\(kCol) IS NULL" : "\(kCol) = \(sqlVal(kVal))"
+                stmts.append("UPDATE \(tablePlaceholder) SET \(setClauses.joined(separator: ", ")) WHERE \(whereClause);")
+            }
+        }
+        guard stmts.count > 1 else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(stmts.joined(separator: "\n"), forType: .string)
+        copyNotice = "已复制 \(stmts.count - 1) 条同步 SQL 补丁"
     }
 }

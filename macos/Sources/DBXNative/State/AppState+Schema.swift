@@ -106,6 +106,9 @@ extension AppState {
             }
             let tableTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
             sql = "DROP TRIGGER \(quoteIdent(object.name, isPG: true)) ON \(tableTarget);"
+        } else if object.kind == .view && isPG && (object.engine?.lowercased().contains("materialized") == true || object.comment?.lowercased().contains("materialized") == true) {
+            let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: object.name)
+            sql = "DROP MATERIALIZED VIEW \(target);"
         } else {
             let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: object.name)
             let keyword: String
@@ -118,13 +121,155 @@ extension AppState {
             case .trigger: keyword = "TRIGGER"
             case .event: keyword = "EVENT"
             }
-            sql = "DROP \(keyword) \(target);"
+            if isPG && (object.kind == .function || object.kind == .procedure),
+               let sig = object.engine?.trimmingCharacters(in: .whitespacesAndNewlines),
+               sig.hasPrefix("(") && sig.hasSuffix(")")
+            {
+                sql = "DROP \(keyword) \(target)\(sig);"
+            } else {
+                sql = "DROP \(keyword) \(target);"
+            }
         }
         pendingDangerousSQL = sql
         pendingDangerousConnectionID = connectionID
         pendingDangerousDatabase = database
         pendingDangerousSchema = schema
         dangerousSQLReason = "确认永久删除\(object.kind.displayName)「\(object.name)」吗？此操作不可恢复。"
+    }
+
+    // MARK: - M5-04 PG Schema、可编程对象生命周期与 M5-07 表维护
+
+    func createPGSchema(connectionID: String, database: String, schemaName: String) async {
+        guard !blockIfSQLReadOnly(connectionID, action: "新建 Schema") else { return }
+        let trimmed = schemaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let sql = "CREATE SCHEMA \(quoteIdent(trimmed, isPG: true));"
+        do {
+            _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: nil)
+            statusMessage = "已创建 Schema「\(trimmed)」"
+            await loadDatabaseSchemas(connectionID: connectionID, database: database, forceRefresh: true)
+        } catch {
+            errorMessage = "创建 Schema 失败：\(formatError(error))"
+        }
+    }
+
+    func renamePGSchema(connectionID: String, database: String, oldName: String, newName: String) async {
+        guard !blockIfSQLReadOnly(connectionID, action: "重命名 Schema") else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != oldName else { return }
+        let sql = "ALTER SCHEMA \(quoteIdent(oldName, isPG: true)) RENAME TO \(quoteIdent(trimmed, isPG: true));"
+        do {
+            _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: nil)
+            statusMessage = "已重命名 Schema：\(oldName) → \(trimmed)"
+            await loadDatabaseSchemas(connectionID: connectionID, database: database, forceRefresh: true)
+        } catch {
+            errorMessage = "重命名 Schema 失败：\(formatError(error))"
+        }
+    }
+
+    func requestDropPGSchema(connectionID: String, database: String, schemaName: String, cascade: Bool = false) {
+        guard !blockIfSQLReadOnly(connectionID, action: "删除 Schema") else { return }
+        let suffix = cascade ? " CASCADE" : ""
+        pendingDangerousSQL = "DROP SCHEMA \(quoteIdent(schemaName, isPG: true))\(suffix);"
+        pendingDangerousConnectionID = connectionID
+        pendingDangerousDatabase = database
+        pendingDangerousSchema = nil
+        dangerousSQLReason = "确认永久删除 PostgreSQL Schema「\(schemaName)」\(cascade ? "及其所有级联对象" : "")吗？此操作不可恢复。"
+    }
+
+    func refreshMaterializedView(connectionID: String, database: String, schema: String?, viewName: String, concurrently: Bool = false) async {
+        guard !blockIfSQLReadOnly(connectionID, action: "刷新物化视图") else { return }
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: viewName)
+        let sql = "REFRESH MATERIALIZED VIEW \(concurrently ? "CONCURRENTLY " : "")\(target);"
+        let busyToken = beginBusy()
+        defer { endBusy(busyToken) }
+        do {
+            _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
+            statusMessage = "已刷新物化视图 \(viewName)"
+        } catch {
+            errorMessage = "刷新物化视图失败：\(formatError(error))"
+        }
+    }
+
+    func resetSequenceValue(connectionID: String, database: String, schema: String?, sequenceName: String, newValue: Int64) async {
+        guard !blockIfSQLReadOnly(connectionID, action: "重置序列") else { return }
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: sequenceName)
+        let escTarget = target.replacingOccurrences(of: "'", with: "''")
+        let sql = "SELECT setval('\(escTarget)', \(newValue), true);"
+        do {
+            _ = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
+            statusMessage = "已将序列 \(sequenceName) 重置为 \(newValue)"
+        } catch {
+            errorMessage = "重置序列失败：\(formatError(error))"
+        }
+    }
+
+    func openNewObjectTemplate(connectionID: String, database: String, schema: String?, kind: DatabaseObjectKind) {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let isSQLite = isSQLite(connectionID: connectionID)
+        let prefix = isPG ? "\(quoteIdent(schema ?? "public", isPG: true))." : (isSQLite ? "" : "\(quoteIdent(database, isPG: false)).")
+        let sql: String
+        switch kind {
+        case .view:
+            sql = "CREATE OR REPLACE VIEW \(prefix)new_view AS\nSELECT 1 AS id;"
+        case .function:
+            sql = isPG
+                ? "CREATE OR REPLACE FUNCTION \(prefix)new_function(p_input integer)\nRETURNS integer\nLANGUAGE plpgsql\nAS $$\nBEGIN\n    RETURN p_input;\nEND;\n$$;"
+                : "CREATE FUNCTION \(prefix)new_function(p_input INT)\nRETURNS INT\nDETERMINISTIC\nBEGIN\n    RETURN p_input;\nEND;"
+        case .procedure:
+            sql = isPG
+                ? "CREATE OR REPLACE PROCEDURE \(prefix)new_procedure(p_input integer)\nLANGUAGE plpgsql\nAS $$\nBEGIN\n    RAISE NOTICE 'input=%', p_input;\nEND;\n$$;"
+                : "CREATE PROCEDURE \(prefix)new_procedure(IN p_input INT)\nBEGIN\n    SELECT p_input;\nEND;"
+        case .trigger:
+            sql = isPG
+                ? "CREATE TRIGGER trg_new\nBEFORE INSERT ON \(prefix)target_table\nFOR EACH ROW\nEXECUTE FUNCTION \(prefix)trigger_fn();"
+                : "CREATE TRIGGER \(prefix)trg_new\nBEFORE INSERT ON \(prefix)target_table\nFOR EACH ROW\nBEGIN\n    -- trigger body\nEND;"
+        case .sequence:
+            sql = "CREATE SEQUENCE \(prefix)new_seq\n    START WITH 1\n    INCREMENT BY 1\n    NO MINVALUE\n    NO MAXVALUE\n    CACHE 1;"
+        case .event:
+            sql = "CREATE EVENT \(prefix)ev_new\nON SCHEDULE EVERY 1 HOUR\nDO\nBEGIN\n    -- event body\nEND;"
+        case .table:
+            sql = "CREATE TABLE \(prefix)new_table (\n    id BIGINT PRIMARY KEY\n);"
+        }
+        openSQLInNewTab(
+            title: "新建\(kind.displayName)",
+            sql: sql,
+            connectionID: connectionID,
+            database: database,
+            schema: schema
+        )
+    }
+
+    func runTableMaintenance(connectionID: String, database: String, schema: String?, tableName: String, action: String) async {
+        let isPG = isPostgreSQL(connectionID: connectionID)
+        let isSQLite = isSQLite(connectionID: connectionID)
+        let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
+        let sql: String
+        switch action.uppercased() {
+        case "VACUUM":
+            sql = isSQLite ? "VACUUM;" : "VACUUM (ANALYZE) \(target);"
+        case "ANALYZE":
+            sql = isPG ? "ANALYZE \(target);" : (isSQLite ? "ANALYZE \(target);" : "ANALYZE TABLE \(target);")
+        case "OPTIMIZE":
+            sql = isPG ? "VACUUM FULL \(target);" : (isSQLite ? "VACUUM;" : "OPTIMIZE TABLE \(target);")
+        case "INTEGRITY":
+            sql = isSQLite ? "PRAGMA integrity_check;" : "CHECK TABLE \(target);"
+        default:
+            return
+        }
+        let taskID = registerTrackedTask(title: "\(action) \(tableName)", kind: "表维护", detail: sql)
+        let busyToken = beginBusy()
+        defer { endBusy(busyToken) }
+        do {
+            let res = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
+            let msg = "表维护完成：\(action) \(tableName)（耗时 \(res.executionTimeMs) ms）"
+            statusMessage = msg
+            finishBackgroundTask(taskID, status: .completed, detail: msg)
+        } catch {
+            let err = formatError(error)
+            errorMessage = "表维护失败：\(err)"
+            finishBackgroundTask(taskID, status: .failed, detail: err)
+        }
     }
 
     func requestTruncateTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
@@ -450,7 +595,19 @@ extension AppState {
         }
     }
 
-    func closeDesignerTab(_ id: UUID) {
+    func closeDesignerTab(_ id: UUID, forceDiscard: Bool = false) {
+        if !forceDiscard,
+           let draft = designerTabs.first(where: { $0.id == id }),
+           draft.hasUnsavedChanges {
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "关闭表设计器",
+                message: "表设计器「\(draft.tabTitle)」存在尚未保存的表结构修改，关闭后这些修改将丢失。",
+                onDiscard: { [weak self] in
+                    self?.closeDesignerTab(id, forceDiscard: true)
+                }
+            )
+            return
+        }
         designerTabs.removeAll { $0.id == id }
         if activeDesignerID == id {
             activeDesignerID = designerTabs.last?.id
@@ -496,7 +653,7 @@ extension AppState {
             )
 
             if let conn = profile(for: draft.connectionID) {
-                closeDesignerTab(draft.id)
+                closeDesignerTab(draft.id, forceDiscard: true)
                 await openEditTableDesigner(
                     connection: conn,
                     database: draft.database,
@@ -650,7 +807,9 @@ extension AppState {
         includeData: Bool
     ) async {
         guard !blockIfSQLReadOnly(connectionID, action: "复制表") else { return }
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let connEngine = engine(for: connectionID)
+        let isPG = connEngine == .postgresql
+        let isSQLite = connEngine == .sqlite
         let copyName = "\(tableName)_copy"
         let src = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
         let dst = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: copyName)
@@ -660,7 +819,17 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            if isPG {
+            if isSQLite {
+                let sql = includeData
+                    ? "CREATE TABLE \(dst) AS SELECT * FROM \(src);"
+                    : "CREATE TABLE \(dst) AS SELECT * FROM \(src) WHERE 1 = 0;"
+                _ = try await backend.executeSQL(
+                    connectionId: connectionID,
+                    sql: sql,
+                    database: database,
+                    schema: schema
+                )
+            } else if isPG {
                 if includeData {
                     _ = try await backend.executeSQLTransaction(
                         connectionId: connectionID,
@@ -712,7 +881,10 @@ extension AppState {
         errorMessage = nil
         defer { endBusy(busyToken) }
 
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let connEngine = engine(for: connectionID)
+        let isPG = connEngine == .postgresql
+        let isSQLite = connEngine == .sqlite
+        let useDoubleQuotes = connEngine.usesDoubleQuoteIdentifiers
 
         do {
             let allObjects: [DatabaseObjectItem]
@@ -743,7 +915,9 @@ extension AppState {
             }
             header += "-- 模式: \(includeData ? "结构和数据" : "仅结构")\n"
             header += "-- 生成时间: \(ISO8601DateFormatter().string(from: Date()))\n\n"
-            if !isPG {
+            if isSQLite {
+                header += "PRAGMA foreign_keys = OFF;\n\n"
+            } else if !isPG {
                 header += "SET NAMES utf8mb4;\n"
                 header += "SET FOREIGN_KEY_CHECKS = 0;\n\n"
             }
@@ -756,7 +930,7 @@ extension AppState {
             for (tblIdx, tbl) in targetTables.enumerated() {
                 statusMessage = "正在转储表 \(tbl)（\(tblIdx + 1)/\(targetTables.count)）…"
                 let fullTarget = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tbl)
-                let tblIdent = isPG ? fullTarget : quoteIdent(tbl, isPG: false)
+                let tblIdent = isPG ? fullTarget : quoteIdent(tbl, isPG: useDoubleQuotes)
 
                 let ddl = try await backend.getTableDDL(connectionId: connectionID, database: database, schema: schema, table: tbl)
                 let normalizedDDL = ddl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -770,7 +944,7 @@ extension AppState {
 
                 if includeData {
                     let cols = (try? await backend.getColumns(connectionId: connectionID, database: database, schema: schema, table: tbl)) ?? []
-                    let pks = cols.filter(\.isPrimaryKey).map { quoteIdent($0.name, isPG: isPG) }
+                    let pks = cols.filter(\.isPrimaryKey).map { quoteIdent($0.name, isPG: useDoubleQuotes) }
                     let orderClause = pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
 
                     var offset = 0
@@ -791,7 +965,7 @@ extension AppState {
                             break
                         }
                         if colListSQL.isEmpty {
-                            colListSQL = page.columns.map { Self.staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+                            colListSQL = page.columns.map { Self.staticQuoteIdent($0, isPG: useDoubleQuotes) }.joined(separator: ", ")
                         }
                         if !wroteRecordsBanner {
                             try writeText("-- ----------------------------\n-- Records of \(tbl)\n-- ----------------------------\n")
@@ -812,7 +986,7 @@ extension AppState {
                                 for rIdx in i..<end {
                                     let row = capturedRows[rIdx]
                                     let vals = (0..<capturedColsCount).map { cIdx in
-                                        Self.staticSQLLiteral(cIdx < row.count ? row[cIdx] : nil, isPG: isPG)
+                                        Self.staticSQLLiteral(cIdx < row.count ? row[cIdx] : nil, isPG: useDoubleQuotes)
                                     }.joined(separator: ", ")
                                     buf.append("  (\(vals))")
                                     buf.append(rIdx + 1 < end ? ",\n" : ";\n")
@@ -842,13 +1016,14 @@ extension AppState {
             // 2. 整库转储时，补齐视图、函数、存储过程、触发器与事件
             var extraObjectsCount = 0
             if tableName == nil {
+                let isMySQLLike = !isPG && !isSQLite
                 let orderedKinds: [(DatabaseObjectKind, String, Bool)] = [
                     (.sequence, "Sequence", false),
                     (.view, "View", false),
-                    (.function, "Function", !isPG),
-                    (.procedure, "Procedure", !isPG),
-                    (.trigger, "Trigger", !isPG),
-                    (.event, "Event", !isPG),
+                    (.function, "Function", isMySQLLike),
+                    (.procedure, "Procedure", isMySQLLike),
+                    (.trigger, "Trigger", isMySQLLike),
+                    (.event, "Event", isMySQLLike),
                 ]
 
                 for (kind, label, needsDelimiter) in orderedKinds {
@@ -867,7 +1042,7 @@ extension AppState {
 
                         let objIdent = isPG
                             ? qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: item.name)
-                            : quoteIdent(item.name, isPG: false)
+                            : quoteIdent(item.name, isPG: useDoubleQuotes)
 
                         var block = "-- ----------------------------\n"
                         block += "-- \(label) structure for \(item.name)\n"
@@ -893,7 +1068,9 @@ extension AppState {
                 }
             }
 
-            if !isPG {
+            if isSQLite {
+                try writeText("PRAGMA foreign_keys = ON;\n")
+            } else if !isPG {
                 try writeText("SET FOREIGN_KEY_CHECKS = 1;\n")
             }
 
@@ -1055,18 +1232,26 @@ extension AppState {
         nextChunk: @Sendable () async throws -> [[String?]]?,
         onProgress: (@MainActor (Int, Int?) -> Void)? = nil
     ) async throws -> Int {
+        guard !blockIfSQLReadOnly(connectionID, action: "导入数据") else {
+            throw DBXBackendError.queryFailed("当前连接已开启「只读模式」，已禁止导入数据操作。")
+        }
         guard !columns.isEmpty else {
             throw DBXBackendError.queryFailed("未选择任何可导入的列。")
         }
+        guard Set(columns).count == columns.count else {
+            throw DBXBackendError.queryFailed("存在重复的目标列映射，请先修改映射后再导入。")
+        }
 
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let connEngine = engine(for: connectionID)
+        let isPG = connEngine == .postgresql
+        let useDoubleQuotes = connEngine.usesDoubleQuoteIdentifiers
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
-        let colList = columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+        let colList = columns.map { quoteIdent($0, isPG: useDoubleQuotes) }.joined(separator: ", ")
         let colIndexMap = Dictionary(columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
         let nonPKCols = columns.filter { !primaryKeyColumns.contains($0) }
 
-        if mode == .appendOrUpdate && isPG && primaryKeyColumns.isEmpty {
-            throw DBXBackendError.queryFailed("PostgreSQL 追加/更新模式必须至少指定一个主键列。")
+        if mode == .appendOrUpdate && (isPG || connEngine == .sqlite) && primaryKeyColumns.isEmpty {
+            throw DBXBackendError.queryFailed("\(connEngine.displayName) 追加/更新模式必须至少指定一个主键列。")
         }
         if mode == .update {
             guard !primaryKeyColumns.isEmpty, !nonPKCols.isEmpty else {
@@ -1101,7 +1286,7 @@ extension AppState {
                         colIndexMap: colIndexMap,
                         chunkRows: chunkRows,
                         mode: mode,
-                        isPG: isPG,
+                        engine: connEngine,
                         includeCopyDelete: includeCopyDelete
                     )
                 }.value
@@ -1138,6 +1323,9 @@ extension AppState {
                 await refreshCurrentTableData()
             }
             return processed
+        } catch is CancellationError {
+            statusMessage = "已取消导入数据"
+            throw CancellationError()
         } catch {
             errorMessage = formatError(error)
             statusMessage = "导入数据失败"
@@ -1154,9 +1342,12 @@ extension AppState {
         colIndexMap: [String: Int],
         chunkRows: [[String?]],
         mode: ImportMode,
-        isPG: Bool,
+        engine: DatabaseEngine,
         includeCopyDelete: Bool
     ) -> [String] {
+        let isPG = engine == .postgresql
+        let isSQLite = engine == .sqlite
+        let useDoubleQuotes = engine.usesDoubleQuoteIdentifiers
         let batchSize = 100
         var stmts: [String] = []
         if includeCopyDelete {
@@ -1169,7 +1360,7 @@ extension AppState {
                 let end = min(start + batchSize, chunkRows.count)
                 let valueGroups = chunkRows[start..<end].map { row -> String in
                     let vals = (0..<columns.count).map { i -> String in
-                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: useDoubleQuotes)
                     }
                     return "(\(vals.joined(separator: ", ")))"
                 }
@@ -1181,7 +1372,7 @@ extension AppState {
                 let end = min(start + batchSize, chunkRows.count)
                 let valueGroups = chunkRows[start..<end].map { row -> String in
                     let vals = (0..<columns.count).map { i -> String in
-                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: useDoubleQuotes)
                     }
                     return "(\(vals.joined(separator: ", ")))"
                 }
@@ -1190,6 +1381,8 @@ extension AppState {
                         ? ""
                         : "(\(primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", "))) "
                     stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT \(conflictTarget)DO NOTHING;")
+                } else if isSQLite {
+                    stmts.append("INSERT OR IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
                 } else {
                     stmts.append("INSERT IGNORE INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", "));")
                 }
@@ -1200,18 +1393,19 @@ extension AppState {
                 let end = min(start + batchSize, chunkRows.count)
                 let valueGroups = chunkRows[start..<end].map { row -> String in
                     let vals = (0..<columns.count).map { i -> String in
-                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: isPG)
+                        Self.staticSQLLiteral(i < row.count ? row[i] : nil, isPG: useDoubleQuotes)
                     }
                     return "(\(vals.joined(separator: ", ")))"
                 }
-                if isPG {
+                if isPG || isSQLite {
                     let pkList = primaryKeyColumns.map { Self.staticQuoteIdent($0, isPG: true) }.joined(separator: ", ")
                     if nonPKCols.isEmpty {
                         stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO NOTHING;")
                     } else {
+                        let excludedPrefix = isSQLite ? "excluded" : "EXCLUDED"
                         let updates = nonPKCols.map { col in
                             let q = Self.staticQuoteIdent(col, isPG: true)
-                            return "\(q) = EXCLUDED.\(q)"
+                            return "\(q) = \(excludedPrefix).\(q)"
                         }.joined(separator: ", ")
                         stmts.append("INSERT INTO \(target) (\(colList)) VALUES \(valueGroups.joined(separator: ", ")) ON CONFLICT (\(pkList)) DO UPDATE SET \(updates);")
                     }
@@ -1232,12 +1426,12 @@ extension AppState {
             for row in chunkRows {
                 let setClauses = nonPKCols.map { col -> String in
                     let val = colIndexMap[col].flatMap { $0 < row.count ? row[$0] : nil }
-                    return "\(Self.staticQuoteIdent(col, isPG: isPG)) = \(Self.staticSQLLiteral(val, isPG: isPG))"
+                    return "\(Self.staticQuoteIdent(col, isPG: useDoubleQuotes)) = \(Self.staticSQLLiteral(val, isPG: useDoubleQuotes))"
                 }.joined(separator: ", ")
                 let whereClauses = primaryKeyColumns.map { pk -> String in
                     let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
-                    let q = Self.staticQuoteIdent(pk, isPG: isPG)
-                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
+                    let q = Self.staticQuoteIdent(pk, isPG: useDoubleQuotes)
+                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: useDoubleQuotes))" } ?? "\(q) IS NULL"
                 }.joined(separator: " AND ")
                 stmts.append("UPDATE \(target) SET \(setClauses) WHERE \(whereClauses);")
             }
@@ -1246,8 +1440,8 @@ extension AppState {
             for row in chunkRows {
                 let whereClauses = primaryKeyColumns.map { pk -> String in
                     let val = colIndexMap[pk].flatMap { $0 < row.count ? row[$0] : nil }
-                    let q = Self.staticQuoteIdent(pk, isPG: isPG)
-                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: isPG))" } ?? "\(q) IS NULL"
+                    let q = Self.staticQuoteIdent(pk, isPG: useDoubleQuotes)
+                    return val.map { "\(q) = \(Self.staticSQLLiteral($0, isPG: useDoubleQuotes))" } ?? "\(q) IS NULL"
                 }.joined(separator: " AND ")
                 stmts.append("DELETE FROM \(target) WHERE \(whereClauses);")
             }

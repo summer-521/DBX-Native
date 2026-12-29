@@ -17,6 +17,14 @@ enum DataTransferMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum DataTransferConflictStrategy: String, CaseIterable, Identifiable {
+    case insert = "普通写入 (INSERT)"
+    case ignore = "冲突跳过 (IGNORE)"
+    case upsert = "冲突覆盖 (UPSERT)"
+
+    var id: String { rawValue }
+}
+
 struct DataTransferSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var appState: AppState
@@ -33,16 +41,19 @@ struct DataTransferSheet: View {
     @State private var targetTableName: String = ""
 
     @State private var transferMode: DataTransferMode = .createIfMissingAndInsert
+    @State private var conflictStrategy: DataTransferConflictStrategy = .insert
     @State private var batchSize: Int = 500
     @State private var continueOnError: Bool = false
 
     @State private var isLoadingTargetMeta: Bool = false
     @State private var isRunning: Bool = false
+    @State private var runInBackgroundOnDismiss: Bool = false
     @State private var transferTask: Task<Void, Never>? = nil
     @State private var transferredRows: Int64 = 0
     @State private var failedBatches: Int = 0
     @State private var statusMessage: String = ""
     @State private var errorMessage: String? = nil
+    @State private var showTruncateConfirm: Bool = false
 
     private var sourceProfile: ConnectionProfile? {
         appState.profile(for: target.sourceConnectionID)
@@ -183,6 +194,13 @@ struct DataTransferSheet: View {
                     .pickerStyle(.segmented)
                     .disabled(isRunning)
 
+                    Picker("主键冲突策略", selection: $conflictStrategy) {
+                        ForEach(DataTransferConflictStrategy.allCases) { strategy in
+                            Text(strategy.rawValue).tag(strategy)
+                        }
+                    }
+                    .disabled(isRunning)
+
                     Picker("每批写入行数", selection: $batchSize) {
                         Text("100 行 / 批").tag(100)
                         Text("500 行 / 批").tag(500)
@@ -261,6 +279,15 @@ struct DataTransferSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
+
+                    Button {
+                        runInBackgroundOnDismiss = true
+                        dismiss()
+                    } label: {
+                        Label("后台运行", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("关闭窗口并在右上角「后台任务中心」继续追踪进度")
                 }
                 Spacer()
                 Button("关闭") {
@@ -270,7 +297,11 @@ struct DataTransferSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button {
-                    startTransfer()
+                    if transferMode == .truncateAndInsert {
+                        showTruncateConfirm = true
+                    } else {
+                        startTransfer()
+                    }
                 } label: {
                     Label("开始传输", systemImage: "play.fill")
                 }
@@ -279,12 +310,22 @@ struct DataTransferSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 600, height: 590)
+        .frame(width: 600, height: 610)
+        .alert("确认清空目标表并覆盖？", isPresented: $showTruncateConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空并开始传输", role: .destructive) {
+                startTransfer()
+            }
+        } message: {
+            Text("将先清空目标表「\(targetTableName)」（\(targetProfile?.name ?? "") / \(targetDatabase)）中的全部现有数据，再从「\(selectedSourceTable)」导入。此操作不可撤销。")
+        }
         .task(id: target.id) {
             await initializeForm()
         }
         .onDisappear {
-            transferTask?.cancel()
+            if !runInBackgroundOnDismiss {
+                transferTask?.cancel()
+            }
         }
     }
 
@@ -370,6 +411,7 @@ struct DataTransferSheet: View {
         let dstPG = targetIsPG
 
         let mode = transferMode
+        let strategy = conflictStrategy
         let batch = max(50, batchSize)
         let skipErrors = continueOnError
         let srcEngine = sourceProfile?.engine ?? .mysql
@@ -378,13 +420,20 @@ struct DataTransferSheet: View {
         let dstDoubleQuotes = dstEngine.usesDoubleQuoteIdentifiers
         let backend = appState.backend
 
+        runInBackgroundOnDismiss = false
         isRunning = true
         transferredRows = 0
         failedBatches = 0
         errorMessage = nil
         statusMessage = "正在准备目标表结构…"
 
-        transferTask = Task {
+        let bgTaskID = appState.registerTrackedTask(
+            title: "数据传输 \(srcTbl) → \(dstTbl)",
+            kind: "数据传输",
+            detail: "正在准备目标表结构…"
+        )
+
+        let task = Task {
             let started = Date()
             do {
                 let srcQualified = SQLBuilder.qualifiedTableTarget(
@@ -400,13 +449,14 @@ struct DataTransferSheet: View {
                     tableName: dstTbl
                 )
 
-                // 1. 拉取源表列元数据（用于建表与主键确定性分页排序）
+                // 1. 拉取源表列元数据（用于建表、主键确定性分页排序与 UPSERT 冲突键）
                 let srcCols = (try? await backend.getColumns(
                     connectionId: srcConn,
                     database: srcDB,
                     schema: srcSch,
                     table: srcTbl
                 )) ?? []
+                let pkColSet = Set(srcCols.filter(\.isPrimaryKey).map { $0.name.lowercased() })
                 let pkOrderClause: String = {
                     let pks = srcCols.filter(\.isPrimaryKey).map { SQLBuilder.quoteIdent($0.name, isPG: srcDoubleQuotes) }
                     return pks.isEmpty ? "" : " ORDER BY \(pks.joined(separator: ", "))"
@@ -433,6 +483,7 @@ struct DataTransferSheet: View {
                     }
                 } else if mode == .truncateAndInsert {
                     statusMessage = "正在清空目标表 \(dstTbl)…"
+                    appState.updateBackgroundTask(bgTaskID, progress: nil, detail: "正在清空目标表 \(dstTbl)…")
                     let clearSQL = dstEngine == .sqlite
                         ? "DELETE FROM \(dstQualified)"
                         : "TRUNCATE TABLE \(dstQualified)"
@@ -448,6 +499,7 @@ struct DataTransferSheet: View {
 
                 // 2. 分页读取源表并批量写入目标表
                 statusMessage = "正在传输数据…"
+                appState.updateBackgroundTask(bgTaskID, progress: nil, detail: "正在传输数据…")
                 let pageSize = 2000
                 var offset = 0
 
@@ -464,10 +516,62 @@ struct DataTransferSheet: View {
                     )
                     guard !page.rows.isEmpty, !page.columns.isEmpty else { break }
 
-                    let colIndices = page.columns.indices.filter { page.columns[$0] != "__dbx_ctid" }
-                    let colListSQL = colIndices
-                        .map { SQLBuilder.quoteIdent(page.columns[$0], isPG: dstDoubleQuotes) }
+                    let colIndices = page.columns.indices.filter { page.columns[$0] != "__dbx_ctid" && page.columns[$0] != "__dbx_rowid" }
+                    let exportColNames = colIndices.map { page.columns[$0] }
+                    let colListSQL = exportColNames
+                        .map { SQLBuilder.quoteIdent($0, isPG: dstDoubleQuotes) }
                         .joined(separator: ", ")
+
+                    let insertPrefix: String
+                    let insertSuffix: String
+                    switch strategy {
+                    case .insert:
+                        insertPrefix = "INSERT INTO"
+                        insertSuffix = ""
+                    case .ignore:
+                        if dstEngine == .postgresql {
+                            insertPrefix = "INSERT INTO"
+                            insertSuffix = " ON CONFLICT DO NOTHING"
+                        } else if dstEngine == .sqlite {
+                            insertPrefix = "INSERT OR IGNORE INTO"
+                            insertSuffix = ""
+                        } else {
+                            insertPrefix = "INSERT IGNORE INTO"
+                            insertSuffix = ""
+                        }
+                    case .upsert:
+                        let pkCols = exportColNames.filter { pkColSet.contains($0.lowercased()) }
+                        let updateCols = exportColNames.filter { !pkColSet.contains($0.lowercased()) }
+                        if dstEngine == .postgresql || dstEngine == .sqlite {
+                            insertPrefix = "INSERT INTO"
+                            if !pkCols.isEmpty {
+                                let conflictTarget = pkCols.map { SQLBuilder.quoteIdent($0, isPG: dstDoubleQuotes) }.joined(separator: ", ")
+                                if updateCols.isEmpty {
+                                    insertSuffix = " ON CONFLICT (\(conflictTarget)) DO NOTHING"
+                                } else {
+                                    let sets = updateCols.map { col in
+                                        let q = SQLBuilder.quoteIdent(col, isPG: dstDoubleQuotes)
+                                        return "\(q) = EXCLUDED.\(q)"
+                                    }.joined(separator: ", ")
+                                    insertSuffix = " ON CONFLICT (\(conflictTarget)) DO UPDATE SET \(sets)"
+                                }
+                            } else {
+                                insertSuffix = " ON CONFLICT DO NOTHING"
+                            }
+                        } else {
+                            if !updateCols.isEmpty {
+                                insertPrefix = "INSERT INTO"
+                                let sets = updateCols.map { col in
+                                    let q = SQLBuilder.quoteIdent(col, isPG: false)
+                                    return "\(q) = VALUES(\(q))"
+                                }.joined(separator: ", ")
+                                insertSuffix = " ON DUPLICATE KEY UPDATE \(sets)"
+                            } else {
+                                insertPrefix = "INSERT IGNORE INTO"
+                                insertSuffix = ""
+                            }
+                        }
+                    }
 
                     var batchStart = 0
                     while batchStart < page.rows.count {
@@ -483,7 +587,7 @@ struct DataTransferSheet: View {
                             }.joined(separator: ", ")
                             tuples.append("(\(vals))")
                         }
-                        let insertSQL = "INSERT INTO \(dstQualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))"
+                        let insertSQL = "\(insertPrefix) \(dstQualified) (\(colListSQL)) VALUES \(tuples.joined(separator: ", "))\(insertSuffix)"
                         do {
                             _ = try await backend.executeSQL(
                                 connectionId: dstConn,
@@ -504,6 +608,12 @@ struct DataTransferSheet: View {
                         batchStart = batchEnd
                     }
 
+                    appState.updateBackgroundTask(
+                        bgTaskID,
+                        progress: nil,
+                        detail: "已传输 \(transferredRows) 行\(failedBatches > 0 ? " · 失败批次 \(failedBatches)" : "")"
+                    )
+
                     if page.rows.count < pageSize {
                         break
                     }
@@ -511,9 +621,11 @@ struct DataTransferSheet: View {
                 }
 
                 let elapsed = String(format: "%.2f", Date().timeIntervalSince(started))
+                let doneMsg = "传输完成！共写入 \(transferredRows) 行到 \(dstDB).\(dstTbl)（耗时 \(elapsed)s）。"
                 isRunning = false
-                statusMessage = "传输完成！共写入 \(transferredRows) 行到 \(dstDB).\(dstTbl)（耗时 \(elapsed)s）。"
+                statusMessage = doneMsg
                 appState.statusMessage = "跨库传输完成：\(srcTbl) → \(dstTbl)（\(transferredRows) 行）"
+                appState.finishBackgroundTask(bgTaskID, status: .completed, detail: doneMsg)
                 await appState.loadDatabaseObjects(
                     connectionID: dstConn,
                     database: dstDB,
@@ -522,12 +634,18 @@ struct DataTransferSheet: View {
                 )
             } catch is CancellationError {
                 isRunning = false
-                statusMessage = "传输已中止（已写入 \(transferredRows) 行）。"
+                let cancelMsg = "传输已中止（已写入 \(transferredRows) 行）。"
+                statusMessage = cancelMsg
+                appState.finishBackgroundTask(bgTaskID, status: .cancelled, detail: cancelMsg)
             } catch {
                 isRunning = false
-                errorMessage = "传输失败：\(appState.formatError(error))"
+                let err = "传输失败：\(appState.formatError(error))"
+                errorMessage = err
+                appState.finishBackgroundTask(bgTaskID, status: .failed, detail: err)
             }
         }
+        transferTask = task
+        appState.attachHandle(task, toBackgroundTask: bgTaskID)
     }
 
     private static func buildCreateTableIfNotExistsSQL(

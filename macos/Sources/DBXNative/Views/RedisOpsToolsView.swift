@@ -17,6 +17,8 @@ struct RedisPubSubView: View {
     @State private var publishChannel: String = ""
     @State private var publishPayload: String = ""
     @State private var publishHint: String? = nil
+    @State private var discoveredChannels: [String] = []
+    @State private var isDiscoveringChannels: Bool = false
 
     private var connectionID: String? {
         appState.selectedProfileID
@@ -57,6 +59,16 @@ struct RedisPubSubView: View {
                     .disabled(connectionID == nil)
                 }
 
+                Button {
+                    Task { await discoverActiveChannels() }
+                } label: {
+                    Label(isDiscoveringChannels ? "探测中…" : "发现频道", systemImage: "sparkle.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(connectionID == nil || isDiscoveringChannels)
+                .help("执行 PUBSUB CHANNELS * 与 PUBSUB SHARDCHANNELS * 发现当前活跃频道")
+
                 Button("清空") {
                     messages.removeAll()
                 }
@@ -66,6 +78,32 @@ struct RedisPubSubView: View {
             }
             .padding(10)
             .background(.bar)
+
+            if !discoveredChannels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("活跃频道 (\(discoveredChannels.count)):")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(discoveredChannels, id: \.self) { ch in
+                            Button(ch) {
+                                if !isListening {
+                                    let existing = channelsInput.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                                    if !existing.contains(ch) {
+                                        channelsInput = channelsInput.trimmingCharacters(in: .whitespaces).isEmpty ? ch : "\(channelsInput),\(ch)"
+                                    }
+                                }
+                                publishChannel = ch
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                }
+                .background(.bar.opacity(0.6))
+            }
 
             if let errorText {
                 HStack(spacing: 6) {
@@ -233,6 +271,40 @@ struct RedisPubSubView: View {
         }
     }
 
+    private func discoverActiveChannels() async {
+        guard let connID = connectionID else { return }
+        isDiscoveringChannels = true
+        defer { isDiscoveringChannels = false }
+        var found: [String] = []
+        var seen = Set<String>()
+        for cmd in ["PUBSUB CHANNELS *", "PUBSUB SHARDCHANNELS *"] {
+            if let raw = try? await appState.backend.executeRedisCommand(
+                connectionId: connID,
+                dbIndex: appState.currentRedisDBIndex,
+                command: cmd
+            ) {
+                if let data = raw.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [String]
+                {
+                    for ch in arr where !ch.isEmpty && seen.insert(ch).inserted {
+                        found.append(ch)
+                    }
+                } else {
+                    for line in raw.components(separatedBy: .newlines) {
+                        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty && t != "[]" && !t.hasPrefix("(") && seen.insert(t).inserted {
+                            found.append(t)
+                        }
+                    }
+                }
+            }
+        }
+        discoveredChannels = found.sorted()
+        if found.isEmpty {
+            publishHint = "当前未发现活跃订阅频道"
+        }
+    }
+
     private func formatTimestamp(_ ms: UInt64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
         return Self.timestampFormatter.string(from: date)
@@ -340,6 +412,31 @@ struct RedisMemoryAnalysisView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                if !prefixMemorySummaries.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text("前缀聚合 Top:")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(prefixMemorySummaries, id: \.prefix) { item in
+                                HStack(spacing: 4) {
+                                    Text(item.prefix)
+                                        .font(.caption2.monospaced().weight(.medium))
+                                    Text("\(item.count)键 · \(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .memory))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.08), in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                    }
+                    .background(.bar.opacity(0.55))
+                    Divider()
+                }
                 List(Array(results.enumerated()), id: \.element.id) { idx, item in
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
@@ -433,35 +530,61 @@ struct RedisMemoryAnalysisView: View {
                     if collected.count >= limit { break }
                 } while cursor != 0
 
+                let batchSize = 200
                 var entries: [RedisMemoryKeyEntry] = []
-                for keyItem in collected {
+                var idx = 0
+                while idx < collected.count {
                     try Task.checkCancellation()
-                    let cmd = "MEMORY USAGE \(escapeRedisArg(keyItem.key))"
-                    let raw = (try? await appState.backend.executeRedisCommand(
+                    let end = min(idx + batchSize, collected.count)
+                    let slice = Array(collected[idx..<end])
+                    let rawKeys: [String] = slice.map { k in
+                        if let b64 = k.keyRawBase64, !b64.isEmpty { return b64 }
+                        return Data(k.key.utf8).base64EncodedString()
+                    }
+                    let memMap = (try? await appState.backend.redisMemoryUsageBatch(
                         connectionId: connID,
                         dbIndex: dbIdx,
-                        command: cmd
-                    ))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
-                    let bytes = Int64(raw) ?? 0
-                    entries.append(RedisMemoryKeyEntry(
-                        key: keyItem.key,
-                        keyRawBase64: keyItem.keyRawBase64,
-                        keyType: keyItem.keyType,
-                        ttl: keyItem.ttl,
-                        memoryBytes: max(0, bytes)
-                    ))
-                    scannedCount += 1
-                    if scannedCount % 20 == 0 || scannedCount == collected.count {
-                        results = entries.sorted { $0.memoryBytes > $1.memoryBytes }
+                        keysRawBase64: rawKeys
+                    )) ?? [:]
+                    for (k, rawKey) in zip(slice, rawKeys) {
+                        let memBytes = Int64(clamping: memMap[rawKey] ?? 0 ?? 0)
+                        entries.append(RedisMemoryKeyEntry(
+                            key: k.key,
+                            keyRawBase64: k.keyRawBase64,
+                            keyType: k.keyType,
+                            ttl: k.ttl,
+                            memoryBytes: max(0, memBytes)
+                        ))
                     }
+                    scannedCount = end
+                    results = entries.sorted { $0.memoryBytes > $1.memoryBytes }
+                    idx = end
                 }
-                results = entries.sorted { $0.memoryBytes > $1.memoryBytes }
             } catch is CancellationError {
                 // Stopped by user
             } catch {
                 errorText = appState.formatError(error)
             }
         }
+    }
+
+    private var prefixMemorySummaries: [(prefix: String, count: Int, bytes: Int64)] {
+        let sep = appState.selectedProfile?.redisKeySeparator ?? ":"
+        var map: [String: (count: Int, bytes: Int64)] = [:]
+        for item in results {
+            let prefix: String
+            if let range = item.key.range(of: sep) {
+                prefix = String(item.key[..<range.lowerBound]) + sep + "*"
+            } else {
+                prefix = "(无前缀)"
+            }
+            let prev = map[prefix] ?? (0, 0)
+            map[prefix] = (prev.count + 1, prev.bytes + item.memoryBytes)
+        }
+        return map.map { ($0.key, $0.value.count, $0.value.bytes) }
+            .sorted { $0.bytes > $1.bytes }
+            .prefix(8)
+            .map { $0 }
     }
 }
 
@@ -811,4 +934,651 @@ private func escapeRedisArg(_ raw: String) -> String {
         .replacingOccurrences(of: "\n", with: "\\n")
         .replacingOccurrences(of: "\r", with: "\\r")
     return "\"\(escaped)\""
+}
+
+// MARK: - 5. Redis Live MONITOR 实时命令监控流 (M4-02)
+
+struct RedisMonitorView: View {
+    @Bindable var appState: AppState
+
+    @State private var isRunning: Bool = false
+    @State private var isPaused: Bool = false
+    @State private var filterText: String = ""
+    @State private var sessionID: String = "monitor-\(UUID().uuidString)"
+    @State private var events: [RedisMonitorMessage] = []
+    @State private var errorText: String? = nil
+    @State private var pollTask: Task<Void, Never>? = nil
+
+    private var filteredEvents: [RedisMonitorMessage] {
+        let kw = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return events }
+        return events.filter { $0.rawLine.localizedCaseInsensitiveContains(kw) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if isRunning {
+                    Button(role: .destructive) {
+                        stopMonitor()
+                    } label: {
+                        Label("停止监控", systemImage: "stop.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+
+                    Button {
+                        isPaused.toggle()
+                    } label: {
+                        Label(isPaused ? "恢复刷新" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        Task { await startMonitor() }
+                    } label: {
+                        Label("开启 Live MONITOR", systemImage: "waveform.path.ecg")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appState.selectedProfileID == nil)
+                }
+
+                TextField("按命令或 Key 关键词过滤…", text: $filterText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(maxWidth: 260)
+
+                Spacer()
+
+                Text("共 \(filteredEvents.count) 条")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Button("复制全部") {
+                    let text = filteredEvents.map(\.rawLine).joined(separator: "\n")
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(filteredEvents.isEmpty)
+
+                Button("清空") {
+                    events.removeAll()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(events.isEmpty)
+            }
+            .padding(10)
+            .background(.bar)
+
+            if let errorText {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(errorText).font(.caption).foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.08))
+            }
+
+            Divider()
+
+            if filteredEvents.isEmpty {
+                ContentUnavailableView(
+                    isRunning ? "正在实时监听 Redis 命令流…" : "Redis Live MONITOR",
+                    systemImage: "waveform.path.ecg",
+                    description: Text(isRunning
+                        ? "等待新命令到达（注意：高并发生产实例请谨慎长时间开启 MONITOR）。"
+                        : "点击「开启 Live MONITOR」实时查看 Redis 服务端执行的每一条命令。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filteredEvents) { ev in
+                    Text(ev.rawLine)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(3)
+                }
+                .listStyle(.inset(alternatesRowBackgrounds: true))
+            }
+        }
+        .onDisappear {
+            stopMonitor()
+        }
+    }
+
+    private func startMonitor() async {
+        guard let connID = appState.selectedProfileID else { return }
+        errorText = nil
+        do {
+            try await appState.backend.redisMonitorStart(connectionId: connID, sessionId: sessionID)
+            isRunning = true
+            isPaused = false
+            pollTask?.cancel()
+            pollTask = Task { @MainActor in
+                while !Task.isCancelled && isRunning {
+                    let batch = await appState.backend.redisMonitorPoll(sessionId: sessionID)
+                    if !batch.isEmpty && !isPaused {
+                        events.append(contentsOf: batch)
+                        if events.count > 2000 {
+                            events.removeFirst(events.count - 2000)
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+        } catch {
+            errorText = appState.formatError(error)
+            isRunning = false
+        }
+    }
+
+    private func stopMonitor() {
+        isRunning = false
+        pollTask?.cancel()
+        pollTask = nil
+        let sid = sessionID
+        Task {
+            await appState.backend.redisMonitorStop(sessionId: sid)
+        }
+    }
+}
+
+// MARK: - 6. Redis Cluster 拓扑 / ACL / CONFIG 管理面板 (M4-05 & M4-06)
+
+struct RedisClusterAndAdminView: View {
+    @Bindable var appState: AppState
+
+    private enum AdminSubTab: String, CaseIterable, Identifiable {
+        case cluster = "Cluster 拓扑"
+        case acl = "ACL 权限"
+        case config = "CONFIG 参数"
+
+        var id: String { rawValue }
+    }
+
+    @State private var subTab: AdminSubTab = .cluster
+    @State private var clusterInfoText: String = ""
+    @State private var clusterNodesText: String = ""
+    @State private var aclWhoami: String = ""
+    @State private var aclRules: [String] = []
+    @State private var configPairs: [(key: String, value: String)] = []
+    @State private var configSearch: String = ""
+    @State private var editConfigKey: String = ""
+    @State private var editConfigValue: String = ""
+    @State private var isLoading: Bool = false
+    @State private var statusNotice: String? = nil
+
+    private var filteredConfigPairs: [(key: String, value: String)] {
+        let kw = configSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return configPairs }
+        return configPairs.filter {
+            $0.key.localizedCaseInsensitiveContains(kw) || $0.value.localizedCaseInsensitiveContains(kw)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("", selection: $subTab) {
+                    ForEach(AdminSubTab.allCases) { t in
+                        Text(t.rawValue).tag(t)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 280)
+
+                Button {
+                    Task { await reloadCurrentTab() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isLoading || appState.selectedProfileID == nil)
+
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                }
+                if let statusNotice {
+                    Text(statusNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(.bar)
+
+            Divider()
+
+            switch subTab {
+            case .cluster:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        GroupBox("CLUSTER INFO") {
+                            Text(clusterInfoText.isEmpty ? "（未开启集群模式或无权限执行 CLUSTER INFO）" : clusterInfoText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                        }
+                        GroupBox("CLUSTER NODES（节点与 Slot 分布）") {
+                            Text(clusterNodesText.isEmpty ? "（暂无节点拓扑数据）" : clusterNodesText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                        }
+                    }
+                    .padding(12)
+                }
+            case .acl:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("当前登录用户 (ACL WHOAMI)：")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(aclWhoami.isEmpty ? "—" : aclWhoami)
+                            .font(.caption.monospaced().weight(.semibold))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    if aclRules.isEmpty {
+                        ContentUnavailableView("暂无 ACL 列表", systemImage: "person.badge.key", description: Text("点击刷新获取 ACL LIST（需要 Redis 6+ 且具备 ACL 权限）。"))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(aclRules, id: \.self) { rule in
+                            Text(rule)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                        .listStyle(.inset(alternatesRowBackgrounds: true))
+                    }
+                }
+            case .config:
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        TextField("搜索配置项（如 maxmemory / save / timeout）…", text: $configSearch)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        if !editConfigKey.isEmpty {
+                            Text(editConfigKey)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(.blue)
+                            TextField("新值", text: $editConfigValue)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .frame(width: 160)
+                            Button("CONFIG SET") {
+                                Task { await applyConfigSet() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(appState.selectedProfile?.isReadOnly == true)
+                        }
+                    }
+                    .padding(10)
+                    .background(.bar.opacity(0.6))
+                    Divider()
+                    List(filteredConfigPairs, id: \.key) { pair in
+                        HStack {
+                            Text(pair.key)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .frame(width: 240, alignment: .leading)
+                                .textSelection(.enabled)
+                            Text(pair.value)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if appState.selectedProfile?.isReadOnly != true {
+                                Button("修改") {
+                                    editConfigKey = pair.key
+                                    editConfigValue = pair.value
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .listStyle(.inset(alternatesRowBackgrounds: true))
+                }
+            }
+        }
+        .task(id: subTab) {
+            await reloadCurrentTab()
+        }
+    }
+
+    private func reloadCurrentTab() async {
+        guard let connID = appState.selectedProfileID else { return }
+        let dbIdx = appState.currentRedisDBIndex
+        isLoading = true
+        statusNotice = nil
+        defer { isLoading = false }
+        switch subTab {
+        case .cluster:
+            clusterInfoText = (try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: dbIdx, command: "CLUSTER INFO")) ?? ""
+            clusterNodesText = (try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: dbIdx, command: "CLUSTER NODES")) ?? ""
+            statusNotice = clusterNodesText.isEmpty ? "当前实例可能为单机/哨兵模式" : "已加载集群节点拓扑"
+        case .acl:
+            aclWhoami = ((try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: dbIdx, command: "ACL WHOAMI")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let raw = try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: dbIdx, command: "ACL LIST") {
+                if let data = raw.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [String]
+                {
+                    aclRules = arr
+                } else {
+                    aclRules = raw.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                }
+            } else {
+                aclRules = []
+            }
+            statusNotice = "共 \(aclRules.count) 条 ACL 规则"
+        case .config:
+            if let raw = try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: dbIdx, command: "CONFIG GET *") {
+                var pairs: [(String, String)] = []
+                if let data = raw.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                {
+                    pairs = obj.map { ($0.key, "\($0.value)") }.sorted { $0.0 < $1.0 }
+                } else if let data = raw.data(using: .utf8),
+                          let arr = try? JSONSerialization.jsonObject(with: data) as? [Any]
+                {
+                    var i = 0
+                    while i + 1 < arr.count {
+                        pairs.append(("\(arr[i])", "\(arr[i + 1])"))
+                        i += 2
+                    }
+                    pairs.sort { $0.0 < $1.0 }
+                }
+                configPairs = pairs
+                statusNotice = "共 \(pairs.count) 项配置参数"
+            } else {
+                configPairs = []
+                statusNotice = "CONFIG GET 失败或无权限"
+            }
+        }
+    }
+
+    private func applyConfigSet() async {
+        guard let connID = appState.selectedProfileID, !editConfigKey.isEmpty else { return }
+        guard !appState.isReadOnlyConnection(connID) else { return }
+        do {
+            _ = try await appState.backend.executeRedisCommand(
+                connectionId: connID,
+                dbIndex: appState.currentRedisDBIndex,
+                command: "CONFIG SET \(escapeRedisArg(editConfigKey)) \(escapeRedisArg(editConfigValue))"
+            )
+            statusNotice = "已更新配置 \(editConfigKey)"
+            editConfigKey = ""
+            editConfigValue = ""
+            await reloadCurrentTab()
+        } catch {
+            statusNotice = "CONFIG SET 失败：\(appState.formatError(error))"
+        }
+    }
+}
+
+// MARK: - 7. Redis Stream 消费者组与 Pending 检视弹窗 (M4-04)
+
+struct RedisStreamGroupsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var appState: AppState
+    let key: String
+    let keyRawBase64: String?
+
+    @State private var groups: [RedisStreamGroupInfo] = []
+    @State private var selectedGroupName: String? = nil
+    @State private var consumers: [RedisStreamConsumerInfo] = []
+    @State private var pendingEntries: [RedisStreamPendingEntryInfo] = []
+    @State private var isLoading: Bool = false
+    @State private var errorText: String? = nil
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Stream 消费者组与 Pending — \(key)", systemImage: "person.3.sequence.fill")
+                    .font(.headline)
+                Spacer()
+                Button("刷新") { Task { await loadGroups() } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.small)
+            }
+            .padding(12)
+            .background(.bar)
+            Divider()
+
+            if let errorText {
+                Text(errorText).font(.caption).foregroundStyle(.red).padding(8)
+            }
+
+            HSplitView {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("消费者组 (XINFO GROUPS)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+                    if groups.isEmpty {
+                        ContentUnavailableView("暂无消费者组", systemImage: "tray")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(groups, selection: $selectedGroupName) { g in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(g.name).font(.callout.monospaced().weight(.semibold))
+                                HStack(spacing: 8) {
+                                    Text("消费者: \(g.consumers)")
+                                    Text("Pending: \(g.pending)").foregroundStyle(g.pending > 0 ? .orange : .secondary)
+                                    if let lag = g.lag {
+                                        Text("Lag: \(lag)")
+                                    }
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                Text("Last ID: \(g.lastDeliveredId)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .tag(g.name)
+                        }
+                        .listStyle(.inset)
+                    }
+                }
+                .frame(minWidth: 260)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let gName = selectedGroupName {
+                        Text("组「\(gName)」消费者 (\(consumers.count)) 与 Pending 消息 (\(pendingEntries.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                        GroupBox("消费者 (XINFO CONSUMERS)") {
+                            if consumers.isEmpty {
+                                Text("暂无消费者").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                ForEach(consumers) { c in
+                                    HStack {
+                                        Text(c.name).font(.caption.monospaced().weight(.medium))
+                                        Spacer()
+                                        Text("Pending: \(c.pending)").font(.caption2.monospacedDigit())
+                                        Text("Idle: \(c.idleMs) ms").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+
+                        Text("Pending 列表 (XPENDING)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                        List(pendingEntries) { p in
+                            HStack {
+                                Text(p.id).font(.caption.monospaced().weight(.semibold))
+                                Text(p.consumer).font(.caption.monospaced()).foregroundStyle(.blue)
+                                Spacer()
+                                Text("投递 \(p.deliveries) 次 · 空闲 \(p.idleMs) ms")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .listStyle(.inset)
+                    } else {
+                        ContentUnavailableView("请选择左侧消费者组", systemImage: "sidebar.left")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(minWidth: 360)
+            }
+        }
+        .frame(minWidth: 720, minHeight: 460)
+        .task { await loadGroups() }
+        .onChange(of: selectedGroupName) { _, newGroup in
+            if let g = newGroup {
+                Task { await loadGroupDetail(group: g) }
+            }
+        }
+    }
+
+    private func loadGroups() async {
+        guard let connID = appState.selectedProfileID else { return }
+        isLoading = true
+        errorText = nil
+        defer { isLoading = false }
+        do {
+            groups = try await appState.backend.redisGetStreamGroups(
+                connectionId: connID,
+                dbIndex: appState.currentRedisDBIndex,
+                key: key,
+                keyRawBase64: keyRawBase64
+            )
+            if selectedGroupName == nil, let first = groups.first?.name {
+                selectedGroupName = first
+                await loadGroupDetail(group: first)
+            }
+        } catch {
+            errorText = appState.formatError(error)
+        }
+    }
+
+    private func loadGroupDetail(group: String) async {
+        guard let connID = appState.selectedProfileID else { return }
+        let dbIdx = appState.currentRedisDBIndex
+        do {
+            consumers = try await appState.backend.redisGetStreamConsumers(
+                connectionId: connID,
+                dbIndex: dbIdx,
+                key: key,
+                keyRawBase64: keyRawBase64,
+                group: group
+            )
+            let pending = try await appState.backend.redisGetStreamPending(
+                connectionId: connID,
+                dbIndex: dbIdx,
+                key: key,
+                keyRawBase64: keyRawBase64,
+                group: group,
+                cursor: nil,
+                consumer: nil
+            )
+            pendingEntries = pending.entries
+        } catch {
+            errorText = appState.formatError(error)
+        }
+    }
+}
+
+// MARK: - 8. 集合单个元素解码预览弹窗 (M4-06)
+
+struct RedisElementDecoderRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let valueText: String
+    let rawBase64: String?
+}
+
+struct RedisElementDecoderSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: RedisElementDecoderRequest
+
+    @State private var decoder: RedisValueDecoder = .none
+
+    private var renderedText: String {
+        if decoder == .none {
+            if let data = request.valueText.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data),
+               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: pretty, encoding: .utf8)
+            {
+                return str
+            }
+            return request.valueText
+        }
+        let input: String = {
+            switch decoder {
+            case .gzip, .zlib, .deflate, .protobuf, .msgpack:
+                if let b64 = request.rawBase64, !b64.isEmpty { return b64 }
+                return request.valueText
+            default:
+                return request.valueText
+            }
+        }()
+        switch decoder.decode(input) {
+        case .success(let decoded): return decoded
+        case .failure(let err): return "解码失败：\(err.localizedDescription)"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Label("元素解码预览 — \(request.title)", systemImage: "wand.and.stars")
+                    .font(.headline)
+                Spacer()
+                Picker("解码器", selection: $decoder) {
+                    ForEach(RedisValueDecoder.allCases) { d in
+                        Text(d.rawValue).tag(d)
+                    }
+                }
+                .frame(width: 170)
+                .controlSize(.small)
+                Button("复制") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(renderedText, forType: .string)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.small)
+            }
+            .padding(12)
+            .background(.bar)
+            Divider()
+            ScrollView {
+                Text(renderedText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(minWidth: 560, minHeight: 380)
+    }
 }

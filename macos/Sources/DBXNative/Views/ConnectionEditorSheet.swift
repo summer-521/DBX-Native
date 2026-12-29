@@ -44,6 +44,36 @@ private struct PlainSecureField: NSViewRepresentable {
     }
 }
 
+/// 带显隐切换按钮的原生密码输入框
+private struct RevealablePasswordField: View {
+    var placeholder: String
+    @Binding var text: String
+    @State private var isRevealed: Bool = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isRevealed {
+                TextField("", text: $text, prompt: Text(placeholder))
+                    .textFieldStyle(.plain)
+                    .multilineTextAlignment(.trailing)
+                    .frame(minWidth: 150)
+            } else {
+                PlainSecureField(placeholder: placeholder, text: $text)
+                    .frame(minWidth: 150)
+            }
+            Button {
+                isRevealed.toggle()
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(isRevealed ? "隐藏密码" : "显示密码")
+        }
+    }
+}
+
 struct ConnectionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var appState: AppState
@@ -58,6 +88,11 @@ struct ConnectionEditorSheet: View {
     @State private var useTLS: Bool = false
     @State private var tlsMode: String = "require"
     @State private var tlsInsecure: Bool = false
+    @State private var pgDisableSSL: Bool = false
+    @State private var caCertPath: String = ""
+    @State private var clientCertPath: String = ""
+    @State private var clientKeyPath: String = ""
+    @State private var legacyTLS: Bool = false
     @State private var selectedGroupID: String = ""
     @State private var environment: ConnectionEnvironment = .none
     @State private var isReadOnly: Bool = false
@@ -69,7 +104,11 @@ struct ConnectionEditorSheet: View {
     @State private var redisMode: RedisConnectionMode = .standalone
     @State private var redisNodes: String = ""
     @State private var redisSentinelMaster: String = ""
+    @State private var redisSentinelUsername: String = ""
     @State private var redisSentinelPassword: String = ""
+    @State private var redisSentinelTLS: Bool = false
+    @State private var redisKeySeparator: String = ":"
+    @State private var redisDBAliasesText: String = ""
 
     // SSH 跳板机配置
     @State private var sshEnabled: Bool = false
@@ -79,7 +118,20 @@ struct ConnectionEditorSheet: View {
     @State private var sshPassword: String = ""
     @State private var sshPrivateKeyPath: String = ""
     @State private var sshPassphrase: String = ""
+    @State private var sshProxyJump: String = ""
     @State private var sshConfigHosts: [SSHConfigHost] = []
+
+    // HTTP 隧道配置
+    @State private var httpTunnelEnabled: Bool = false
+    @State private var httpTunnelMode: HTTPTunnelMode = .dbx
+    @State private var httpTunnelURL: String = ""
+    @State private var httpTunnelToken: String = ""
+
+    // 高级连接参数
+    @State private var connectTimeoutText: String = "10"
+    @State private var keepaliveText: String = "0"
+    @State private var initScript: String = ""
+    @State private var extraParams: String = ""
 
     @State private var testResult: String?
     @State private var testFailed: Bool = false
@@ -205,21 +257,6 @@ struct ConnectionEditorSheet: View {
                             .font(.caption)
                         }
                     } else {
-                        HStack {
-                            TextField("主机地址", text: $host)
-                                .focused($focusedField, equals: .host)
-                            TextField("端口", text: $portText)
-                                .frame(width: 90)
-                        }
-                        TextField("用户名", text: $username)
-                        LabeledContent("密码") {
-                            PlainSecureField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
-                                .frame(minWidth: 180)
-                        }
-                        TextField(
-                            engine == .redis ? "库编号（0-15）" : "默认数据库",
-                            text: $database
-                        )
                         if engine == .redis {
                             Picker("Redis 部署模式", selection: $redisMode) {
                                 ForEach(RedisConnectionMode.allCases) { mode in
@@ -235,13 +272,42 @@ struct ConnectionEditorSheet: View {
                             }
                             if redisMode == .sentinel {
                                 TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
+                                TextField("Sentinel 用户名", text: $redisSentinelUsername, prompt: Text("ACL 用户名，无则留空"))
                                 LabeledContent("Sentinel 密码") {
-                                    PlainSecureField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
-                                        .frame(minWidth: 180)
+                                    RevealablePasswordField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
                                 }
+                                Toggle("Sentinel 节点独立启用 TLS", isOn: $redisSentinelTLS)
+                            }
+                        }
+                        if engine != .redis || redisMode == .standalone {
+                            HStack {
+                                TextField("主机地址", text: $host)
+                                    .focused($focusedField, equals: .host)
+                                TextField("端口", text: $portText)
+                                    .frame(width: 90)
+                            }
+                        }
+                        TextField("用户名", text: $username)
+                        LabeledContent("密码") {
+                            RevealablePasswordField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
+                        }
+                        if engine != .redis || redisMode != .cluster {
+                            TextField(
+                                engine == .redis ? "库编号（0-15）" : "默认数据库",
+                                text: $database
+                            )
+                        }
+                        if engine == .redis {
+                            HStack(spacing: 10) {
+                                TextField("Key 树分隔符", text: $redisKeySeparator, prompt: Text(":"))
+                                    .frame(width: 140)
+                                TextField("库别名（如 0=缓存,1=会话）", text: $redisDBAliasesText, prompt: Text("0=Cache,1=Session"))
                             }
                         }
                         Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
+                        if !useTLS && engine == .postgresql {
+                            Toggle("强制禁用 SSL (sslmode=disable)", isOn: $pgDisableSSL)
+                        }
                         if useTLS {
                             if engine.isSQL {
                                 Picker("TLS 校验模式", selection: $tlsMode) {
@@ -252,6 +318,21 @@ struct ConnectionEditorSheet: View {
                             }
                             if engine == .redis {
                                 Toggle("跳过证书校验（允许自签名证书 #insecure）", isOn: $tlsInsecure)
+                            }
+                            HStack(spacing: 6) {
+                                TextField("自定义 CA 证书 (PEM)", text: $caCertPath, prompt: Text("可选，留空使用系统根证书"))
+                                Button("选择…") { pickCertFile(into: $caCertPath) }
+                            }
+                            HStack(spacing: 6) {
+                                TextField("客户端证书 (mTLS Cert)", text: $clientCertPath, prompt: Text("可选，双向认证客户端证书"))
+                                Button("选择…") { pickCertFile(into: $clientCertPath) }
+                            }
+                            HStack(spacing: 6) {
+                                TextField("客户端私钥 (mTLS Key)", text: $clientKeyPath, prompt: Text("可选，双向认证客户端私钥"))
+                                Button("选择…") { pickCertFile(into: $clientKeyPath) }
+                            }
+                            if engine == .postgresql {
+                                Toggle("兼容旧版 TLS 协议 (legacy_tls)", isOn: $legacyTLS)
                             }
                         }
                     }
@@ -279,6 +360,9 @@ struct ConnectionEditorSheet: View {
                 if !engine.isLocalFile {
                     Section("SSH 跳板机隧道") {
                     Toggle("启用 SSH 隧道", isOn: $sshEnabled)
+                        .onChange(of: sshEnabled) { _, on in
+                            if on { httpTunnelEnabled = false }
+                        }
                     if sshEnabled {
                         if !sshConfigHosts.isEmpty {
                             HStack {
@@ -312,8 +396,7 @@ struct ConnectionEditorSheet: View {
                         }
                         TextField("SSH 用户名", text: $sshUsername)
                         LabeledContent("SSH 密码") {
-                            PlainSecureField(placeholder: "可选（使用私钥或 SSH Agent 时留空）", text: $sshPassword)
-                                .frame(minWidth: 180)
+                            RevealablePasswordField(placeholder: "可选（使用私钥或 SSH Agent 时留空）", text: $sshPassword)
                         }
                         HStack {
                             TextField("私钥文件路径", text: $sshPrivateKeyPath, prompt: Text("例如：~/.ssh/id_ed25519"))
@@ -323,14 +406,45 @@ struct ConnectionEditorSheet: View {
                         }
                         if !sshPrivateKeyPath.isEmpty {
                             LabeledContent("私钥口令") {
-                                PlainSecureField(placeholder: "无口令或已加入 SSH Agent 可留空", text: $sshPassphrase)
-                                    .frame(minWidth: 180)
+                                RevealablePasswordField(placeholder: "无口令或已加入 SSH Agent 可留空", text: $sshPassphrase)
                             }
                         }
-                        Text("提示：未填写私钥口令或密码时，将自动尝试系统 SSH Agent（SSH_AUTH_SOCK）免密认证。")
+                        TextField("ProxyJump 多跳链", text: $sshProxyJump, prompt: Text("可选，例如：ops@jump1:22,jump2"))
+                        Text("提示：支持 ~/.ssh/config 自动解析多跳 ProxyJump、SSH Agent 免密与 PAM keyboard-interactive。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    }
+
+                    Section("HTTP 隧道") {
+                        Toggle("启用 HTTP 隧道", isOn: $httpTunnelEnabled)
+                            .onChange(of: httpTunnelEnabled) { _, on in
+                                if on { sshEnabled = false }
+                            }
+                        if httpTunnelEnabled {
+                            Picker("隧道协议", selection: $httpTunnelMode) {
+                                ForEach(HTTPTunnelMode.allCases) { m in
+                                    Text(m.displayName).tag(m)
+                                }
+                            }
+                            TextField("隧道端点 URL", text: $httpTunnelURL, prompt: Text("https://example.com/ntunnel_mysql.php"))
+                            if httpTunnelMode == .dbx {
+                                LabeledContent("访问令牌 Token") {
+                                    RevealablePasswordField(placeholder: "可选（存入钥匙串）", text: $httpTunnelToken)
+                                }
+                            }
+                        }
+                    }
+
+                    Section("高级连接选项") {
+                        HStack(spacing: 12) {
+                            TextField("连接超时 (秒)", text: $connectTimeoutText, prompt: Text("10"))
+                            TextField("保活心跳 (秒)", text: $keepaliveText, prompt: Text("0 表示默认"))
+                        }
+                        TextField("自定义 URL 参数", text: $extraParams, prompt: Text("例如：application_name=DBX&timezone=UTC"))
+                        if engine.isSQL {
+                            TextField("初始化 SQL (init_script)", text: $initScript, prompt: Text("可选，分号分隔，建连后自动执行"))
+                        }
                     }
                 }
             }
@@ -384,6 +498,11 @@ struct ConnectionEditorSheet: View {
 
                 Button("保存") {
                     let profile = buildProfile()
+                    if httpTunnelEnabled && !httpTunnelToken.isEmpty {
+                        _ = KeychainService.savePassword(httpTunnelToken, account: "\(profile.id)::http_tunnel_token")
+                    } else if !httpTunnelEnabled {
+                        _ = KeychainService.deletePassword(account: "\(profile.id)::http_tunnel_token")
+                    }
                     Task {
                         await appState.saveConnection(
                             profile,
@@ -402,7 +521,7 @@ struct ConnectionEditorSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 540, height: sshEnabled ? 680 : 580)
+        .frame(width: 560, height: (sshEnabled || httpTunnelEnabled || useTLS) ? 700 : 600)
         .onAppear {
             sshConfigHosts = SSHConfigParser.loadDefaultHosts()
             if let existing = appState.editingProfile {
@@ -414,8 +533,17 @@ struct ConnectionEditorSheet: View {
                 password = KeychainService.loadPassword(account: existing.id)
                 database = existing.database
                 useTLS = existing.useTLS
-                tlsMode = existing.tlsMode
+                pgDisableSSL = !existing.useTLS && existing.tlsMode == "disable"
+                tlsMode = existing.tlsMode == "disable" ? "require" : existing.tlsMode
                 tlsInsecure = existing.tlsInsecure
+                caCertPath = existing.caCertPath
+                clientCertPath = existing.clientCertPath
+                clientKeyPath = existing.clientKeyPath
+                legacyTLS = existing.legacyTLS
+                connectTimeoutText = String(existing.connectTimeoutSeconds > 0 ? existing.connectTimeoutSeconds : 10)
+                keepaliveText = String(max(0, existing.keepaliveSeconds))
+                initScript = existing.initScript
+                extraParams = existing.extraParams
                 visibleDatabases = existing.visibleDatabases
                 showSystemDatabases = existing.showSystemDatabases
                 selectedGroupID = existing.groupID ?? ""
@@ -424,15 +552,29 @@ struct ConnectionEditorSheet: View {
                 redisMode = existing.redisMode
                 redisNodes = existing.redisNodes
                 redisSentinelMaster = existing.redisSentinelMaster
+                redisSentinelUsername = existing.redisSentinelUsername
+                redisSentinelTLS = existing.redisSentinelTLS ?? existing.useTLS
                 redisSentinelPassword = KeychainService.loadPassword(account: "\(existing.id)::redis_sentinel")
+                redisKeySeparator = existing.redisKeySeparator.isEmpty ? ":" : existing.redisKeySeparator
+                redisDBAliasesText = existing.redisDBAliases
+                    .sorted(by: { (Int($0.key) ?? 0) < (Int($1.key) ?? 0) })
+                    .map { "\($0.key)=\($0.value)" }
+                    .joined(separator: ",")
                 if let ssh = existing.sshTunnel {
                     sshEnabled = ssh.enabled
                     sshHost = ssh.host
                     sshPortText = String(ssh.port)
                     sshUsername = ssh.username
                     sshPrivateKeyPath = ssh.privateKeyPath
+                    sshProxyJump = ssh.proxyJump
                     sshPassword = KeychainService.loadPassword(account: "\(existing.id)::ssh")
                     sshPassphrase = KeychainService.loadPassword(account: "\(existing.id)::ssh_passphrase")
+                }
+                if let ht = existing.httpTunnel {
+                    httpTunnelEnabled = ht.enabled
+                    httpTunnelMode = ht.mode
+                    httpTunnelURL = ht.url
+                    httpTunnelToken = KeychainService.loadPassword(account: "\(existing.id)::http_tunnel_token")
                 }
             } else {
                 selectedGroupID = appState.creatingConnectionGroupID ?? ""
@@ -503,6 +645,16 @@ struct ConnectionEditorSheet: View {
         }
     }
 
+    private func pickCertFile(into binding: Binding<String>) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.showsHiddenFiles = true
+        if panel.runModal() == .OK, let url = panel.url {
+            binding.wrappedValue = url.path
+        }
+    }
+
     private func pickSQLiteFile() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -558,7 +710,15 @@ struct ConnectionEditorSheet: View {
                 host: sshHost,
                 port: UInt16(sshPortText) ?? 22,
                 username: sshUsername,
-                privateKeyPath: sshPrivateKeyPath
+                privateKeyPath: sshPrivateKeyPath,
+                proxyJump: sshProxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            : nil
+        let http: HTTPTunnelProfile? = httpTunnelEnabled
+            ? HTTPTunnelProfile(
+                enabled: true,
+                mode: httpTunnelMode,
+                url: httpTunnelURL.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             : nil
         let profileID = appState.editingProfile?.id ?? UUID().uuidString
@@ -573,6 +733,7 @@ struct ConnectionEditorSheet: View {
             }
             return "\(engine.displayName) @ \(host)"
         }()
+        let effectiveTLSMode = (!useTLS && engine == .postgresql && pgDisableSSL) ? "disable" : tlsMode
         return ConnectionProfile(
             id: profileID,
             name: name.isEmpty ? defaultName : name,
@@ -583,17 +744,46 @@ struct ConnectionEditorSheet: View {
             database: trimmedDB,
             useTLS: engine.isLocalFile ? false : useTLS,
             sshTunnel: engine.isLocalFile ? nil : ssh,
+            httpTunnel: engine.isLocalFile ? nil : http,
             groupID: selectedGroupID.isEmpty ? nil : selectedGroupID,
             environment: environment,
             isReadOnly: isReadOnly,
             redisMode: engine == .redis ? redisMode : .standalone,
             redisNodes: engine == .redis ? redisNodes : "",
             redisSentinelMaster: engine == .redis ? redisSentinelMaster : "",
-            tlsMode: tlsMode,
+            redisSentinelUsername: engine == .redis ? redisSentinelUsername : "",
+            redisSentinelTLS: (engine == .redis && redisMode == .sentinel) ? redisSentinelTLS : nil,
+            redisKeySeparator: engine == .redis ? (redisKeySeparator.isEmpty ? ":" : redisKeySeparator) : ":",
+            redisDBAliases: engine == .redis ? Self.parseRedisDBAliases(redisDBAliasesText) : [:],
+            tlsMode: effectiveTLSMode,
             tlsInsecure: tlsInsecure,
+            caCertPath: caCertPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientCertPath: clientCertPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            clientKeyPath: clientKeyPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            legacyTLS: legacyTLS,
+            connectTimeoutSeconds: max(3, Int(connectTimeoutText.trimmingCharacters(in: .whitespaces)) ?? 10),
+            keepaliveSeconds: max(0, Int(keepaliveText.trimmingCharacters(in: .whitespaces)) ?? 0),
+            initScript: initScript,
+            extraParams: extraParams.trimmingCharacters(in: .whitespacesAndNewlines),
             visibleDatabases: visibleDatabases,
             showSystemDatabases: showSystemDatabases
         )
+    }
+
+    private static func parseRedisDBAliases(_ raw: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for part in raw.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" }) {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            if pair.count == 2 {
+                let k = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "db", with: "", options: [.caseInsensitive, .anchored])
+                let v = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !k.isEmpty && !v.isEmpty {
+                    result[k] = v
+                }
+            }
+        }
+        return result
     }
 
     private func parseConnectionURI() {
@@ -688,7 +878,7 @@ struct ConnectionEditorSheet: View {
                         tlsMode = "verify-ca"
                     case "prefer":
                         useTLS = true
-                        tlsMode = "prefer"
+                        tlsMode = "require"
                     default:
                         useTLS = true
                         tlsMode = "require"

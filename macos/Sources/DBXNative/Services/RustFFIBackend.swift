@@ -177,6 +177,21 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         )
     }
 
+    func listSSHKnownHosts() throws -> [SSHKnownHostEntry] {
+        try engine.listSshKnownHosts().map {
+            SSHKnownHostEntry(
+                lineNumber: $0.lineNumber,
+                hostPattern: $0.hostPattern,
+                keyType: $0.keyType,
+                fingerprint: $0.fingerprint
+            )
+        }
+    }
+
+    func removeSSHKnownHost(lineNumber: UInt32) throws {
+        try engine.removeSshKnownHost(lineNumber: lineNumber)
+    }
+
     func executeSQLTransaction(connectionId: String, statements: [String], database: String?, schema: String?) async throws -> UInt64 {
         try await engine.executeSqlTransaction(
             connectionId: connectionId,
@@ -244,6 +259,69 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         DBXFFI.checkSqlRisk(engine: toNativeEngineKind(engine), sql: sql)
     }
 
+    func analyzeSQLDiagnostics(engine: DatabaseEngine, sql: String) -> [SQLDiagnostic] {
+        DBXFFI.analyzeSqlDiagnostics(engine: toNativeEngineKind(engine), sql: sql).map {
+            SQLDiagnostic(
+                message: $0.message,
+                severity: $0.severity,
+                startLine: Int($0.startLine),
+                startColumn: Int($0.startColumn),
+                endLine: Int($0.endLine),
+                endColumn: Int($0.endColumn)
+            )
+        }
+    }
+
+    func parseSQLErrorLocation(message: String, sql: String) -> SQLErrorLocation {
+        let loc = DBXFFI.parseSqlErrorLocation(message: message, sql: sql)
+        return SQLErrorLocation(
+            cleanMessage: loc.cleanMessage,
+            line: loc.line.map(Int.init),
+            column: loc.column.map(Int.init),
+            offset: loc.offset.map(Int.init)
+        )
+    }
+
+    func buildDMLPreviewSQL(engine: DatabaseEngine, sql: String, columns: [String]?) throws -> DMLPreviewResult {
+        let res = try DBXFFI.buildDmlPreviewSql(engine: toNativeEngineKind(engine), sql: sql, columns: columns)
+        return DMLPreviewResult(
+            previewSQL: res.previewSql,
+            operation: res.operation,
+            hasNewValueColumns: res.hasNewValueColumns,
+            targetTable: res.targetTable,
+            targetSchema: res.targetSchema
+        )
+    }
+
+    func analyzeQueryEditability(sql: String) -> QueryEditabilityInfo {
+        let info = DBXFFI.analyzeQueryEditability(sql: sql)
+        return QueryEditabilityInfo(
+            editable: info.editable,
+            tableName: info.tableName,
+            schema: info.schema,
+            database: info.database,
+            selectStar: info.selectStar,
+            editableResultColumns: info.editableResultColumns,
+            reason: info.reason
+        )
+    }
+
+    func findSQLStatementAtCursor(engine: DatabaseEngine, sql: String, utf16Offset: Int) -> String {
+        DBXFFI.findSqlStatementAtCursor(
+            engine: toNativeEngineKind(engine),
+            sql: sql,
+            utf16Offset: UInt32(max(0, utf16Offset))
+        )
+    }
+
+    func decodeSQLFileBytes(bytes: Data, encoding: String) throws -> String {
+        try DBXFFI.decodeSqlFileBytes(bytes: bytes, encoding: encoding)
+    }
+
+    func isReadOnlySQL(engine: DatabaseEngine, sql: String) -> Bool {
+        DBXFFI.isReadOnlySql(engine: toNativeEngineKind(engine), sql: sql)
+    }
+
     func scanRedisKeys(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, count: UInt32) async throws -> RedisScanPage {
         let page = try await engine.redisScanKeys(
             connectionId: connectionId,
@@ -280,13 +358,22 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             ttl: detail.ttl,
             valueText: detail.valueText,
             entries: detail.entries.map {
-                RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index)
+                RedisEntryItem(
+                    field: $0.field,
+                    value: $0.value,
+                    score: $0.score,
+                    index: $0.index,
+                    fieldTTL: $0.fieldTtl,
+                    valueRawBase64: $0.valueRawBase64
+                )
             },
             isBinary: detail.isBinary,
             rawBase64: detail.rawBase64,
             truncated: detail.truncated,
             totalBytes: detail.totalBytes,
-            totalCount: detail.totalCount
+            totalCount: detail.totalCount,
+            nextCursor: detail.nextCursor,
+            streamNextCursor: detail.streamNextCursor
         )
     }
 
@@ -395,6 +482,152 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         await engine.redisPubsubUnsubscribe(sessionId: sessionId)
     }
 
+    func redisJsonSet(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?) async throws {
+        try await engine.redisJsonSet(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, value: value, ttl: ttl)
+    }
+
+    func redisListPushWithSide(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, value: String, ttl: Int64?, pushLeft: Bool) async throws {
+        try await engine.redisListPushWithSide(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, value: value, ttl: ttl, pushLeft: pushLeft)
+    }
+
+    func redisHashFieldUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, oldField: String, newField: String, value: String) async throws {
+        try await engine.redisHashFieldUpdate(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, oldField: oldField, newField: newField, value: value)
+    }
+
+    func redisSetHashFieldTTL(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, field: String, ttl: Int64) async throws {
+        try await engine.redisSetHashFieldTtl(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, field: field, ttl: ttl)
+    }
+
+    func redisZSetUpdate(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, originalMember: String, expectedScore: String, member: String, score: String) async throws {
+        try await engine.redisZsetUpdate(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, originalMember: originalMember, expectedScore: expectedScore, member: member, score: score)
+    }
+
+    func redisStreamAddFields(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryId: String, fieldsJson: String, ttl: Int64?) async throws {
+        try await engine.redisStreamAddFields(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, entryId: entryId, fieldsJson: fieldsJson, ttl: ttl)
+    }
+
+    func redisStreamDel(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, entryIds: [String]) async throws -> UInt64 {
+        try await engine.redisStreamDel(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, entryIds: entryIds)
+    }
+
+    func redisStreamTrim(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, maxLen: UInt64, approximate: Bool) async throws -> UInt64 {
+        try await engine.redisStreamTrim(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, maxLen: maxLen, approximate: approximate)
+    }
+
+    func redisGetStreamPage(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, cursor: String?, newestFirst: Bool) async throws -> RedisStreamPage {
+        let page = try await engine.redisGetStreamPage(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, cursor: cursor, newestFirst: newestFirst)
+        return RedisStreamPage(
+            entries: page.entries.map {
+                RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index, fieldTTL: $0.fieldTtl, valueRawBase64: $0.valueRawBase64)
+            },
+            nextCursor: page.nextCursor
+        )
+    }
+
+    func redisGetStreamGroups(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> [RedisStreamGroupInfo] {
+        let raw = try await engine.redisGetStreamGroups(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64)
+        return raw.map {
+            RedisStreamGroupInfo(name: $0.name, consumers: $0.consumers, pending: $0.pending, lastDeliveredId: $0.lastDeliveredId, entriesRead: $0.entriesRead, lag: $0.lag)
+        }
+    }
+
+    func redisGetStreamConsumers(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String) async throws -> [RedisStreamConsumerInfo] {
+        let raw = try await engine.redisGetStreamConsumers(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, group: group)
+        return raw.map {
+            RedisStreamConsumerInfo(name: $0.name, pending: $0.pending, idleMs: $0.idleMs, inactiveMs: $0.inactiveMs)
+        }
+    }
+
+    func redisGetStreamPending(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, group: String, cursor: String?, consumer: String?) async throws -> RedisStreamPendingPageInfo {
+        let page = try await engine.redisGetStreamPending(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64, group: group, cursor: cursor, consumer: consumer)
+        return RedisStreamPendingPageInfo(
+            entries: page.entries.map {
+                RedisStreamPendingEntryInfo(id: $0.id, consumer: $0.consumer, idleMs: $0.idleMs, deliveries: $0.deliveries)
+            },
+            nextCursor: page.nextCursor
+        )
+    }
+
+    func redisLoadMoreCollection(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?, keyType: String, cursor: UInt64, count: UInt32, filterQuery: String?, sortDirection: String?) async throws -> RedisCollectionPage {
+        let page = try await engine.redisLoadMoreCollection(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            key: key,
+            keyRawBase64: keyRawBase64,
+            keyType: keyType,
+            cursor: cursor,
+            count: count,
+            filterQuery: filterQuery,
+            sortDirection: sortDirection
+        )
+        return RedisCollectionPage(
+            entries: page.entries.map {
+                RedisEntryItem(field: $0.field, value: $0.value, score: $0.score, index: $0.index, fieldTTL: $0.fieldTtl, valueRawBase64: $0.valueRawBase64)
+            },
+            nextCursor: page.nextCursor
+        )
+    }
+
+    func redisGetRawValue(connectionId: String, dbIndex: UInt32, key: String, keyRawBase64: String?) async throws -> RedisRawValueResult {
+        let raw = try await engine.redisGetRawValue(connectionId: connectionId, dbIndex: dbIndex, key: key, keyRawBase64: keyRawBase64)
+        return RedisRawValueResult(rawBase64: raw.rawBase64, isBinary: raw.isBinary, textLossy: raw.textLossy, byteLen: raw.byteLen)
+    }
+
+    func redisDeleteKeys(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> UInt64 {
+        try await engine.redisDeleteKeys(connectionId: connectionId, dbIndex: dbIndex, keysRawBase64: keysRawBase64)
+    }
+
+    func redisDeleteKeysByPattern(connectionId: String, dbIndex: UInt32, pattern: String) async throws -> UInt64 {
+        try await engine.redisDeleteKeysByPattern(connectionId: connectionId, dbIndex: dbIndex, pattern: pattern)
+    }
+
+    func redisSetKeysExpiry(connectionId: String, dbIndex: UInt32, keysRawBase64: [String], mode: String, value: Int64) async throws -> RedisKeysExpiryResult {
+        let res = try await engine.redisSetKeysExpiry(connectionId: connectionId, dbIndex: dbIndex, keysRawBase64: keysRawBase64, mode: mode, value: value)
+        return RedisKeysExpiryResult(applied: res.applied, missingKeys: res.missingKeys)
+    }
+
+    func redisScanValuesPage(connectionId: String, dbIndex: UInt32, cursor: UInt64, pattern: String, valueQuery: String, includeKeyMatches: Bool, count: UInt32) async throws -> RedisScanPage {
+        let page = try await engine.redisScanValuesPage(
+            connectionId: connectionId,
+            dbIndex: dbIndex,
+            cursor: cursor,
+            pattern: pattern,
+            valueQuery: valueQuery,
+            includeKeyMatches: includeKeyMatches,
+            count: count
+        )
+        return RedisScanPage(
+            nextCursor: page.nextCursor,
+            keys: page.keys.map {
+                RedisKeyItem(key: $0.key, keyRawBase64: $0.keyRawBase64, keyType: $0.keyType, ttl: $0.ttl)
+            }
+        )
+    }
+
+    func redisMemoryUsageBatch(connectionId: String, dbIndex: UInt32, keysRawBase64: [String]) async throws -> [String: UInt64?] {
+        let raw = try await engine.redisMemoryUsageBatch(connectionId: connectionId, dbIndex: dbIndex, keysRawBase64: keysRawBase64)
+        var dict: [String: UInt64?] = [:]
+        for item in raw {
+            dict[item.keyRawBase64] = item.bytes
+        }
+        return dict
+    }
+
+    func redisMonitorStart(connectionId: String, sessionId: String) async throws {
+        try await engine.redisMonitorStart(connectionId: connectionId, sessionId: sessionId)
+    }
+
+    func redisMonitorPoll(sessionId: String) async -> [RedisMonitorMessage] {
+        let raw = await engine.redisMonitorPoll(sessionId: sessionId)
+        return raw.map {
+            RedisMonitorMessage(rawLine: $0.rawLine, timestampMs: $0.timestampMs)
+        }
+    }
+
+    func redisMonitorStop(sessionId: String) async {
+        await engine.redisMonitorStop(sessionId: sessionId)
+    }
+
     private func toNativeEngineKind(_ engine: DatabaseEngine) -> NativeEngineKind {
         switch engine {
         case .mysql: .mySql
@@ -422,16 +655,30 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
     ) -> NativeConnectionConfig {
         let nativeSSH: NativeSshTunnelConfig?
         if let ssh = profile.sshTunnel, ssh.enabled, !ssh.host.trimmingCharacters(in: .whitespaces).isEmpty {
+            let trimmedJump = ssh.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
             nativeSSH = NativeSshTunnelConfig(
                 host: ssh.host,
                 port: ssh.port,
                 username: ssh.username,
                 password: sshPassword?.isEmpty == false ? sshPassword : nil,
                 privateKeyPath: ssh.privateKeyPath.isEmpty ? nil : ssh.privateKeyPath,
-                passphrase: sshPassphrase?.isEmpty == false ? sshPassphrase : nil
+                passphrase: sshPassphrase?.isEmpty == false ? sshPassphrase : nil,
+                proxyJump: trimmedJump.isEmpty ? nil : trimmedJump
             )
         } else {
             nativeSSH = nil
+        }
+
+        let nativeHTTP: NativeHttpTunnelConfig?
+        if let ht = profile.httpTunnel, ht.enabled, !ht.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let token = KeychainService.loadPassword(account: "\(profile.id)::http_tunnel_token")
+            nativeHTTP = NativeHttpTunnelConfig(
+                mode: ht.mode.rawValue,
+                url: ht.url.trimmingCharacters(in: .whitespacesAndNewlines),
+                token: token.isEmpty ? nil : token
+            )
+        } else {
+            nativeHTTP = nil
         }
 
         let sentinelPassword: String
@@ -440,6 +687,13 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         } else {
             sentinelPassword = ""
         }
+
+        let trimmedCA = profile.caCertPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCert = profile.clientCertPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = profile.clientKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInit = profile.initScript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExtra = profile.extraParams.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSentinelUser = profile.redisSentinelUsername.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return NativeConnectionConfig(
             id: profile.id,
@@ -452,12 +706,24 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
             database: profile.database.isEmpty ? nil : profile.database,
             useTls: profile.useTLS,
             sshTunnel: nativeSSH,
+            httpTunnel: nativeHTTP,
             redisMode: profile.engine == .redis ? toNativeRedisMode(profile.redisMode) : nil,
             redisNodes: profile.redisNodes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisNodes,
             redisSentinelMaster: profile.redisSentinelMaster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : profile.redisSentinelMaster,
+            redisSentinelUsername: trimmedSentinelUser.isEmpty ? nil : trimmedSentinelUser,
             redisSentinelPassword: sentinelPassword.isEmpty ? nil : sentinelPassword,
-            tlsMode: profile.useTLS ? profile.tlsMode : nil,
-            tlsInsecure: profile.useTLS ? profile.tlsInsecure : nil
+            redisSentinelTls: profile.redisSentinelTLS,
+            tlsMode: (profile.useTLS || profile.tlsMode == "disable") ? profile.tlsMode : nil,
+            tlsInsecure: profile.useTLS ? profile.tlsInsecure : nil,
+            caCertPath: trimmedCA.isEmpty ? nil : trimmedCA,
+            clientCertPath: trimmedCert.isEmpty ? nil : trimmedCert,
+            clientKeyPath: trimmedKey.isEmpty ? nil : trimmedKey,
+            legacyTls: profile.legacyTLS ? true : nil,
+            connectTimeoutSecs: profile.connectTimeoutSeconds > 0 ? UInt64(profile.connectTimeoutSeconds) : nil,
+            queryTimeoutSecs: nil,
+            keepaliveSecs: profile.keepaliveSeconds > 0 ? UInt64(profile.keepaliveSeconds) : nil,
+            initScript: trimmedInit.isEmpty ? nil : trimmedInit,
+            extraParams: trimmedExtra.isEmpty ? nil : trimmedExtra
         )
     }
 }

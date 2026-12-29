@@ -451,6 +451,27 @@ struct SidebarPanelView: View {
                 Button("克隆连接") {
                     appState.cloneConnection(profile)
                 }
+                Button("复制连接串 URI") {
+                    let uri: String = {
+                        switch profile.engine {
+                        case .sqlite:
+                            return "sqlite://\(profile.database)"
+                        case .redis:
+                            let scheme = profile.useTLS ? "rediss" : "redis"
+                            let userPart = profile.username.isEmpty ? "" : "\(profile.username)@"
+                            return "\(scheme)://\(userPart)\(profile.host):\(profile.port)/\(profile.database.isEmpty ? "0" : profile.database)"
+                        case .postgresql:
+                            let db = profile.database.isEmpty ? "postgres" : profile.database
+                            return "postgres://\(profile.username)@\(profile.host):\(profile.port)/\(db)"
+                        case .mysql, .mariadb:
+                            let dbPart = profile.database.isEmpty ? "" : "/\(profile.database)"
+                            return "mysql://\(profile.username)@\(profile.host):\(profile.port)\(dbPart)"
+                        }
+                    }()
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(uri, forType: .string)
+                    appState.statusMessage = "已复制连接串 URI（已脱敏密码）"
+                }
                 if !profile.engine.isLocalFile {
                     Button("活动进程监控…") {
                         appState.processMonitorConnection = profile
@@ -479,7 +500,7 @@ struct SidebarPanelView: View {
                 }
                 if isConnected {
                     Button("断开连接") {
-                        Task { await appState.disconnect(profile: profile) }
+                        appState.requestDisconnect(profile: profile)
                     }
                 }
                 Divider()
@@ -578,7 +599,7 @@ struct SidebarPanelView: View {
                     let targetSchema: String? = profile.engine == .postgresql ? (appState.selectedSchema ?? "public") : nil
                     if isOpened {
                         Button("关闭数据库") {
-                            appState.closeDatabase(connectionID: profile.id, database: db.name)
+                            appState.requestCloseDatabase(connectionID: profile.id, database: db.name)
                         }
                     } else {
                         Button("打开数据库") {
@@ -791,6 +812,20 @@ struct SidebarPanelView: View {
                 Button("新建表") {
                     appState.openNewTableDesigner(connection: profile, database: db.name, schema: schema)
                 }
+                Menu("新建对象模板") {
+                    Button("新建视图 (CREATE VIEW)") {
+                        appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .view)
+                    }
+                    Button("新建函数 (CREATE FUNCTION)") {
+                        appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .function)
+                    }
+                    Button("新建触发器 (CREATE TRIGGER)") {
+                        appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .trigger)
+                    }
+                    Button("新建序列 (CREATE SEQUENCE)") {
+                        appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .sequence)
+                    }
+                }
                 Button("新建 SQL 查询") {
                     appState.openNewQuery(connectionID: profile.id, database: db.name, schema: schema)
                 }
@@ -838,6 +873,15 @@ struct SidebarPanelView: View {
                 Divider()
                 Button("刷新 Schema 对象") {
                     Task { await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: schema, forceRefresh: true) }
+                }
+                if schema != "public" {
+                    Divider()
+                    Button("删除 Schema (DROP)", role: .destructive) {
+                        appState.requestDropPGSchema(connectionID: profile.id, database: db.name, schemaName: schema, cascade: false)
+                    }
+                    Button("级联删除 Schema (CASCADE)", role: .destructive) {
+                        appState.requestDropPGSchema(connectionID: profile.id, database: db.name, schemaName: schema, cascade: true)
+                    }
                 }
             }
 
@@ -1000,44 +1044,46 @@ struct SidebarPanelView: View {
             }
         }
 
-        objectCategoryNode(
-            key: "\(scopePrefix)::procedures",
-            depth: depth,
-            connectionID: profile.id,
-            database: db.name,
-            schema: schema,
-            filter: .kind(.procedure),
-            title: "存储过程",
-            count: procItems.count,
-            systemImage: "scroll",
-            color: .blue
-        ) {
-            if procItems.isEmpty {
-                emptyCategoryLeaf("暂无存储过程", depth: depth + 1)
-            } else {
-                ForEach(procItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+        if profile.engine != .sqlite {
+            objectCategoryNode(
+                key: "\(scopePrefix)::procedures",
+                depth: depth,
+                connectionID: profile.id,
+                database: db.name,
+                schema: schema,
+                filter: .kind(.procedure),
+                title: "存储过程",
+                count: procItems.count,
+                systemImage: "scroll",
+                color: .blue
+            ) {
+                if procItems.isEmpty {
+                    emptyCategoryLeaf("暂无存储过程", depth: depth + 1)
+                } else {
+                    ForEach(procItems) { item in
+                        objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+                    }
                 }
             }
-        }
 
-        objectCategoryNode(
-            key: "\(scopePrefix)::functions",
-            depth: depth,
-            connectionID: profile.id,
-            database: db.name,
-            schema: schema,
-            filter: .kind(.function),
-            title: "函数",
-            count: funcItems.count,
-            systemImage: "curlybraces",
-            color: .orange
-        ) {
-            if funcItems.isEmpty {
-                emptyCategoryLeaf("暂无函数", depth: depth + 1)
-            } else {
-                ForEach(funcItems) { item in
-                    objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+            objectCategoryNode(
+                key: "\(scopePrefix)::functions",
+                depth: depth,
+                connectionID: profile.id,
+                database: db.name,
+                schema: schema,
+                filter: .kind(.function),
+                title: "函数",
+                count: funcItems.count,
+                systemImage: "curlybraces",
+                color: .orange
+            ) {
+                if funcItems.isEmpty {
+                    emptyCategoryLeaf("暂无函数", depth: depth + 1)
+                } else {
+                    ForEach(funcItems) { item in
+                        objectLeafNode(profile: profile, db: db, schema: schema, item: item, depth: depth + 1)
+                    }
                 }
             }
         }
@@ -1373,6 +1419,23 @@ struct SidebarPanelView: View {
                         oldName: item.name
                     )
                 }
+                Button("复制表名") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(item.name, forType: .string)
+                    appState.statusMessage = "已复制表名 \(item.name)"
+                }
+                Button("复制 SELECT 查询语句") {
+                    let qualified = SQLBuilder.qualifiedTableTarget(
+                        engine: profile.engine,
+                        database: db.name,
+                        schema: schema,
+                        tableName: item.name
+                    )
+                    let selectSQL = "SELECT * FROM \(qualified) LIMIT 100;"
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(selectSQL, forType: .string)
+                    appState.statusMessage = "已复制 SELECT 查询语句"
+                }
                 Menu("复制表") {
                     Button("仅结构") {
                         Task { await appState.duplicateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name, includeData: false) }
@@ -1394,8 +1457,10 @@ struct SidebarPanelView: View {
                     appState.mockDataTarget = MockDataTarget(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
                 Button("导入向导 (CSV / Excel / JSON / TXT)…") {
+                    guard !appState.blockIfSQLReadOnly(profile.id, action: "导入数据") else { return }
                     appState.importTarget = ImportTarget(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
+                .disabled(profile.isReadOnly)
                 Menu("导出向导") {
                     Button("导出为 CSV…") {
                         Task { await appState.exportTableData(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name, format: .csv) }
@@ -1422,8 +1487,10 @@ struct SidebarPanelView: View {
                 Button("清空表 (DELETE)", role: .destructive) {
                     appState.requestClearTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
-                Button("截断表 (TRUNCATE)", role: .destructive) {
-                    appState.requestTruncateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
+                if profile.engine != .sqlite {
+                    Button("截断表 (TRUNCATE)", role: .destructive) {
+                        appState.requestTruncateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
+                    }
                 }
                 Button("删除表 (DROP)", role: .destructive) {
                     appState.requestDropTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)

@@ -7,6 +7,8 @@ struct InsertRowSheet: View {
 
     @State private var fieldValues: [String: String] = [:]
     @State private var nullColumns: Set<String> = []
+    @State private var expressionColumns: Set<String> = []
+    @State private var explicitEmptyColumns: Set<String> = []
 
     private var canPrefillFromSelectedRow: Bool {
         guard let result = appState.queryResult,
@@ -27,7 +29,8 @@ struct InsertRowSheet: View {
         )
         var nextValues: [String: String] = [:]
         var nextNulls: Set<String> = []
-        for (colIdx, colName) in result.columns.enumerated() where colName != "__dbx_ctid" {
+        var nextEmpty: Set<String> = []
+        for (colIdx, colName) in result.columns.enumerated() where colName != "__dbx_ctid" && colName != "__dbx_rowid" {
             if metaByName[colName]?.isAutoIncrement == true {
                 continue
             }
@@ -40,12 +43,15 @@ struct InsertRowSheet: View {
             }
             if let value {
                 nextValues[colName] = value
+                if value.isEmpty { nextEmpty.insert(colName) }
             } else if metaByName[colName]?.isNullable == true {
                 nextNulls.insert(colName)
             }
         }
         fieldValues = nextValues
         nullColumns = nextNulls
+        expressionColumns = []
+        explicitEmptyColumns = nextEmpty
     }
 
     var body: some View {
@@ -74,7 +80,9 @@ struct InsertRowSheet: View {
                 Form {
                     ForEach(appState.columns) { col in
                         let isMarkedNull = nullColumns.contains(col.name)
-                        HStack {
+                        let isExpr = expressionColumns.contains(col.name)
+                        let isExplicitEmpty = explicitEmptyColumns.contains(col.name)
+                        HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
                                     if col.isPrimaryKey {
@@ -89,15 +97,18 @@ struct InsertRowSheet: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            .frame(width: 170, alignment: .leading)
+                            .frame(width: 165, alignment: .leading)
 
                             TextField(
-                                isMarkedNull ? "NULL" : (col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空将使用默认值" : "请输入")),
+                                isMarkedNull ? "NULL" : (isExpr ? "SQL 表达式，如 NOW() / DEFAULT" : (isExplicitEmpty ? "显式空字符串 \"\"" : (col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空将使用默认值" : "请输入")))),
                                 text: Binding(
                                     get: { isMarkedNull ? "" : (fieldValues[col.name] ?? "") },
                                     set: { newVal in
                                         nullColumns.remove(col.name)
                                         fieldValues[col.name] = newVal
+                                        if !newVal.isEmpty {
+                                            explicitEmptyColumns.remove(col.name)
+                                        }
                                     }
                                 )
                             )
@@ -105,12 +116,49 @@ struct InsertRowSheet: View {
                             .font(.callout.monospaced())
                             .disabled(isMarkedNull)
 
+                            Toggle("SQL", isOn: Binding(
+                                get: { isExpr },
+                                set: { on in
+                                    if on {
+                                        expressionColumns.insert(col.name)
+                                        nullColumns.remove(col.name)
+                                        explicitEmptyColumns.remove(col.name)
+                                    } else {
+                                        expressionColumns.remove(col.name)
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.button)
+                            .controlSize(.small)
+                            .font(.caption2.monospaced())
+                            .help("作为原始 SQL 表达式插入（如 NOW()、UUID()、DEFAULT）")
+
+                            Toggle("\"\"", isOn: Binding(
+                                get: { isExplicitEmpty },
+                                set: { on in
+                                    if on {
+                                        explicitEmptyColumns.insert(col.name)
+                                        nullColumns.remove(col.name)
+                                        expressionColumns.remove(col.name)
+                                        fieldValues[col.name] = ""
+                                    } else {
+                                        explicitEmptyColumns.remove(col.name)
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.button)
+                            .controlSize(.small)
+                            .font(.caption2.monospaced())
+                            .help("显式插入空字符串 ''（而非跳过使用默认值）")
+
                             if col.isNullable {
                                 Toggle("NULL", isOn: Binding(
                                     get: { isMarkedNull },
                                     set: { on in
                                         if on {
                                             nullColumns.insert(col.name)
+                                            expressionColumns.remove(col.name)
+                                            explicitEmptyColumns.remove(col.name)
                                             fieldValues.removeValue(forKey: col.name)
                                         } else {
                                             nullColumns.remove(col.name)
@@ -119,7 +167,7 @@ struct InsertRowSheet: View {
                                 ))
                                 .toggleStyle(.button)
                                 .controlSize(.small)
-                                .font(.caption.monospaced())
+                                .font(.caption2.monospaced())
                                 .help("显式插入 SQL NULL")
                             }
                         }
@@ -131,7 +179,7 @@ struct InsertRowSheet: View {
             Divider()
 
             HStack {
-                Text("留空跳过（用默认值）；勾选 NULL 显式插入 NULL")
+                Text("留空使用默认值；支持切换 SQL 表达式、显式空串 \"\" 与 NULL")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -139,8 +187,15 @@ struct InsertRowSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("插入数据") {
                     Task {
-                        await appState.insertRow(values: fieldValues, nullColumns: nullColumns)
-                        dismiss()
+                        await appState.insertRow(
+                            values: fieldValues,
+                            nullColumns: nullColumns,
+                            expressionColumns: expressionColumns,
+                            explicitEmptyColumns: explicitEmptyColumns
+                        )
+                        if appState.errorMessage == nil {
+                            dismiss()
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)

@@ -123,6 +123,7 @@ struct ERDiagramSheet: View {
     @State private var draftToTable: String = ""
     @State private var draftToColumn: String = ""
     @State private var zoomScale: CGFloat = 1.0
+    @State private var pinchBaseZoom: CGFloat? = nil
     @State private var canvasOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
     @State private var draggingNodeName: String? = nil
@@ -691,7 +692,14 @@ struct ERDiagramSheet: View {
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in
-                        zoomScale = min(2.0, max(0.35, value))
+                        let base = pinchBaseZoom ?? zoomScale
+                        if pinchBaseZoom == nil {
+                            pinchBaseZoom = base
+                        }
+                        zoomScale = min(2.0, max(0.35, base * value))
+                    }
+                    .onEnded { _ in
+                        pinchBaseZoom = nil
                     }
             )
         }
@@ -983,6 +991,24 @@ struct ERDiagramSheet: View {
 
                                 if edge.kind == .manualLogical || edge.kind == .inferredLogical {
                                     Button {
+                                        let ddl = generatePhysicalForeignKeyDDL(for: edge)
+                                        appState.openSQLInNewTab(
+                                            title: "外键 DDL: \(edge.fromTable)",
+                                            sql: ddl,
+                                            connectionID: target.connection.id,
+                                            database: target.database,
+                                            schema: target.schema
+                                        )
+                                        dismiss()
+                                    } label: {
+                                        Image(systemName: "link.badge.plus")
+                                            .font(.caption)
+                                            .foregroundStyle(.blue)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("转为物理外键 DDL 并在 SQL 编辑器中打开")
+
+                                    Button {
                                         beginEditingRelation(edge)
                                     } label: {
                                         Image(systemName: "pencil")
@@ -1119,7 +1145,9 @@ struct ERDiagramSheet: View {
 
     private func openDesigner(for tableName: String) {
         guard let profile = connectionProfile else { return }
-        dismiss()
+        if !isDetachedWindow {
+            dismiss()
+        }
         Task {
             await appState.openEditTableDesigner(
                 connection: profile,
@@ -1972,6 +2000,29 @@ struct ERDiagramSheet: View {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    private func generatePhysicalForeignKeyDDL(for edge: ERDRelationEdge) -> String {
+        let isPG = target.connection.engine == .postgresql
+        let q: (String) -> String = { ident in
+            isPG ? "\"\(ident.replacingOccurrences(of: "\"", with: "\"\""))\"" : "`\(ident.replacingOccurrences(of: "`", with: "``"))`"
+        }
+        let scopePrefix: String = {
+            if isPG, let sc = target.schema, !sc.isEmpty { return "\(q(sc))." }
+            return ""
+        }()
+        let fkName = "fk_\(edge.fromTable)_\(edge.fromColumns.joined(separator: "_"))"
+        let fromCols = edge.fromColumns.map(q).joined(separator: ", ")
+        let toCols = edge.toColumns.map(q).joined(separator: ", ")
+        return """
+        -- 将 ERD 逻辑关联转换为物理外键约束
+        ALTER TABLE \(scopePrefix)\(q(edge.fromTable))
+            ADD CONSTRAINT \(q(fkName))
+            FOREIGN KEY (\(fromCols))
+            REFERENCES \(scopePrefix)\(q(edge.toTable)) (\(toCols))
+            ON DELETE RESTRICT
+            ON UPDATE RESTRICT;
+        """
+    }
+
     private func buildSVGString() -> String {
         let activeNodes = filteredNodes
         let activeEdges = filteredEdges
@@ -2027,6 +2078,13 @@ struct ERDiagramSheet: View {
             ))
             svg.append(String(format: "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"3.5\" fill=\"%@\"/>", s.x, s.y, strokeHex))
             svg.append(String(format: "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"4\" fill=\"#ffffff\" stroke=\"%@\" stroke-width=\"1.5\"/>", e.x, e.y, strokeHex))
+            let midX = (s.x + e.x) / 2.0
+            let midY = (s.y + e.y) / 2.0 - 6.0
+            let escLabel = escapeXML(edge.labelText)
+            svg.append(String(
+                format: "<text x=\"%.1f\" y=\"%.1f\" font-size=\"9.5\" fill=\"%@\" text-anchor=\"middle\">%@</text>",
+                midX, midY, strokeHex, escLabel
+            ))
         }
 
         // Table cards

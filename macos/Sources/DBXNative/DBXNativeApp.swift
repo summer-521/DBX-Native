@@ -3,7 +3,6 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var mainWindow: NSWindow?
-    private var didApplyInitialMaximize = false
     var onWillTerminate: (@MainActor () -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -33,8 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === mainWindow {
-            // 使用 NSApp.hide 完整保留全屏 / 最大化状态，不会退回小窗
-            NSApp.hide(nil)
+            // 仅隐藏主窗口，避免 NSApp.hide 把已拆出的独立 ERD / SQL 窗口一并隐藏
+            sender.orderOut(nil)
             return false
         }
         return true
@@ -44,12 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if mainWindow !== window {
             mainWindow = window
             window.delegate = self
-        }
-        if !didApplyInitialMaximize {
-            didApplyInitialMaximize = true
-            if let screen = window.screen ?? NSScreen.main {
-                window.setFrame(screen.visibleFrame, display: true)
-            }
+            window.setFrameAutosaveName("DBXNativeMainWindowFrame")
         }
     }
 }
@@ -129,6 +123,46 @@ struct DBXNativeApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(appState.activeProfile?.engine.isSQL != true)
+
+                Divider()
+
+                Button("关闭当前标签页") {
+                    if let designerID = appState.activeDesignerID {
+                        appState.closeDesignerTab(designerID)
+                    } else if let tabID = appState.activeTabID {
+                        appState.closeTab(tabID)
+                    }
+                }
+                .keyboardShortcut("w", modifiers: .command)
+                .disabled(appState.activeDesignerID == nil && appState.activeTabID == nil)
+
+                Button("上一个标签页") {
+                    let visibleTabs = appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }
+                    guard visibleTabs.count > 1,
+                          let currentID = appState.activeTabID,
+                          let idx = visibleTabs.firstIndex(where: { $0.id == currentID })
+                    else { return }
+                    let prev = visibleTabs[(idx - 1 + visibleTabs.count) % visibleTabs.count]
+                    appState.showingObjectBrowser = false
+                    appState.activeDesignerID = nil
+                    appState.activeTabID = prev.id
+                }
+                .keyboardShortcut("[", modifiers: [.shift, .command])
+                .disabled(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.count <= 1)
+
+                Button("下一个标签页") {
+                    let visibleTabs = appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }
+                    guard visibleTabs.count > 1,
+                          let currentID = appState.activeTabID,
+                          let idx = visibleTabs.firstIndex(where: { $0.id == currentID })
+                    else { return }
+                    let next = visibleTabs[(idx + 1) % visibleTabs.count]
+                    appState.showingObjectBrowser = false
+                    appState.activeDesignerID = nil
+                    appState.activeTabID = next.id
+                }
+                .keyboardShortcut("]", modifiers: [.shift, .command])
+                .disabled(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.count <= 1)
             }
             CommandMenu("查询") {
                 Button("执行选中 / 当前 SQL") {
@@ -144,12 +178,28 @@ struct DBXNativeApp: App {
                 .keyboardShortcut(.return, modifiers: [.shift, .command])
                 .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil)
 
+                Button("中止当前查询") {
+                    appState.cancelActiveQuery()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!appState.isQueryRunning)
+
                 Button("执行 EXPLAIN 计划") {
                     let sel = appState.activeEditorSelectedSQL.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task { await appState.runExplainSQL(overrideSQL: sel.isEmpty ? nil : sel) }
                 }
                 .keyboardShortcut("e", modifiers: .command)
                 .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil)
+
+                Button("刷新当前视图") {
+                    if let tab = appState.activeTab, tab.tableName != nil {
+                        Task { await appState.refreshCurrentTableData() }
+                    } else {
+                        Task { await appState.refreshConnectedSidebar() }
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(appState.connectedIDs.isEmpty)
 
                 Divider()
 
@@ -172,6 +222,19 @@ struct DBXNativeApp: App {
                 .disabled(appState.activeProfile?.engine.isSQL != true || appState.activeTab == nil || appState.activeTab?.tableName != nil)
 
                 Divider()
+
+                Button("保存 / 提交当前修改") {
+                    if let designerID = appState.activeDesignerID,
+                       let draft = appState.designerTabs.first(where: { $0.id == designerID }) {
+                        Task { await appState.saveTableDesigner(draft) }
+                    } else if appState.hasPendingGridChanges {
+                        Task { await appState.commitPendingEdits() }
+                    } else if appState.activeTab != nil {
+                        appState.saveCurrentSQLInPlace()
+                    }
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(appState.activeDesignerID == nil && !appState.hasPendingGridChanges && appState.activeTab == nil)
 
                 Button("保存 SQL 到文件…") {
                     appState.saveCurrentSQLToFile()

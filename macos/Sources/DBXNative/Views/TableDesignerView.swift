@@ -88,6 +88,9 @@ struct DesignerFieldRow: Identifiable, Hashable {
     var unsigned: Bool
     var defaultValue: String
     var comment: String
+    var checkExpression: String = ""
+    var generatedExpression: String = ""
+    var pgUsingExpression: String = ""
 
     var fullSQLType: String {
         let trimmedBase = baseType.trimmingCharacters(in: .whitespaces)
@@ -124,7 +127,7 @@ struct DesignerFieldRow: Identifiable, Hashable {
     }
 
     var snapshotKey: String {
-        "\(name)|\(fullSQLType.lowercased())|\(notNull)|\(isPrimaryKey)|\(autoIncrement)|\(defaultValue)|\(comment)"
+        "\(name)|\(fullSQLType.lowercased())|\(notNull)|\(isPrimaryKey)|\(autoIncrement)|\(defaultValue)|\(comment)|\(checkExpression)|\(generatedExpression)|\(pgUsingExpression)"
     }
 
     var isModified: Bool {
@@ -145,12 +148,18 @@ struct DesignerFieldRow: Identifiable, Hashable {
            let close = withoutUnsigned.lastIndex(of: ")"),
            open < close {
             let prefix = String(withoutUnsigned[..<open]).trimmingCharacters(in: .whitespaces)
-            let suffix = String(withoutUnsigned[withoutUnsigned.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-            base = suffix.isEmpty ? prefix : "\(prefix) \(suffix)"
-            let inside = String(withoutUnsigned[withoutUnsigned.index(after: open)..<close])
-            let parts = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            if let first = parts.first { len = first }
-            if parts.count > 1 { dec = parts[1] }
+            let lowerPrefix = prefix.lowercased()
+            // ENUM / SET 保留完整括号内容，避免按逗号拆分丢失第 3 个及以后选项
+            if lowerPrefix == "enum" || lowerPrefix == "set" {
+                base = withoutUnsigned
+            } else {
+                let suffix = String(withoutUnsigned[withoutUnsigned.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+                base = suffix.isEmpty ? prefix : "\(prefix) \(suffix)"
+                let inside = String(withoutUnsigned[withoutUnsigned.index(after: open)..<close])
+                let parts = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                if let first = parts.first { len = first }
+                if parts.count > 1 { dec = parts[1] }
+            }
         }
 
         // 将 PostgreSQL format_type() 返回的 SQL 标准长名规范化为常用简写，既清晰又匹配下拉列表
@@ -267,6 +276,17 @@ struct TableDesignerDraft: Identifiable {
         }
     }
 
+    var hasUnsavedChanges: Bool {
+        if isNewTable {
+            return !tableName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || fields.count > 1
+                || !indexes.isEmpty
+                || !foreignKeys.isEmpty
+                || !tableComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !generateSQLStatements().isEmpty
+    }
+
     func generateSQLStatements() -> [String] {
         let isPG = engine == .postgresql
         let isSQLite = engine == .sqlite
@@ -362,13 +382,79 @@ struct TableDesignerDraft: Identifiable {
             let origName = originalTableName ?? tblName
             let origTarget = "\(q(scopeName)).\(q(origName))"
 
+            let activeFields = fields.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
+
+            // SQLite 复杂结构变更自动走标准原子重建表流程（PRAGMA foreign_keys=OFF → 建临时表 → 拷贝数据 → 删旧改名 → 重建索引）
+            if isSQLite {
+                let currentPKsForRebuild = activeFields.filter(\.isPrimaryKey).map { $0.name.trimmingCharacters(in: .whitespaces) }
+                let hasComplexColEdit = activeFields.contains { f in
+                    guard let orig = f.originalName else { return false }
+                    return f.isModified && (
+                        f.fullSQLType.caseInsensitiveCompare(f.originalSQLType) != .orderedSame
+                        || f.notNull != f.originalNotNull
+                        || f.autoIncrement != f.originalAutoIncrement
+                        || f.defaultValue != f.originalDefaultValue
+                        || !f.checkExpression.trimmingCharacters(in: .whitespaces).isEmpty
+                        || !f.generatedExpression.trimmingCharacters(in: .whitespaces).isEmpty
+                        || (orig != f.name.trimmingCharacters(in: .whitespaces) && f.isPrimaryKey)
+                    )
+                }
+                let hasFKChanges = !deletedForeignKeyNames.isEmpty || foreignKeys.contains(where: { $0.isModified || $0.originalName == nil })
+                if hasComplexColEdit || currentPKsForRebuild != originalPrimaryKeyColumns || hasFKChanges {
+                    let tempName = "__dbx_rebuild_\(origName)_\(Int(Date().timeIntervalSince1970) % 10000)"
+                    let tempTarget = q(tempName)
+                    let pkCount = currentPKsForRebuild.count
+                    var colDefs: [String] = []
+                    for f in activeFields {
+                        let cName = f.name.trimmingCharacters(in: .whitespaces)
+                        let inlineAuto = pkCount == 1 && f.isPrimaryKey && f.autoIncrement
+                        colDefs.append("  \(columnDefinition(f, colName: cName, isPG: false, isSQLite: true, inlineSQLitePK: inlineAuto, q: q))")
+                    }
+                    if !currentPKsForRebuild.isEmpty && !(pkCount == 1 && activeFields.first(where: \.isPrimaryKey)?.autoIncrement == true) {
+                        colDefs.append("  PRIMARY KEY (\(currentPKsForRebuild.map { q($0) }.joined(separator: ", ")))")
+                    }
+                    for fk in foreignKeys where !fk.columnName.isEmpty && !fk.referencedTable.isEmpty && !fk.referencedColumn.isEmpty {
+                        let onDel = safeFKAction(fk.onDelete)
+                        let onUpd = safeFKAction(fk.onUpdate)
+                        colDefs.append("  FOREIGN KEY (\(q(fk.columnName))) REFERENCES \(q(fk.referencedTable)) (\(q(fk.referencedColumn))) ON DELETE \(onDel) ON UPDATE \(onUpd)")
+                    }
+                    var rebuildStmts: [String] = [
+                        "PRAGMA foreign_keys = OFF;",
+                        "BEGIN TRANSACTION;",
+                        "CREATE TABLE \(tempTarget) (\n\(colDefs.joined(separator: ",\n"))\n);"
+                    ]
+                    let copyPairs: [(newCol: String, origCol: String)] = activeFields.compactMap { f in
+                        guard let orig = f.originalName,
+                              f.generatedExpression.trimmingCharacters(in: .whitespaces).isEmpty
+                        else { return nil }
+                        return (f.name.trimmingCharacters(in: .whitespaces), orig)
+                    }
+                    if !copyPairs.isEmpty {
+                        let dstList = copyPairs.map { q($0.newCol) }.joined(separator: ", ")
+                        let srcList = copyPairs.map { q($0.origCol) }.joined(separator: ", ")
+                        rebuildStmts.append("INSERT INTO \(tempTarget) (\(dstList)) SELECT \(srcList) FROM \(origTarget);")
+                    }
+                    rebuildStmts.append("DROP TABLE \(origTarget);")
+                    rebuildStmts.append("ALTER TABLE \(tempTarget) RENAME TO \(q(tblName));")
+                    for idx in indexes {
+                        let iName = idx.name.trimmingCharacters(in: .whitespaces)
+                        let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty }
+                        guard !iName.isEmpty, !cols.isEmpty else { continue }
+                        let uniq = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
+                        rebuildStmts.append("CREATE \(uniq)INDEX \(q(iName)) ON \(q(tblName)) (\(cols.joined(separator: ", ")));")
+                    }
+                    rebuildStmts.append("COMMIT;")
+                    rebuildStmts.append("PRAGMA foreign_keys = ON;")
+                    return rebuildStmts
+                }
+            }
+
             // 1. 删除的列
             for delName in deletedFieldNames {
                 stmts.append("ALTER TABLE \(origTarget) DROP COLUMN \(q(delName));")
             }
 
             // 2. 修改或新增的列（MySQL 同时检测列顺序变更并生成 FIRST / AFTER）
-            let activeFields = fields.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
             let deletedSet = Set(deletedFieldNames)
             let survivingOrigOrder = originalFieldOrder.filter { !deletedSet.contains($0) }
             let currentOrigOrder = activeFields.compactMap(\.originalName)
@@ -402,7 +488,9 @@ struct TableDesignerDraft: Identifiable {
                                 stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
                             }
                             if f.originalSQLType.isEmpty || f.fullSQLType.caseInsensitiveCompare(f.originalSQLType) != .orderedSame {
-                                stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType);")
+                                let usingTrim = f.pgUsingExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let usingClause = usingTrim.isEmpty ? "" : " USING \(usingTrim)"
+                                stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType)\(usingClause);")
                             }
                             if f.originalSQLType.isEmpty || f.notNull != f.originalNotNull {
                                 stmts.append(f.notNull
@@ -705,9 +793,18 @@ struct TableDesignerDraft: Identifiable {
         if !isPG && !isSQLite && f.autoIncrement {
             line += " AUTO_INCREMENT"
         }
-        let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
-        if !defTrim.isEmpty {
-            line += " DEFAULT \(formatDefaultClause(defTrim, isPG: isPG || isSQLite))"
+        let genTrim = f.generatedExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !genTrim.isEmpty {
+            line += " GENERATED ALWAYS AS (\(genTrim)) STORED"
+        } else {
+            let defTrim = f.defaultValue.trimmingCharacters(in: .whitespaces)
+            if !defTrim.isEmpty {
+                line += " DEFAULT \(formatDefaultClause(defTrim, isPG: isPG || isSQLite))"
+            }
+        }
+        let checkTrim = f.checkExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !checkTrim.isEmpty {
+            line += " CHECK (\(checkTrim))"
         }
         let comTrim = f.comment.trimmingCharacters(in: .whitespaces)
         if !isPG && !isSQLite && !comTrim.isEmpty {
@@ -1133,6 +1230,66 @@ struct TableDesignerView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 14)
+
+                    HStack(spacing: 12) {
+                        HStack(spacing: 5) {
+                            Text("自定义类型")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("如 ENUM('a','b') / vector(1536)", text: Binding(
+                                get: { draft.fields[idx].baseType },
+                                set: { draft.fields[idx].baseType = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.caption.monospaced())
+                            .frame(width: 170)
+                        }
+                        HStack(spacing: 5) {
+                            Text("CHECK")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("如 age >= 0", text: Binding(
+                                get: { draft.fields[idx].checkExpression },
+                                set: { draft.fields[idx].checkExpression = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.caption.monospaced())
+                            .frame(width: 140)
+                        }
+                        HStack(spacing: 5) {
+                            Text("生成列")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("GENERATED AS 表达式", text: Binding(
+                                get: { draft.fields[idx].generatedExpression },
+                                set: { draft.fields[idx].generatedExpression = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.caption.monospaced())
+                            .frame(width: 155)
+                        }
+                        if draft.engine == .postgresql && !draft.isNewTable {
+                            HStack(spacing: 5) {
+                                Text("USING")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("PG 类型转换表达式", text: Binding(
+                                    get: { draft.fields[idx].pgUsingExpression },
+                                    set: { draft.fields[idx].pgUsingExpression = $0 }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .font(.caption.monospaced())
+                                .frame(width: 140)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
                     Spacer()
                 } else {
                     HStack {
@@ -1263,7 +1420,9 @@ struct TableDesignerView: View {
 
                                         AlignedMenuDropdown(
                                             selection: idx.indexMethod,
-                                            options: ["BTREE", "HASH"],
+                                            options: draft.engine == .postgresql
+                                                ? ["BTREE", "HASH", "GIN", "GIST", "BRIN"]
+                                                : ["BTREE", "HASH"],
                                             width: idxWMethod
                                         ) { newMethod in
                                             idx.indexMethod = newMethod
@@ -1547,6 +1706,22 @@ struct TableDesignerView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    appState.openSQLInNewTab(
+                        title: "DDL: \(draft.tableName.isEmpty ? "new_table" : draft.tableName)",
+                        sql: text,
+                        connectionID: draft.connectionID,
+                        database: draft.database,
+                        schema: draft.schema
+                    )
+                } label: {
+                    Label("在 SQL 编辑器中打开", systemImage: "square.and.pencil")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(stmts.isEmpty)
+
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)

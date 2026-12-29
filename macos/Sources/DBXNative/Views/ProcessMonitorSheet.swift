@@ -198,19 +198,30 @@ struct ProcessMonitorSheet: View {
                     .width(min: 140, ideal: 220)
 
                     TableColumn("操作") { item in
-                        if connection.engine.isSQL {
-                            Button("KILL", role: .destructive) {
-                                pendingKillEntry = item
+                        if connection.engine.isSQL || connection.engine == .redis {
+                            HStack(spacing: 4) {
+                                if connection.engine.isSQL {
+                                    Button("取消") {
+                                        Task { await cancelQuery(item) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(connection.isReadOnly || isLoading)
+                                    .help(connection.engine == .postgresql ? "温和取消当前查询 (pg_cancel_backend)" : "温和取消当前查询 (KILL QUERY)")
+                                }
+                                Button("KILL", role: .destructive) {
+                                    pendingKillEntry = item
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(connection.isReadOnly || isLoading)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(connection.isReadOnly || isLoading)
                         } else {
                             Text("—")
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .width(min: 56, ideal: 64)
+                    .width(min: 96, ideal: 112)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: true))
 
@@ -222,6 +233,40 @@ struct ProcessMonitorSheet: View {
                             Text("会话 #\(selected.id) · \(selected.user)\(selected.host.isEmpty ? "" : "@\(selected.host)")")
                                 .font(.caption.weight(.semibold))
                             Spacer()
+                            if connection.engine.isSQL && !selected.info.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button {
+                                    appState.openSQLInNewTab(
+                                        title: "慢查询 #\(selected.id)",
+                                        sql: selected.info,
+                                        connectionID: connection.id,
+                                        database: selected.database.isEmpty ? nil : selected.database,
+                                        schema: nil
+                                    )
+                                    dismiss()
+                                } label: {
+                                    Label("发送到查询 Tab", systemImage: "square.and.pencil")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button {
+                                    let prefix = connection.engine == .postgresql ? "EXPLAIN (FORMAT JSON)\n" : "EXPLAIN\n"
+                                    appState.openSQLInNewTab(
+                                        title: "EXPLAIN #\(selected.id)",
+                                        sql: prefix + selected.info,
+                                        connectionID: connection.id,
+                                        database: selected.database.isEmpty ? nil : selected.database,
+                                        schema: nil
+                                    )
+                                    dismiss()
+                                } label: {
+                                    Label("一键 EXPLAIN", systemImage: "bolt.magnifyingglass")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
                             Button {
                                 let detail = "ID: \(selected.id)\nState: \(selected.state.isEmpty ? selected.command : selected.state)\nSQL: \(selected.info)"
                                 NSPasteboard.general.clearContents()
@@ -356,7 +401,8 @@ struct ProcessMonitorSheet: View {
                 SELECT pid::text, COALESCE(usename,''), COALESCE(client_addr::text,'local'),
                        COALESCE(datname,''), COALESCE(state,''),
                        COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0)::text,
-                       COALESCE(wait_event_type,''), COALESCE(query,'')
+                       COALESCE(wait_event_type,''), COALESCE(query,''),
+                       COALESCE(array_to_string(pg_blocking_pids(pid), ','), '')
                 FROM pg_stat_activity
                 ORDER BY query_start ASC NULLS LAST;
                 """
@@ -368,6 +414,9 @@ struct ProcessMonitorSheet: View {
                 )
                 entries = res.rows.map { row in
                     func at(_ i: Int) -> String { i < row.count ? (row[i] ?? "") : "" }
+                    let blocking = at(8)
+                    let baseState = at(6).isEmpty ? at(4) : "\(at(4)) (\(at(6)))"
+                    let fullState = blocking.isEmpty ? baseState : "\(baseState) [被阻塞: PID \(blocking)]"
                     return ProcessEntry(
                         id: at(0),
                         user: at(1),
@@ -375,7 +424,7 @@ struct ProcessMonitorSheet: View {
                         database: at(3),
                         command: at(4),
                         timeSeconds: max(0, Int(at(5)) ?? 0),
-                        state: at(6).isEmpty ? at(4) : "\(at(4)) (\(at(6)))",
+                        state: fullState,
                         info: at(7)
                     )
                 }
@@ -420,24 +469,61 @@ struct ProcessMonitorSheet: View {
         }
     }
 
+    private func cancelQuery(_ item: ProcessEntry) async {
+        guard !connection.isReadOnly, let pid = Int64(item.id) else { return }
+        do {
+            switch connection.engine {
+            case .mysql, .mariadb:
+                _ = try await appState.backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: "KILL QUERY \(pid)",
+                    database: nil,
+                    schema: nil
+                )
+            case .postgresql:
+                _ = try await appState.backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: "SELECT pg_cancel_backend(\(pid))",
+                    database: targetPostgreSQLDatabase,
+                    schema: nil
+                )
+            default:
+                return
+            }
+            statusText = "已发送温和取消信号至会话 #\(pid)"
+            await reloadProcesses()
+        } catch {
+            errorText = "取消查询失败：\(appState.formatError(error))"
+        }
+    }
+
     private func killProcess(_ item: ProcessEntry) async {
         guard !connection.isReadOnly, let pid = Int64(item.id) else { return }
         do {
-            let killSQL: String
             switch connection.engine {
             case .mysql, .mariadb:
-                killSQL = "KILL \(pid)"
+                _ = try await appState.backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: "KILL \(pid)",
+                    database: nil,
+                    schema: nil
+                )
             case .postgresql:
-                killSQL = "SELECT pg_terminate_backend(\(pid))"
-            case .sqlite, .redis:
+                _ = try await appState.backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: "SELECT pg_terminate_backend(\(pid))",
+                    database: targetPostgreSQLDatabase,
+                    schema: nil
+                )
+            case .redis:
+                _ = try await appState.backend.executeRedisCommand(
+                    connectionId: connection.id,
+                    dbIndex: 0,
+                    command: "CLIENT KILL ID \(pid)"
+                )
+            case .sqlite:
                 return
             }
-            _ = try await appState.backend.executeSQL(
-                connectionId: connection.id,
-                sql: killSQL,
-                database: connection.engine == .postgresql ? (targetPostgreSQLDatabase) : nil,
-                schema: nil
-            )
             statusText = "已中止会话 #\(pid)"
             await reloadProcesses()
         } catch {
