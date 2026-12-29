@@ -8,20 +8,32 @@ struct ObjectBrowserView: View {
         KeyPathComparator(\.name, order: .forward)
     ]
     @State private var selectedObjectIDs: Set<DatabaseObjectItem.ID> = []
+    @State private var appliedSearchText: String = ""
+    @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var cachedFilteredObjects: [DatabaseObjectItem] = []
+
+    private var tableReloadID: String {
+        "\(appState.selectedProfileID ?? "")::\(appState.selectedDatabase ?? "")::\(appState.selectedSchema ?? "")::\(appState.objectBrowserFilter.title)::\(appliedSearchText)"
+    }
 
     private var filteredObjects: [DatabaseObjectItem] {
+        cachedFilteredObjects
+    }
+
+    private func recomputeFilteredObjects() {
         let base = appState.currentBrowserObjects
-        let query = appState.objectSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = appliedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matched = query.isEmpty ? base : base.filter {
             $0.name.lowercased().contains(query)
                 || ($0.comment?.lowercased().contains(query) ?? false)
                 || $0.kind.displayName.contains(query)
         }
-        return matched.sorted(using: sortOrder)
+        cachedFilteredObjects = matched.sorted(using: sortOrder)
     }
 
     private var selectedItems: [DatabaseObjectItem] {
-        filteredObjects.filter { selectedObjectIDs.contains($0.id) }
+        guard !selectedObjectIDs.isEmpty else { return [] }
+        return cachedFilteredObjects.filter { selectedObjectIDs.contains($0.id) }
     }
 
     private var selectedTables: [DatabaseObjectItem] {
@@ -266,20 +278,54 @@ struct ObjectBrowserView: View {
                         openObject(item)
                     }
                 }
+                .id(tableReloadID)
+                .transaction { $0.animation = nil }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            appliedSearchText = appState.objectSearchText
+            recomputeFilteredObjects()
+        }
+        .onDisappear {
+            searchDebounceTask?.cancel()
+            searchDebounceTask = nil
+        }
+        .onChange(of: appState.objectSearchText) { _, newValue in
+            searchDebounceTask?.cancel()
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                appliedSearchText = ""
+                recomputeFilteredObjects()
+                return
+            }
+            searchDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                appliedSearchText = newValue
+                recomputeFilteredObjects()
+            }
+        }
+        .onChange(of: appState.currentBrowserObjects) { _, _ in
+            recomputeFilteredObjects()
+        }
+        .onChange(of: sortOrder) { _, _ in
+            recomputeFilteredObjects()
+        }
         .onChange(of: selectedObjectIDs) { _, newIDs in
             appState.selectedObjectID = newIDs.count == 1 ? newIDs.first : nil
         }
         .onChange(of: appState.selectedDatabase) { _, _ in
             selectedObjectIDs.removeAll()
+            recomputeFilteredObjects()
         }
         .onChange(of: appState.selectedSchema) { _, _ in
             selectedObjectIDs.removeAll()
+            recomputeFilteredObjects()
         }
         .onChange(of: appState.objectBrowserFilter) { _, _ in
             selectedObjectIDs.removeAll()
+            recomputeFilteredObjects()
         }
     }
 
