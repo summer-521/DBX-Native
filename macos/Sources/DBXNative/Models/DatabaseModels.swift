@@ -751,6 +751,11 @@ final class SQLWorkspaceTab: Identifiable {
     var showingMessages: Bool = false
     var manualTransactionMode: Bool = false
     var hasOpenTransaction: Bool = false
+    var hasUncommittedTxChanges: Bool = false
+
+    var hasUncommittedManualTransaction: Bool {
+        manualTransactionMode && hasOpenTransaction && hasUncommittedTxChanges
+    }
     var columns: [ColumnMetadata] = []
     var selectedRowIndex: Int?
     var pendingEdits: [CellCoordinate: String?] = [:]
@@ -1235,12 +1240,22 @@ struct SQLSnippet: Identifiable, Codable, Hashable, Sendable {
     var body: String
 
     static let defaults: [SQLSnippet] = [
-        SQLSnippet(trigger: "sel", title: "基础查询 (LIMIT 100)", body: "SELECT *\nFROM table_name\nLIMIT 100;"),
-        SQLSnippet(trigger: "cnt", title: "统计表行数", body: "SELECT COUNT(*) AS total\nFROM table_name;"),
-        SQLSnippet(trigger: "grp", title: "分组聚合排序", body: "SELECT col, COUNT(*) AS cnt\nFROM table_name\nGROUP BY col\nORDER BY cnt DESC\nLIMIT 50;"),
-        SQLSnippet(trigger: "upd", title: "按条件更新", body: "UPDATE table_name\nSET col = 'value'\nWHERE id = 1;"),
-        SQLSnippet(trigger: "ins", title: "插入记录", body: "INSERT INTO table_name (col1, col2)\nVALUES ('val1', 'val2');"),
-        SQLSnippet(trigger: "idx", title: "创建普通索引", body: "CREATE INDEX idx_table_col ON table_name (col);"),
+        SQLSnippet(trigger: "sel", title: "基础查询 (LIMIT 100)", body: "SELECT ${2:*}\nFROM ${1:table_name}\nLIMIT ${3:100};$0"),
+        SQLSnippet(trigger: "cnt", title: "统计表行数", body: "SELECT COUNT(*) AS total\nFROM ${1:table_name};$0"),
+        SQLSnippet(trigger: "grp", title: "分组聚合排序", body: "SELECT ${2:col}, COUNT(*) AS cnt\nFROM ${1:table_name}\nGROUP BY ${3:col}\nORDER BY cnt DESC\nLIMIT ${4:50};$0"),
+        SQLSnippet(trigger: "upd", title: "按条件更新", body: "UPDATE ${1:table_name}\nSET ${2:col} = '${3:value}'\nWHERE ${4:id} = ${5:1};$0"),
+        SQLSnippet(trigger: "ins", title: "插入记录", body: "INSERT INTO ${1:table_name} (${2:col1, col2})\nVALUES (${3:'val1', 'val2'});$0"),
+        SQLSnippet(trigger: "idx", title: "创建普通索引", body: "CREATE INDEX ${1:idx_table_col} ON ${2:table_name} (${3:col});$0"),
+    ]
+
+    /// 旧版无占位符内置模板正文，用于启动时自动平滑升级未改动的内置片段
+    static let legacyDefaultBodies: [String: String] = [
+        "sel": "SELECT *\nFROM table_name\nLIMIT 100;",
+        "cnt": "SELECT COUNT(*) AS total\nFROM table_name;",
+        "grp": "SELECT col, COUNT(*) AS cnt\nFROM table_name\nGROUP BY col\nORDER BY cnt DESC\nLIMIT 50;",
+        "upd": "UPDATE table_name\nSET col = 'value'\nWHERE id = 1;",
+        "ins": "INSERT INTO table_name (col1, col2)\nVALUES ('val1', 'val2');",
+        "idx": "CREATE INDEX idx_table_col ON table_name (col);",
     ]
 }
 
@@ -1343,6 +1358,7 @@ struct TableLayoutSnapshot: Codable, Hashable, Sendable {
 
 enum ExtendedExportFormat: String, CaseIterable, Identifiable, Sendable {
     case csv = "CSV"
+    case xlsx = "Excel (.xlsx)"
     case tsv = "TSV"
     case json = "JSON"
     case ndjson = "NDJSON"
@@ -1356,6 +1372,7 @@ enum ExtendedExportFormat: String, CaseIterable, Identifiable, Sendable {
     var fileExtension: String {
         switch self {
         case .csv: "csv"
+        case .xlsx: "xlsx"
         case .tsv: "tsv"
         case .json: "json"
         case .ndjson: "ndjson"

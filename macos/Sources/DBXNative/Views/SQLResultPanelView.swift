@@ -357,7 +357,14 @@ struct SQLResultPanelView: View {
         .onChange(of: appState.resultFindTriggerToken) { _, _ in
             guard tabID == appState.activeTabID, let idx = currentTabIndex else { return }
             appState.sqlTabs[idx].showingMessages = false
-            isResultSearchFocused = true
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            DispatchQueue.main.async {
+                isResultSearchFocused = true
+            }
+        }
+        .onChange(of: appState.exportOptionsTriggerToken) { _, _ in
+            guard tabID == appState.activeTabID, rawTabResult != nil else { return }
+            showExportOptionsSheet = true
         }
         .onChange(of: rawTabResult?.id) { _, _ in
             selectedGridRows = []
@@ -849,6 +856,14 @@ struct SQLResultPanelView: View {
                     .buttonStyle(.plain)
                 }
 
+                if mode == .table {
+                    if tabHasPending || !tab.gridUndoStack.isEmpty || !tab.gridRedoStack.isEmpty {
+                        Divider()
+                            .frame(height: 14)
+                    }
+                    tablePaginationBar(tab: tab)
+                }
+
                 if showExecuteButton {
                     if tabHasPending {
                         Divider()
@@ -870,8 +885,141 @@ struct SQLResultPanelView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 30)
+            .frame(height: mode == .table ? 34 : 30)
             .background(.bar)
+        }
+    }
+
+    @ViewBuilder
+    private func tablePaginationBar(tab: SQLWorkspaceTab) -> some View {
+        let barFont = Font.system(size: 11.5, weight: .medium)
+        let totalPages: Int? = tab.totalRowCount.map { max(1, Int(ceil(Double($0) / Double(max(1, tab.pageSize))))) }
+        let atLastPage: Bool = {
+            if let total = tab.totalRowCount {
+                return Int64(tab.pageIndex + 1) * Int64(tab.pageSize) >= total
+            }
+            return (tab.result?.rows.count ?? 0) < tab.pageSize
+        }()
+
+        HStack(spacing: 4) {
+            Button {
+                Task { await appState.refreshCurrentTableData() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(barFont)
+            .help("刷新当前表数据")
+
+            Divider()
+                .frame(height: 14)
+                .padding(.horizontal, 2)
+
+            Button {
+                pageJumpInput = "\(tab.pageIndex + 1)"
+                showPageJumpPopover.toggle()
+            } label: {
+                if let total = tab.totalRowCount, let totalPages {
+                    Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("第 \(tab.pageIndex + 1) 页")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .help("点击输入页码快速跳转")
+            .popover(isPresented: $showPageJumpPopover, arrowEdge: .top) {
+                HStack(spacing: 6) {
+                    Text("跳转到第")
+                        .font(.caption)
+                    TextField("页码", text: $pageJumpInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 64)
+                        .onSubmit {
+                            if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
+                                showPageJumpPopover = false
+                                Task { await appState.goToPage(p - 1) }
+                            }
+                        }
+                    Text("页")
+                        .font(.caption)
+                    Button("跳转") {
+                        if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
+                            showPageJumpPopover = false
+                            Task { await appState.goToPage(p - 1) }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+            }
+
+            Button {
+                Task { await appState.goToPage(0) }
+            } label: {
+                Image(systemName: "chevron.left.to.line")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(barFont)
+            .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
+            .help("首页")
+
+            Button {
+                Task { await appState.prevPage() }
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(barFont)
+            .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
+            .help("上一页")
+
+            Button {
+                Task { await appState.nextPage() }
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(barFont)
+            .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
+            .help("下一页")
+
+            if let totalPages, totalPages > 1 {
+                Button {
+                    Task { await appState.goToPage(totalPages - 1) }
+                } label: {
+                    Image(systemName: "chevron.right.to.line")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .font(barFont)
+                .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
+                .help("末页（第 \(totalPages) 页）")
+            }
+
+            Picker("", selection: Binding(
+                get: { tab.pageSize },
+                set: { newSize in
+                    Task { await appState.setPageSize(newSize) }
+                }
+            )) {
+                Text("100条").tag(100)
+                Text("500条").tag(500)
+                Text("1000条").tag(1000)
+                Text("2000条").tag(2000)
+            }
+            .frame(width: 82)
+            .controlSize(.small)
+            .font(barFont)
         }
     }
 
@@ -1442,24 +1590,6 @@ struct SQLResultPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("使用 Swift Charts 将查询结果可视化并导出图片")
-
-                    Button {
-                        showExportOptionsSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 10.5))
-                            Text("导出…")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .frame(height: 23)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("高级导出（CSV 分隔符/BOM/NULL、TSV、JSON、NDJSON、SQL INSERT/UPSERT、Markdown、HTML，遵守可见列与筛选/选中行）")
                 }
 
                 let hiddenCount = tab.hiddenColumns.intersection(Set(allUserColumns)).count
@@ -1554,7 +1684,7 @@ struct SQLResultPanelView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(isResultSearchFocused ? Color.accentColor : .secondary)
 
-                    TextField("搜索结果集 (⌘F)…", text: $resultSearchText)
+                    TextField("搜索结果集 (⇧⌘F)…", text: $resultSearchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
                         .focused($isResultSearchFocused)
@@ -1835,147 +1965,6 @@ struct SQLResultPanelView: View {
                 .font(barFont)
                 .fixedSize()
                 .help(isFilteringRowsBar ? "当前处于「仅显示筛选行」，点击将打开表单弹窗新增，点击箭头展开更多方式" : "在表格底部新增空白草稿行（支持双击填值，统一事务提交），点击箭头展开更多方式")
-
-                Button {
-                    if let idx = appState.tabIndex(for: tab.id) {
-                        appState.sqlTabs[idx].isTransposeMode.toggle()
-                    }
-                } label: {
-                    Image(systemName: tab.isTransposeMode ? "tablecells" : "rectangle.split.2x1")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .font(barFont)
-                .tint(tab.isTransposeMode ? .accentColor : nil)
-                .help(tab.isTransposeMode ? "切换回表格网格视图" : "切换为单条记录转置表单视图")
-
-                Button {
-                    Task { await appState.refreshCurrentTableData() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .font(barFont)
-                .help("刷新当前表数据")
-
-                Divider()
-                    .frame(height: 16)
-
-                HStack(spacing: 4) {
-                    let totalPages: Int? = tab.totalRowCount.map { max(1, Int(ceil(Double($0) / Double(max(1, tab.pageSize))))) }
-                    let atLastPage: Bool = {
-                        if let total = tab.totalRowCount {
-                            return Int64(tab.pageIndex + 1) * Int64(tab.pageSize) >= total
-                        }
-                        return (tab.result?.rows.count ?? 0) < tab.pageSize
-                    }()
-
-                    Button {
-                        pageJumpInput = "\(tab.pageIndex + 1)"
-                        showPageJumpPopover.toggle()
-                    } label: {
-                        if let total = tab.totalRowCount, let totalPages {
-                            Text("共 \(total) 行 · 第 \(tab.pageIndex + 1)/\(totalPages) 页")
-                                .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("第 \(tab.pageIndex + 1) 页")
-                                .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 4)
-                    .help("点击输入页码快速跳转")
-                    .popover(isPresented: $showPageJumpPopover, arrowEdge: .bottom) {
-                        HStack(spacing: 6) {
-                            Text("跳转到第")
-                                .font(.caption)
-                            TextField("页码", text: $pageJumpInput)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 64)
-                                .onSubmit {
-                                    if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
-                                        showPageJumpPopover = false
-                                        Task { await appState.goToPage(p - 1) }
-                                    }
-                                }
-                            Text("页")
-                                .font(.caption)
-                            Button("跳转") {
-                                if let p = Int(pageJumpInput.trimmingCharacters(in: .whitespaces)), p >= 1 {
-                                    showPageJumpPopover = false
-                                    Task { await appState.goToPage(p - 1) }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                        .padding(10)
-                    }
-
-                    Button {
-                        Task { await appState.goToPage(0) }
-                    } label: {
-                        Image(systemName: "chevron.left.to.line")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .font(barFont)
-                    .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
-                    .help("首页")
-
-                    Button {
-                        Task { await appState.prevPage() }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .font(barFont)
-                    .disabled(tab.pageIndex == 0 || appState.runningQueriesByTab[tab.id] != nil)
-                    .help("上一页")
-
-                    Button {
-                        Task { await appState.nextPage() }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .font(barFont)
-                    .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
-                    .help("下一页")
-
-                    if let totalPages, totalPages > 1 {
-                        Button {
-                            Task { await appState.goToPage(totalPages - 1) }
-                        } label: {
-                            Image(systemName: "chevron.right.to.line")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .font(barFont)
-                        .disabled(appState.runningQueriesByTab[tab.id] != nil || atLastPage)
-                        .help("末页（第 \(totalPages) 页）")
-                    }
-
-                    Picker("", selection: Binding(
-                        get: { tab.pageSize },
-                        set: { newSize in
-                            Task { await appState.setPageSize(newSize) }
-                        }
-                    )) {
-                        Text("100条").tag(100)
-                        Text("500条").tag(500)
-                        Text("1000条").tag(1000)
-                        Text("2000条").tag(2000)
-                    }
-                    .frame(width: 82)
-                    .controlSize(.small)
-                    .font(barFont)
-                }
             } else {
                 Spacer()
             }

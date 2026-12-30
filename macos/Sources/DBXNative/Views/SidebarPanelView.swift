@@ -611,17 +611,21 @@ struct SidebarPanelView: View {
                         Button("新建数据库…") {
                             appState.createDatabaseTarget = profile
                         }
+                        .disabled(profile.isReadOnly)
                         Button("编辑数据库…") {
                             appState.editDatabaseTarget = EditDatabaseTarget(connection: profile, database: db.name)
                         }
+                        .disabled(profile.isReadOnly)
                         Button("删除数据库 (DROP)", role: .destructive) {
                             appState.requestDropDatabase(connection: profile, database: db.name)
                         }
+                        .disabled(profile.isReadOnly)
                     }
                     Divider()
                     Button("新建表") {
                         appState.openNewTableDesigner(connection: profile, database: db.name, schema: targetSchema)
                     }
+                    .disabled(profile.isReadOnly)
                     Button("新建 SQL 查询") {
                         appState.openNewQuery(connectionID: profile.id, database: db.name, schema: targetSchema)
                     }
@@ -629,6 +633,7 @@ struct SidebarPanelView: View {
                     Button("运行 SQL 文件…") {
                         Task { await appState.runSQLFile(connectionID: profile.id, database: db.name, schema: targetSchema) }
                     }
+                    .disabled(profile.isReadOnly)
                     Menu("转储 SQL 文件") {
                         Button("结构和数据…") {
                             Task { await appState.dumpSQLFile(connectionID: profile.id, database: db.name, schema: targetSchema, tableName: nil, includeData: true) }
@@ -1410,6 +1415,7 @@ struct SidebarPanelView: View {
                 Button("设计表（编辑表结构）") {
                     Task { await appState.openEditTableDesigner(connection: profile, database: db.name, schema: schema, tableName: item.name) }
                 }
+                .disabled(profile.isReadOnly)
                 Button("重命名表…") {
                     renameTableInput = item.name
                     renameTableTarget = RenameTableTarget(
@@ -1419,6 +1425,7 @@ struct SidebarPanelView: View {
                         oldName: item.name
                     )
                 }
+                .disabled(profile.isReadOnly)
                 Button("复制表名") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(item.name, forType: .string)
@@ -1444,6 +1451,7 @@ struct SidebarPanelView: View {
                         Task { await appState.duplicateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name, includeData: true) }
                     }
                 }
+                .disabled(profile.isReadOnly)
                 Button("跨连接数据传输到其他库…") {
                     appState.dataTransferTarget = DataTransferTarget(
                         sourceConnectionID: profile.id,
@@ -1456,6 +1464,7 @@ struct SidebarPanelView: View {
                 Button("生成 Mock 测试数据…") {
                     appState.mockDataTarget = MockDataTarget(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
+                .disabled(profile.isReadOnly)
                 Button("导入向导 (CSV / Excel / JSON / TXT)…") {
                     guard !appState.blockIfSQLReadOnly(profile.id, action: "导入数据") else { return }
                     appState.importTarget = ImportTarget(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
@@ -1487,14 +1496,17 @@ struct SidebarPanelView: View {
                 Button("清空表 (DELETE)", role: .destructive) {
                     appState.requestClearTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
+                .disabled(profile.isReadOnly)
                 if profile.engine != .sqlite {
                     Button("截断表 (TRUNCATE)", role: .destructive) {
                         appState.requestTruncateTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                     }
+                    .disabled(profile.isReadOnly)
                 }
                 Button("删除表 (DROP)", role: .destructive) {
                     appState.requestDropTable(connectionID: profile.id, database: db.name, schema: schema, tableName: item.name)
                 }
+                .disabled(profile.isReadOnly)
             } else {
                 Button("查看 DDL 定义") {
                     Task { await appState.openObjectDDL(connectionID: profile.id, database: db.name, schema: schema, object: item) }
@@ -1503,6 +1515,7 @@ struct SidebarPanelView: View {
                 Button("删除\(item.kind.displayName) (DROP)", role: .destructive) {
                     appState.requestDropObject(connectionID: profile.id, database: db.name, schema: schema, object: item)
                 }
+                .disabled(profile.isReadOnly)
             }
         }
     }

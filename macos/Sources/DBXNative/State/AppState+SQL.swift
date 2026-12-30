@@ -23,21 +23,20 @@ extension AppState {
 
         let queryCount = sqlTabs.filter { $0.tableName == nil }.count + 1
         let effectiveSchema = isPostgreSQL(connectionID: connectionID) ? (schema ?? selectedSchema) : nil
-        let contextLabel = [database.isEmpty ? nil : database, effectiveSchema].compactMap { $0 }.joined(separator: ".")
         let tab = SQLWorkspaceTab(
             title: "查询 \(queryCount)",
             connectionID: connectionID,
             database: database.isEmpty ? nil : database,
             schema: effectiveSchema,
             tableName: nil,
-            sqlText: contextLabel.isEmpty ? "" : "-- 当前上下文：\(contextLabel)\n",
+            sqlText: "",
             statusMessage: "新建查询"
         )
         sqlTabs.append(tab)
         activeTabID = tab.id
         showingObjectBrowser = false
         statusMessage = "已新建查询"
-        persistSessionTabs()
+        schedulePersistSessionTabs()
     }
 
     func selectTab(_ tabID: UUID) async {
@@ -113,7 +112,18 @@ extension AppState {
             }
             return
         }
-        if !forceCloseTx && sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction {
+        if !forceDiscard && sqlTabs[idx].isModified {
+            let tabTitle = sqlTabs[idx].title
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "关闭标签页",
+                message: "标签页「\(tabTitle)」有未保存的 SQL 修改，关闭后将丢弃未保存内容。",
+                onDiscard: { [weak self] in
+                    self?.closeTab(tabID, forceDiscard: true, forceCloseTx: forceCloseTx)
+                }
+            )
+            return
+        }
+        if !forceCloseTx && sqlTabs[idx].hasUncommittedManualTransaction {
             let tabTitle = sqlTabs[idx].title
             pendingTransactionPrompt = PendingTransactionPrompt(
                 title: "存在未提交的手动事务",
@@ -143,7 +153,7 @@ extension AppState {
             let sid = tabID.uuidString
             Task { await backend.closeTransactionSession(sessionId: sid) }
         }
-        persistSessionTabs()
+        schedulePersistSessionTabs()
         if activeTabID == tabID {
             let nextIdx = min(idx, sqlTabs.count - 1)
             activeTabID = nextIdx >= 0 ? sqlTabs[nextIdx].id : nil
@@ -277,7 +287,7 @@ extension AppState {
             }
         }
 
-        let openTxTargets = targets.filter { $0.manualTransactionMode && $0.hasOpenTransaction }
+        let openTxTargets = targets.filter(\.hasUncommittedManualTransaction)
         if !openTxTargets.isEmpty {
             let names = openTxTargets.prefix(3).map(\.title).joined(separator: "、")
             let suffix = openTxTargets.count > 3 ? " 等 \(openTxTargets.count) 个标签页" : ""
@@ -1296,6 +1306,7 @@ extension AppState {
                 )
                 if let currentIdx = tabIndex(for: targetTabID) {
                     sqlTabs[currentIdx].hasOpenTransaction = true
+                    sqlTabs[currentIdx].hasUncommittedTxChanges = false
                     appendExecutionLog(
                         QueryLogEntry(timestamp: Date(), sql: "BEGIN", succeeded: true, durationMs: 0, affectedRows: 0, rowCount: 0, message: "已绑定独占会话并开启手动事务（BEGIN）"),
                         toTabAt: currentIdx
@@ -1310,8 +1321,8 @@ extension AppState {
                 errorMessage = formatError(error)
             }
         } else {
-            let hadOpen = sqlTabs[idx].hasOpenTransaction
-            if hadOpen {
+            let hadUncommitted = sqlTabs[idx].hasUncommittedManualTransaction
+            if hadUncommitted {
                 let tabTitle = sqlTabs[idx].title
                 pendingTransactionPrompt = PendingTransactionPrompt(
                     title: "退出手动事务模式",
@@ -1324,6 +1335,7 @@ extension AppState {
                         if let currentIdx = self.tabIndex(for: targetTabID) {
                             self.sqlTabs[currentIdx].manualTransactionMode = false
                             self.sqlTabs[currentIdx].hasOpenTransaction = false
+                            self.sqlTabs[currentIdx].hasUncommittedTxChanges = false
                         }
                         self.statusMessage = "已提交事务并切换回自动提交模式"
                     },
@@ -1333,6 +1345,7 @@ extension AppState {
                         if let currentIdx = self.tabIndex(for: targetTabID) {
                             self.sqlTabs[currentIdx].manualTransactionMode = false
                             self.sqlTabs[currentIdx].hasOpenTransaction = false
+                            self.sqlTabs[currentIdx].hasUncommittedTxChanges = false
                         }
                         self.statusMessage = "已回滚事务并切换回自动提交模式"
                     }
@@ -1344,6 +1357,7 @@ extension AppState {
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].manualTransactionMode = false
                 sqlTabs[currentIdx].hasOpenTransaction = false
+                sqlTabs[currentIdx].hasUncommittedTxChanges = false
             }
             statusMessage = "已切换回自动提交模式并释放事务会话"
         }
@@ -1365,6 +1379,7 @@ extension AppState {
             )
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
+                sqlTabs[currentIdx].hasUncommittedTxChanges = false
                 if !shouldReopen {
                     sqlTabs[currentIdx].manualTransactionMode = false
                 }
@@ -1404,6 +1419,7 @@ extension AppState {
             )
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].hasOpenTransaction = shouldReopen
+                sqlTabs[currentIdx].hasUncommittedTxChanges = false
                 if !shouldReopen {
                     sqlTabs[currentIdx].manualTransactionMode = false
                 }
@@ -1830,6 +1846,10 @@ extension AppState {
                             queryId: queryID,
                             maxRows: configuredMaxRows
                         )
+                        if backend.isWriteSQL(engine: engine(for: connID), sql: stmt),
+                           let curIdx = tabIndex(for: resolvedTabID) {
+                            sqlTabs[curIdx].hasUncommittedTxChanges = true
+                        }
                     } else {
                         res = try await backend.executeSQL(
                             connectionId: connID,
@@ -2729,6 +2749,9 @@ extension AppState {
                 )
                 totalAffected += res.affectedRows
             }
+            if let curIdx = tabIndex(for: tabID) {
+                sqlTabs[curIdx].hasUncommittedTxChanges = true
+            }
             return (totalAffected, true)
         }
         if statements.count == 1, let single = statements.first {
@@ -3103,15 +3126,19 @@ extension AppState {
         let panel = NSSavePanel()
         let baseName = tab?.tableName ?? selectedTable ?? tab?.title ?? "query_result"
         panel.nameFieldStringValue = "\(baseName).\(options.format.fileExtension)"
+        panel.allowsOtherFileTypes = true
         switch options.format {
         case .csv: panel.allowedContentTypes = [.commaSeparatedText]
+        case .xlsx: panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
         case .tsv: panel.allowedContentTypes = [.tabSeparatedText]
-        case .json, .ndjson: panel.allowedContentTypes = [.json]
+        case .json: panel.allowedContentTypes = [.json]
+        case .ndjson: panel.allowedContentTypes = [UTType(filenameExtension: "ndjson") ?? .plainText]
         case .html: panel.allowedContentTypes = [.html]
         case .sqlInsert, .sqlUpsert, .markdown: panel.allowedContentTypes = [.plainText]
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let sheetName = tab?.tableName ?? selectedTable ?? "QueryResult"
         let connID = tab?.connectionID ?? selectedProfileID ?? ""
         let connEngine = engine(for: connID)
         let isPG = connEngine == .postgresql
@@ -3127,20 +3154,29 @@ extension AppState {
 
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    let rendered = Self.staticRenderExtendedResult(
-                        projected,
-                        options: options,
-                        tableIdent: tableIdent,
-                        primaryKeys: pkCols,
-                        isPG: isPG,
-                        isSQLite: isSQLite
-                    )
-                    if options.format == .csv && options.includeUTF8BOM {
-                        var data = Data([0xEF, 0xBB, 0xBF])
-                        data.append(Data(rendered.utf8))
-                        try data.write(to: url, options: .atomic)
+                    if options.format == .xlsx {
+                        try XLSXCodec.writeWorkbook(
+                            columns: projected.columns,
+                            rows: projected.rows,
+                            sheetName: sheetName,
+                            to: url
+                        )
                     } else {
-                        try rendered.write(to: url, atomically: true, encoding: .utf8)
+                        let rendered = Self.staticRenderExtendedResult(
+                            projected,
+                            options: options,
+                            tableIdent: tableIdent,
+                            primaryKeys: pkCols,
+                            isPG: isPG,
+                            isSQLite: isSQLite
+                        )
+                        if options.format == .csv && options.includeUTF8BOM {
+                            var data = Data([0xEF, 0xBB, 0xBF])
+                            data.append(Data(rendered.utf8))
+                            try data.write(to: url, options: .atomic)
+                        } else {
+                            try rendered.write(to: url, atomically: true, encoding: .utf8)
+                        }
                     }
                 }.value
                 statusMessage = "已导出 \(projected.rows.count) 行至 \(url.lastPathComponent)"
@@ -3300,6 +3336,9 @@ extension AppState {
             }
             html += "</tbody></table></body></html>"
             return html
+
+        case .xlsx:
+            return ""
         }
     }
 

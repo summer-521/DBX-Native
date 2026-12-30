@@ -77,103 +77,124 @@ struct InsertRowSheet: View {
                 ContentUnavailableView("未获取到表结构", systemImage: "exclamationmark.triangle")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Form {
-                    ForEach(appState.columns) { col in
-                        let isMarkedNull = nullColumns.contains(col.name)
-                        let isExpr = expressionColumns.contains(col.name)
-                        let isExplicitEmpty = explicitEmptyColumns.contains(col.name)
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 4) {
-                                    if col.isPrimaryKey {
-                                        Image(systemName: "key.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
-                                    Text(col.name)
-                                        .font(.callout.monospaced().weight(.medium))
-                                }
-                                Text("\(col.dataType)\(col.isNullable ? "" : " · 非空")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(width: 165, alignment: .leading)
-
-                            TextField(
-                                isMarkedNull ? "NULL" : (isExpr ? "SQL 表达式，如 NOW() / DEFAULT" : (isExplicitEmpty ? "显式空字符串 \"\"" : (col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空将使用默认值" : "请输入")))),
-                                text: Binding(
-                                    get: { isMarkedNull ? "" : (fieldValues[col.name] ?? "") },
-                                    set: { newVal in
-                                        nullColumns.remove(col.name)
-                                        fieldValues[col.name] = newVal
-                                        if !newVal.isEmpty {
-                                            explicitEmptyColumns.remove(col.name)
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(appState.columns) { col in
+                            let isMarkedNull = nullColumns.contains(col.name)
+                            let isExpr = expressionColumns.contains(col.name)
+                            let isExplicitEmpty = explicitEmptyColumns.contains(col.name)
+                            let placeholderText = isMarkedNull
+                                ? "NULL"
+                                : (isExpr
+                                    ? "SQL 表达式，如 NOW() / DEFAULT"
+                                    : (isExplicitEmpty
+                                        ? "显式空字符串 \"\""
+                                        : (col.columnDefault.map { "默认：\($0)" } ?? (col.isNullable ? "留空将使用默认值" : "请输入"))))
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        if col.isPrimaryKey {
+                                            Image(systemName: "key.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
                                         }
+                                        Text(col.name)
+                                            .font(.callout.monospaced().weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
                                     }
-                                )
-                            )
-                            .textFieldStyle(.roundedBorder)
-                            .font(.callout.monospaced())
-                            .disabled(isMarkedNull)
-
-                            Toggle("SQL", isOn: Binding(
-                                get: { isExpr },
-                                set: { on in
-                                    if on {
-                                        expressionColumns.insert(col.name)
-                                        nullColumns.remove(col.name)
-                                        explicitEmptyColumns.remove(col.name)
-                                    } else {
-                                        expressionColumns.remove(col.name)
-                                    }
+                                    Text("\(col.dataType)\(col.isNullable ? "" : " · 非空")")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
-                            ))
-                            .toggleStyle(.button)
-                            .controlSize(.small)
-                            .font(.caption2.monospaced())
-                            .help("作为原始 SQL 表达式插入（如 NOW()、UUID()、DEFAULT）")
+                                .frame(width: 170, alignment: .leading)
 
-                            Toggle("\"\"", isOn: Binding(
-                                get: { isExplicitEmpty },
-                                set: { on in
-                                    if on {
-                                        explicitEmptyColumns.insert(col.name)
-                                        nullColumns.remove(col.name)
-                                        expressionColumns.remove(col.name)
-                                        fieldValues[col.name] = ""
-                                    } else {
-                                        explicitEmptyColumns.remove(col.name)
-                                    }
-                                }
-                            ))
-                            .toggleStyle(.button)
-                            .controlSize(.small)
-                            .font(.caption2.monospaced())
-                            .help("显式插入空字符串 ''（而非跳过使用默认值）")
-
-                            if col.isNullable {
-                                Toggle("NULL", isOn: Binding(
-                                    get: { isMarkedNull },
-                                    set: { on in
-                                        if on {
-                                            nullColumns.insert(col.name)
-                                            expressionColumns.remove(col.name)
-                                            explicitEmptyColumns.remove(col.name)
-                                            fieldValues.removeValue(forKey: col.name)
-                                        } else {
+                                TextField(
+                                    "",
+                                    text: Binding(
+                                        get: { isMarkedNull ? "" : (fieldValues[col.name] ?? "") },
+                                        set: { newVal in
                                             nullColumns.remove(col.name)
+                                            fieldValues[col.name] = newVal
+                                            if !newVal.isEmpty {
+                                                explicitEmptyColumns.remove(col.name)
+                                            }
                                         }
-                                    }
-                                ))
-                                .toggleStyle(.button)
-                                .controlSize(.small)
-                                .font(.caption2.monospaced())
-                                .help("显式插入 SQL NULL")
+                                    ),
+                                    prompt: Text(placeholderText)
+                                )
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .font(.callout.monospaced())
+                                .disabled(isMarkedNull)
+
+                                HStack(spacing: 4) {
+                                    Toggle("SQL", isOn: Binding(
+                                        get: { isExpr },
+                                        set: { on in
+                                            if on {
+                                                expressionColumns.insert(col.name)
+                                                nullColumns.remove(col.name)
+                                                explicitEmptyColumns.remove(col.name)
+                                            } else {
+                                                expressionColumns.remove(col.name)
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.button)
+                                    .controlSize(.small)
+                                    .font(.caption2.monospaced())
+                                    .help("作为原始 SQL 表达式插入（如 NOW()、UUID()、DEFAULT）")
+
+                                    Toggle("\"\"", isOn: Binding(
+                                        get: { isExplicitEmpty },
+                                        set: { on in
+                                            if on {
+                                                explicitEmptyColumns.insert(col.name)
+                                                nullColumns.remove(col.name)
+                                                expressionColumns.remove(col.name)
+                                                fieldValues[col.name] = ""
+                                            } else {
+                                                explicitEmptyColumns.remove(col.name)
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.button)
+                                    .controlSize(.small)
+                                    .font(.caption2.monospaced())
+                                    .help("显式插入空字符串 ''（而非跳过使用默认值）")
+
+                                    Toggle("NULL", isOn: Binding(
+                                        get: { isMarkedNull },
+                                        set: { on in
+                                            if on {
+                                                nullColumns.insert(col.name)
+                                                expressionColumns.remove(col.name)
+                                                explicitEmptyColumns.remove(col.name)
+                                                fieldValues.removeValue(forKey: col.name)
+                                            } else {
+                                                nullColumns.remove(col.name)
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.button)
+                                    .controlSize(.small)
+                                    .font(.caption2.monospaced())
+                                    .disabled(!col.isNullable)
+                                    .opacity(col.isNullable ? 1 : 0.35)
+                                    .help(col.isNullable ? "显式插入 SQL NULL" : "该列为非空约束，不允许 NULL")
+                                }
+                                .fixedSize()
                             }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            Divider()
+                                .padding(.leading, 18)
                         }
                     }
                 }
-                .formStyle(.grouped)
             }
 
             Divider()

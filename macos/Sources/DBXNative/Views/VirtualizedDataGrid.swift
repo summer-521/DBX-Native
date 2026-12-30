@@ -478,6 +478,23 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var rowIndex: Int = -1
         var colIndex: Int = -1
         var wasNullBeforeEdit: Bool = false
+        var onCancelInlineEdit: ((EditableGridTextField) -> Void)?
+
+        override func cancelOperation(_ sender: Any?) {
+            if currentEditor() != nil {
+                onCancelInlineEdit?(self)
+                return
+            }
+            super.cancelOperation(sender)
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if event.keyCode == 53, currentEditor() != nil {
+                onCancelInlineEdit?(self)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
     }
 
     /// Zero-Auto-Layout cell view for 120fps scrolling on wide tables (50+ columns).
@@ -1145,6 +1162,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 tf.isEditable = false
                 tf.isSelectable = false
                 tf.delegate = self
+                tf.onCancelInlineEdit = { [weak self] field in
+                    self?.cancelInlineEdit(for: field)
+                }
                 cell.addSubview(tf)
                 cell.textField = tf
                 textField = tf
@@ -1478,6 +1498,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             targetTV.window?.makeFirstResponder(tf)
             clearCellUndoHistory(for: tf.currentEditor(), in: targetTV.window)
             tf.currentEditor()?.selectAll(nil)
+            installEscapeMonitor(for: tf)
         }
 
         func handleDirectSingleClick(in sourceTable: NSTableView, row: Int, visualCol: Int) {
@@ -1518,6 +1539,62 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         private var isCancelingInlineEdit: Bool = false
+        private weak var activeEditingField: EditableGridTextField?
+        private var escapeKeyMonitor: Any?
+
+        private func installEscapeMonitor(for tf: EditableGridTextField) {
+            removeEscapeMonitor()
+            activeEditingField = tf
+            escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == 53,
+                      let self,
+                      let field = self.activeEditingField,
+                      field.currentEditor() != nil
+                else {
+                    return event
+                }
+                self.cancelInlineEdit(for: field)
+                return nil
+            }
+        }
+
+        private func removeEscapeMonitor() {
+            if let monitor = escapeKeyMonitor {
+                NSEvent.removeMonitor(monitor)
+                escapeKeyMonitor = nil
+            }
+            activeEditingField = nil
+        }
+
+        private func cancelInlineEdit(for tf: EditableGridTextField) {
+            removeEscapeMonitor()
+            guard tf.rowIndex >= 0, tf.colIndex >= 0 else { return }
+            isCancelingInlineEdit = true
+            let originalVal = effectiveValue(row: tf.rowIndex, col: tf.colIndex)
+            let restoredDisplay = originalVal ?? (isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL")
+            if let editor = tf.currentEditor() {
+                editor.string = restoredDisplay
+            }
+            tf.abortEditing()
+            tf.isEditable = false
+            tf.isSelectable = false
+            tf.stringValue = restoredDisplay
+            tf.font = originalVal != nil ? Self.regularFont : Self.nullFont
+            if let cell = tf.superview as? FastGridCellView {
+                cell.normalTextColor = originalVal != nil ? .labelColor : .tertiaryLabelColor
+                cell.isPlaceholderText = (originalVal == nil)
+                cell.setAccessoryVisible(false)
+                if activeAccessoryCell === cell {
+                    activeAccessoryCell = nil
+                }
+                cell.applySelectionAppearance()
+            }
+            dismissDatePickerPopover()
+            tf.window?.makeFirstResponder(tableView)
+            DispatchQueue.main.async { [weak self] in
+                self?.isCancelingInlineEdit = false
+            }
+        }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             guard let tf = control as? EditableGridTextField,
@@ -1527,18 +1604,11 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return false
             }
 
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                isCancelingInlineEdit = true
-                let originalVal = effectiveValue(row: tf.rowIndex, col: tf.colIndex)
-                if let val = originalVal {
-                    tf.stringValue = val
-                    tf.font = Self.regularFont
-                } else {
-                    tf.stringValue = isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL"
-                    tf.font = Self.nullFont
-                }
-                dismissDatePickerPopover()
-                tf.window?.makeFirstResponder(tableView)
+            let isEscapeCommand = commandSelector == #selector(NSResponder.cancelOperation(_:))
+                || (commandSelector == #selector(NSResponder.complete(_:)) && NSApp.currentEvent?.keyCode == 53)
+                || (NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.keyCode == 53)
+            if isEscapeCommand {
+                cancelInlineEdit(for: tf)
                 return true
             }
 
@@ -1599,6 +1669,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func controlTextDidEndEditing(_ obj: Notification) {
+            removeEscapeMonitor()
             guard let tf = obj.object as? EditableGridTextField else { return }
             clearCellUndoHistory(
                 for: obj.userInfo?["NSFieldEditor"] as? NSText ?? tf.currentEditor(),
@@ -1610,15 +1681,26 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             if isCommittingDatePicker {
                 return
             }
-            if isCancelingInlineEdit {
+            let movement = obj.userInfo?["NSTextMovement"] as? Int
+            let isEscEvent = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.keyCode == 53
+            if isCancelingInlineEdit || movement == NSTextMovement.cancel.rawValue || isEscEvent {
                 isCancelingInlineEdit = false
-                if let cell = tf.superview as? FastGridCellView {
-                    cell.setAccessoryVisible(false)
-                    if activeAccessoryCell === cell {
-                        activeAccessoryCell = nil
+                if tf.rowIndex >= 0, tf.colIndex >= 0 {
+                    let originalVal = effectiveValue(row: tf.rowIndex, col: tf.colIndex)
+                    let restoredDisplay = originalVal ?? (isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL")
+                    tf.stringValue = restoredDisplay
+                    tf.font = originalVal != nil ? Self.regularFont : Self.nullFont
+                    if let cell = tf.superview as? FastGridCellView {
+                        cell.normalTextColor = originalVal != nil ? .labelColor : .tertiaryLabelColor
+                        cell.isPlaceholderText = (originalVal == nil)
+                        cell.setAccessoryVisible(false)
+                        if activeAccessoryCell === cell {
+                            activeAccessoryCell = nil
+                        }
+                        cell.applySelectionAppearance()
                     }
-                    cell.applySelectionAppearance()
                 }
+                dismissDatePickerPopover()
                 return
             }
 

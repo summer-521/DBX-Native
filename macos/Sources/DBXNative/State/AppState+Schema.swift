@@ -643,6 +643,27 @@ extension AppState {
 
     func saveTableDesigner(_ draft: TableDesignerDraft) async {
         guard !blockIfSQLReadOnly(draft.connectionID, action: "保存表结构修改") else { return }
+        // 前置校验：空字段名与重复字段名
+        var seenFieldNames: Set<String> = []
+        var duplicateNames: [String] = []
+        for field in draft.fields {
+            let trimmed = field.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                errorMessage = "存在未命名的字段，请先填写字段名后再保存。"
+                statusMessage = "表结构校验未通过"
+                return
+            }
+            let key = trimmed.lowercased()
+            if !seenFieldNames.insert(key).inserted, !duplicateNames.contains(trimmed) {
+                duplicateNames.append(trimmed)
+            }
+        }
+        if !duplicateNames.isEmpty {
+            errorMessage = "存在重复的字段名：\(duplicateNames.joined(separator: "、"))，请修改后再保存。"
+            statusMessage = "表结构校验未通过"
+            return
+        }
+
         let statements = draft.generateSQLStatements()
         guard !statements.isEmpty else {
             statusMessage = "当前表结构没有变更"

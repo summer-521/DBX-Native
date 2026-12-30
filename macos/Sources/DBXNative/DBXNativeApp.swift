@@ -98,7 +98,7 @@ struct DBXNativeApp: App {
                         appState.flushPendingPersistence()
                     }
                     appDelegate.onShouldTerminate = { [appState] in
-                        let activeTxTabs = appState.sqlTabs.filter { $0.manualTransactionMode && $0.hasOpenTransaction }
+                        let activeTxTabs = appState.sqlTabs.filter(\.hasUncommittedManualTransaction)
                         if !activeTxTabs.isEmpty {
                             let alert = NSAlert()
                             alert.alertStyle = .warning
@@ -424,7 +424,7 @@ struct DBXNativeApp: App {
                         appState.flushPendingPersistence()
                     }
                     appDelegate.onShouldTerminate = { [appState] in
-                        let activeTxTabs = appState.sqlTabs.filter { $0.manualTransactionMode && $0.hasOpenTransaction }
+                        let activeTxTabs = appState.sqlTabs.filter(\.hasUncommittedManualTransaction)
                         if !activeTxTabs.isEmpty {
                             let alert = NSAlert()
                             alert.alertStyle = .warning

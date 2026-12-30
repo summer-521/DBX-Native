@@ -40,10 +40,12 @@ if [ ! -f "$DYLIB_SRC" ]; then
   exit 1
 fi
 
-echo "==> Building DBXNative ($PROFILE)..."
+SDK_VERSION="$(xcrun --show-sdk-version 2>/dev/null || echo 14.0)"
+echo "==> Building DBXNative ($PROFILE, minos 14.0, sdk $SDK_VERSION)..."
 CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache TMPDIR=/tmp \
   swift build --package-path "$MACOS_DIR" --configuration "$PROFILE" \
-    --scratch-path "$MACOS_DIR/.build" --disable-sandbox
+    --scratch-path "$MACOS_DIR/.build" --disable-sandbox \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION"
 
 echo "==> Packaging DBX Native.app ($PROFILE, zh-Hans localization)..."
 rm -rf "$APP_BUNDLE"

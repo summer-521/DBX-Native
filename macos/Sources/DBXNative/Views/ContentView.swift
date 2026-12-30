@@ -97,9 +97,10 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Button {
                                 showExportPopover = false
-                                appState.exportCurrentResult(format: .csv)
+                                appState.exportOptionsTriggerToken += 1
                             } label: {
-                                Label("导出为 CSV…", systemImage: "tablecells")
+                                Label("高级导出选项…", systemImage: "slider.horizontal.3")
+                                    .fontWeight(.medium)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
@@ -107,11 +108,14 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
 
+                            Divider()
+                                .padding(.vertical, 2)
+
                             Button {
                                 showExportPopover = false
-                                appState.exportCurrentResult(format: .json)
+                                appState.exportCurrentResult(format: .csv)
                             } label: {
-                                Label("导出为 JSON…", systemImage: "curlybraces")
+                                Label("快捷导出 CSV…", systemImage: "tablecells")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
@@ -123,18 +127,31 @@ struct ContentView: View {
                                 showExportPopover = false
                                 appState.exportCurrentResult(format: .xlsx)
                             } label: {
-                                Label("导出为 Excel (.xlsx)…", systemImage: "tablecells.badge.ellipsis")
+                                Label("快捷导出 Excel (.xlsx)…", systemImage: "tablecells.badge.ellipsis")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+
+                            Button {
+                                showExportPopover = false
+                                appState.exportCurrentResult(format: .json)
+                            } label: {
+                                Label("快捷导出 JSON…", systemImage: "curlybraces")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
                             Button {
                                 showExportPopover = false
                                 appState.exportCurrentResult(format: .sqlInsert)
                             } label: {
-                                Label("导出为 SQL INSERT…", systemImage: "doc.plaintext")
+                                Label("快捷导出 SQL INSERT…", systemImage: "doc.plaintext")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
@@ -143,7 +160,7 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                         }
                         .padding(8)
-                        .frame(width: 210)
+                        .frame(width: 220)
                     }
                 }
 

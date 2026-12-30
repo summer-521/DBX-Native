@@ -82,10 +82,10 @@ struct InspectorPanelView: View {
 
             VStack(spacing: 0) {
                 // Row Navigation + Edit Toggle + Field Search
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
                     HStack(spacing: 6) {
                         Text("#\(srcRow + 1) / \(result.rows.count)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.secondary)
 
                         Button {
@@ -94,10 +94,10 @@ struct InspectorPanelView: View {
                             }
                         } label: {
                             Image(systemName: "chevron.up")
-                                .font(.caption2)
+                                .font(.system(size: 11, weight: .medium))
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .disabled(rowIdx <= 0)
                         .help("上一行")
 
@@ -107,10 +107,10 @@ struct InspectorPanelView: View {
                             }
                         } label: {
                             Image(systemName: "chevron.down")
-                                .font(.caption2)
+                                .font(.system(size: 11, weight: .medium))
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .disabled(rowIdx + 1 >= result.rows.count)
                         .help("下一行")
 
@@ -119,35 +119,36 @@ struct InspectorPanelView: View {
                         if canEdit {
                             Toggle("编辑", isOn: $isEditingInspectorRow)
                                 .toggleStyle(.button)
-                                .controlSize(.mini)
-                                .font(.caption2)
+                                .controlSize(.small)
+                                .font(.system(size: 11.5, weight: .medium))
                         }
                     }
 
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                         TextField("搜索字段名或值...", text: $fieldSearchText)
                             .textFieldStyle(.plain)
-                            .font(.caption)
+                            .font(.system(size: 12))
                         if !fieldSearchText.isEmpty {
                             Button {
                                 fieldSearchText = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.caption2)
+                                    .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.secondary.opacity(0.2)))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.2)))
                 }
-                .padding(8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
                 .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
 
                 Divider()
@@ -525,20 +526,20 @@ struct InspectorPanelView: View {
 
         VStack(spacing: 0) {
             // Search & Filter Bar
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     TextField("搜索 SQL / 数据库 / 错误...", text: $historySearch)
                         .textFieldStyle(.plain)
-                        .font(.caption)
+                        .font(.system(size: 12))
                     if !historySearch.isEmpty {
                         Button {
                             historySearch = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
@@ -549,22 +550,27 @@ struct InspectorPanelView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.2)))
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Picker("", selection: $historyStatusFilter) {
                         Text("全部").tag(0)
                         Text("成功").tag(1)
                         Text("失败").tag(2)
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented)
-                    .controlSize(.mini)
+                    .controlSize(.small)
+                    .fixedSize()
+
+                    Spacer()
 
                     Toggle("本连接", isOn: $historyCurrentConnectionOnly)
                         .toggleStyle(.checkbox)
-                        .controlSize(.mini)
-                        .font(.caption2)
+                        .controlSize(.small)
+                        .font(.system(size: 12))
                 }
             }
-            .padding(8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
 
             Divider()

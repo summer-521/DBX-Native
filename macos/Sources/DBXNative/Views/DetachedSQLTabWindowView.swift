@@ -234,13 +234,76 @@ struct DetachedSQLTabWindowView: View {
                 }
 
                 Button {
+                    Task { await appState.toggleTransactionMode(tabID: tab.id) }
+                } label: {
+                    Text(tab.manualTransactionMode ? "Tx: 手动" : "Tx: 自动")
+                        .foregroundStyle(tab.manualTransactionMode ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRunning || appState.isReadOnlyConnection(tab.connectionID))
+                .help(tab.manualTransactionMode ? "当前为手动事务模式，点击切换回自动提交" : "当前为自动提交模式，点击切换为手动事务 (BEGIN)")
+
+                if tab.manualTransactionMode {
+                    Button {
+                        Task { await appState.commitTransaction(tabID: tab.id) }
+                    } label: {
+                        Label("提交", systemImage: "checkmark")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(tab.hasUncommittedTxChanges ? .orange : nil)
+                    .controlSize(.small)
+                    .disabled(isRunning || !tab.hasUncommittedTxChanges)
+                    .help("提交当前事务 (COMMIT)")
+
+                    Button {
+                        Task { await appState.rollbackTransaction(tabID: tab.id) }
+                    } label: {
+                        Label("回滚", systemImage: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isRunning || !tab.hasUncommittedTxChanges)
+                    .help("回滚当前事务 (ROLLBACK)")
+                }
+
+                Divider()
+                    .frame(height: 16)
+
+                Button {
                     editorController.openFind(showReplace: false)
                 } label: {
-                    Image(systemName: "magnifyingglass")
+                    Label("查找", systemImage: "magnifyingglass")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("查找 (⌘F)")
+
+                Button {
+                    let isPG = appState.isPostgreSQL(connectionID: tab.connectionID)
+                    editorController.formatSelectionOrAll(isPostgreSQL: isPG)
+                } label: {
+                    Label("格式化", systemImage: "text.alignleft")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!tab.hasSQLContent)
+                .help("格式化 SQL (⇧⌥F)")
+
+                Button {
+                    Task {
+                        await appState.runExplainSQL(
+                            overrideSQL: selectedSQL.isEmpty ? nil : selectedSQL,
+                            targetTabID: tab.id
+                        )
+                    }
+                } label: {
+                    Label("EXPLAIN", systemImage: "waveform.path.ecg")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRunning || !tab.hasSQLContent)
+                .help("查看执行计划 (⌘E)")
             } else {
                 Button {
                     Task { await appState.runCurrentSQL(overrideSQL: nil, targetTabID: tab.id) }

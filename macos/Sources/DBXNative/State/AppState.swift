@@ -113,6 +113,7 @@ final class AppState {
     var findBarTriggerToken: Int = 0
     var findBarShowReplace: Bool = false
     var resultFindTriggerToken: Int = 0
+    var exportOptionsTriggerToken: Int = 0
     var designerTabs: [TableDesignerDraft] = []
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
@@ -579,8 +580,22 @@ final class AppState {
 
     private static func loadSQLSnippets() -> [SQLSnippet] {
         guard let data = UserDefaults.standard.data(forKey: sqlSnippetsKey),
-              let decoded = try? JSONDecoder().decode([SQLSnippet].self, from: data)
+              var decoded = try? JSONDecoder().decode([SQLSnippet].self, from: data)
         else { return SQLSnippet.defaults }
+        let newByTrigger = Dictionary(uniqueKeysWithValues: SQLSnippet.defaults.map { ($0.trigger, $0.body) })
+        var migrated = false
+        for i in decoded.indices {
+            let trig = decoded[i].trigger
+            if let legacy = SQLSnippet.legacyDefaultBodies[trig],
+               decoded[i].body == legacy,
+               let upgraded = newByTrigger[trig] {
+                decoded[i].body = upgraded
+                migrated = true
+            }
+        }
+        if migrated, let encoded = try? JSONEncoder().encode(decoded) {
+            UserDefaults.standard.set(encoded, forKey: sqlSnippetsKey)
+        }
         return decoded
     }
 
@@ -1779,7 +1794,7 @@ final class AppState {
     }
 
     func requestDisconnect(profile: ConnectionProfile) {
-        let openTxTabs = sqlTabs.filter { $0.connectionID == profile.id && $0.manualTransactionMode && $0.hasOpenTransaction }
+        let openTxTabs = sqlTabs.filter { $0.connectionID == profile.id && $0.hasUncommittedManualTransaction }
         if !openTxTabs.isEmpty {
             let names = openTxTabs.prefix(3).map(\.title).joined(separator: "、")
             let suffix = openTxTabs.count > 3 ? " 等 \(openTxTabs.count) 个标签页" : ""
@@ -2118,7 +2133,7 @@ final class AppState {
 
     func requestCloseDatabase(connectionID: String, database: String) {
         let openTxTabs = sqlTabs.filter {
-            $0.connectionID == connectionID && $0.database == database && $0.manualTransactionMode && $0.hasOpenTransaction
+            $0.connectionID == connectionID && $0.database == database && $0.hasUncommittedManualTransaction
         }
         if !openTxTabs.isEmpty {
             let names = openTxTabs.prefix(3).map(\.title).joined(separator: "、")

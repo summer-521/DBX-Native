@@ -13,6 +13,8 @@ struct SQLWorkspacePanelView: View {
     @State private var renamingTabID: UUID? = nil
     @State private var renameTabInput: String = ""
     @State private var draggingTabID: UUID? = nil
+    @State private var lastTabTapID: UUID? = nil
+    @State private var lastTabTapTime: Date = .distantPast
 
     var body: some View {
         VStack(spacing: 0) {
@@ -569,11 +571,12 @@ struct SQLWorkspacePanelView: View {
                         Label("提交", systemImage: "checkmark")
                     }
                     .buttonStyle(.bordered)
+                    .tint(tab.hasUncommittedTxChanges ? .orange : nil)
                     .controlSize(.small)
                     .font(barFont)
                     .fixedSize()
-                    .disabled(appState.runningQueriesByTab[tab.id] != nil)
-                    .help("提交当前事务 (COMMIT)")
+                    .disabled(appState.runningQueriesByTab[tab.id] != nil || !tab.hasUncommittedTxChanges)
+                    .help(tab.hasUncommittedTxChanges ? "提交当前未提交的事务 (COMMIT)" : "当前事务暂无未提交的写操作")
 
                     Button {
                         Task { await appState.rollbackTransaction(tabID: tab.id) }
@@ -584,8 +587,8 @@ struct SQLWorkspacePanelView: View {
                     .controlSize(.small)
                     .font(barFont)
                     .fixedSize()
-                    .disabled(appState.runningQueriesByTab[tab.id] != nil)
-                    .help("回滚当前事务 (ROLLBACK)")
+                    .disabled(appState.runningQueriesByTab[tab.id] != nil || !tab.hasUncommittedTxChanges)
+                    .help(tab.hasUncommittedTxChanges ? "回滚当前未提交的事务 (ROLLBACK)" : "当前事务暂无未提交的写操作")
                 }
             }
 
@@ -673,6 +676,7 @@ struct SQLWorkspacePanelView: View {
                         editorController.formatSelectionOrAll(isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID))
                     } label: {
                         Image(systemName: "text.alignleft")
+                            .frame(minWidth: 16, minHeight: 15)
                     }
                     .help("格式化 SQL (⇧⌥F)")
 
@@ -683,6 +687,7 @@ struct SQLWorkspacePanelView: View {
                         Task { await appState.runExplainSQL(overrideSQL: target, targetTabID: tab.id) }
                     } label: {
                         Image(systemName: "bolt.horizontal")
+                            .frame(minWidth: 16, minHeight: 15)
                     }
                     .disabled(appState.runningQueriesByTab[tab.id] != nil || !hasContent)
                     .help("查看执行计划 (⌘E)")
@@ -860,14 +865,24 @@ struct SQLWorkspacePanelView: View {
                     )
                     .opacity(draggingTabID == tab.id ? 0.55 : 1.0)
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        if tab.tableName == nil {
+                    .onTapGesture {
+                        let now = Date()
+                        if lastTabTapID == tab.id,
+                           now.timeIntervalSince(lastTabTapTime) < 0.35,
+                           tab.tableName == nil {
+                            lastTabTapID = nil
                             renameTabInput = tab.title
                             renamingTabID = tab.id
+                        } else {
+                            lastTabTapID = tab.id
+                            lastTabTapTime = now
+                            if !isActive {
+                                appState.activeTabID = tab.id
+                                appState.activeDesignerID = nil
+                                appState.showingObjectBrowser = false
+                                Task { await appState.selectTab(tab.id) }
+                            }
                         }
-                    }
-                    .onTapGesture {
-                        Task { await appState.selectTab(tab.id) }
                     }
                     .onDrag {
                         draggingTabID = tab.id

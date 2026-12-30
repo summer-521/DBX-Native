@@ -215,7 +215,10 @@ struct SQLTextEditor: NSViewRepresentable {
                 textView.customUndoManager = controller.undoManager(for: newTabID)
             }
             if textView.string != text {
+                let um = textView.undoManager
+                um?.disableUndoRegistration()
                 textView.string = text
+                um?.enableUndoRegistration()
             }
             context.coordinator.gutterView?.invalidateLineOffsets()
             context.coordinator.updateGutterWidthIfNeeded()
@@ -229,7 +232,10 @@ struct SQLTextEditor: NSViewRepresentable {
             context.coordinator.scheduleDiagnosticsUpdate(for: textView)
         } else if textView.string != text {
             let selected = textView.selectedRange()
+            let um = textView.undoManager
+            um?.disableUndoRegistration()
             textView.string = text
+            um?.enableUndoRegistration()
             context.coordinator.gutterView?.invalidateLineOffsets()
             context.coordinator.updateGutterWidthIfNeeded()
             context.coordinator.invalidateHighlightRange()
@@ -396,6 +402,18 @@ struct SQLTextEditor: NSViewRepresentable {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+            // Cmd + Z -> Undo
+            if flags == .command && chars == "z" {
+                onDismissCompletion?()
+                undoManager?.undo()
+                return true
+            }
+            // Shift + Cmd + Z -> Redo
+            if flags == [.shift, .command] && chars == "z" {
+                onDismissCompletion?()
+                undoManager?.redo()
+                return true
+            }
             // Cmd + F -> Inline Find
             if flags == .command && chars == "f" {
                 onDismissCompletion?()
@@ -1764,6 +1782,11 @@ struct SQLTextEditor: NSViewRepresentable {
             completionComputeTask?.cancel()
             diagnosticsDebounceTask?.cancel()
             NotificationCenter.default.removeObserver(self)
+        }
+
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            guard let id = activeTabID ?? parent.tabID else { return nil }
+            return parent.controller?.undoManager(for: id)
         }
 
         func cancelPendingWork() {

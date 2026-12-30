@@ -90,8 +90,14 @@ final class SQLEditorController {
                 textView.enclosingScrollView?.reflectScrolledClipView(clipView)
             }
         } else {
-            textView.setSelectedRange(NSRange(location: 0, length: 0))
-            textView.scrollToBeginningOfDocument(nil)
+            textView.setSelectedRange(NSRange(location: nsLen, length: 0))
+            textView.scrollRangeToVisible(NSRange(location: nsLen, length: 0))
+            DispatchQueue.main.async { [weak textView] in
+                guard let tv = textView, let window = tv.window else { return }
+                window.makeFirstResponder(tv)
+                let end = (tv.string as NSString).length
+                tv.setSelectedRange(NSRange(location: end, length: 0))
+            }
         }
         pendingTabstops.removeAll()
         activeErrorHighlightRange = nil
