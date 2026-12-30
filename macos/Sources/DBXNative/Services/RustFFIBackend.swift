@@ -13,8 +13,8 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         await engine.disconnect(connectionId: connectionId)
     }
 
-    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?, redisSentinelPassword: String?) async throws -> String {
-        try await engine.testConnection(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase, redisSentinelPasswordOverride: redisSentinelPassword))
+    func testConnection(profile: ConnectionProfile, password: String, sshPassword: String?, sshPassphrase: String?, redisSentinelPassword: String?, httpTunnelToken: String?) async throws -> String {
+        try await engine.testConnection(config: toNativeConfig(profile, password: password, sshPassword: sshPassword, sshPassphrase: sshPassphrase, redisSentinelPasswordOverride: redisSentinelPassword, httpTunnelTokenOverride: httpTunnelToken))
     }
 
     func listDatabases(connectionId: String) async throws -> [DatabaseNode] {
@@ -599,7 +599,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         return RedisScanPage(
             nextCursor: page.nextCursor,
             keys: page.keys.map {
-                RedisKeyItem(key: $0.key, keyRawBase64: $0.keyRawBase64, keyType: $0.keyType, ttl: $0.ttl)
+                RedisKeyItem(key: $0.key, keyRawBase64: $0.keyRawBase64, keyType: $0.keyType, ttl: $0.ttl, valuePreview: "")
             }
         )
     }
@@ -651,7 +651,8 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
         password: String,
         sshPassword: String?,
         sshPassphrase: String?,
-        redisSentinelPasswordOverride: String? = nil
+        redisSentinelPasswordOverride: String? = nil,
+        httpTunnelTokenOverride: String? = nil
     ) -> NativeConnectionConfig {
         let nativeSSH: NativeSshTunnelConfig?
         if let ssh = profile.sshTunnel, ssh.enabled, !ssh.host.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -671,7 +672,7 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
 
         let nativeHTTP: NativeHttpTunnelConfig?
         if let ht = profile.httpTunnel, ht.enabled, !ht.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let token = KeychainService.loadPassword(account: "\(profile.id)::http_tunnel_token")
+            let token = httpTunnelTokenOverride ?? KeychainService.loadPassword(account: "\(profile.id)::http_tunnel_token")
             nativeHTTP = NativeHttpTunnelConfig(
                 mode: ht.mode.rawValue,
                 url: ht.url.trimmingCharacters(in: .whitespacesAndNewlines),

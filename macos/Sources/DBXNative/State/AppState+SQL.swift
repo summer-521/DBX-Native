@@ -97,6 +97,8 @@ extension AppState {
                 if let currentIdx = self.tabIndex(for: targetID) {
                     self.sqlTabs[currentIdx].pendingEdits = [:]
                     self.sqlTabs[currentIdx].pendingInserts = []
+                    self.sqlTabs[currentIdx].pendingDeletes = []
+                    self.sqlTabs[currentIdx].pendingExpressionCells = []
                 }
                 await proceed()
             }
@@ -105,7 +107,7 @@ extension AppState {
 
     func closeTab(_ tabID: UUID, forceDiscard: Bool = false, forceCloseTx: Bool = false) {
         guard let idx = sqlTabs.firstIndex(where: { $0.id == tabID }) else { return }
-        if !forceDiscard && (!sqlTabs[idx].pendingEdits.isEmpty || !sqlTabs[idx].pendingInserts.isEmpty) {
+        if !forceDiscard && sqlTabs[idx].hasAnyPendingGridChanges {
             guardPendingGridChanges(tabID: tabID, actionName: "关闭标签页") { [weak self] in
                 self?.closeTab(tabID, forceDiscard: true, forceCloseTx: forceCloseTx)
             }
@@ -370,8 +372,9 @@ extension AppState {
             )
             if let idx = tabIndex(for: tabID) {
                 sqlTabs[idx].columns = loadedCols
-                if shouldSelectPGCTID(connectionID: connectionID, database: database, schema: effectiveSchema, tableName: tableName, columns: loadedCols) {
-                    sqlTabs[idx].sqlText = "SELECT ctid::text AS \"__dbx_ctid\", *\nFROM \(target)\nLIMIT \(defaultPageSize);"
+                let selectList = tableDataSelectList(connectionID: connectionID, database: database, schema: effectiveSchema, tableName: tableName, columns: loadedCols)
+                if selectList != "*" {
+                    sqlTabs[idx].sqlText = "SELECT \(selectList)\nFROM \(target)\nLIMIT \(defaultPageSize);"
                 }
             }
             cacheTableColumns(loadedCols, forKey: tableCacheKey(connectionID: connectionID, database: database, schema: effectiveSchema, table: tableName))
@@ -445,14 +448,15 @@ extension AppState {
             )
             if let idx = tabIndex(for: tabID) {
                 sqlTabs[idx].columns = loadedCols
-                if shouldSelectPGCTID(
+                let selectList = tableDataSelectList(
                     connectionID: connectionID,
                     database: database,
                     schema: effectiveSchema,
                     tableName: tableName,
                     columns: loadedCols
-                ) {
-                    sqlTabs[idx].sqlText = "SELECT ctid::text AS \"__dbx_ctid\", *\nFROM \(target)\nWHERE \(whereClause)\nLIMIT \(defaultPageSize);"
+                )
+                if selectList != "*" {
+                    sqlTabs[idx].sqlText = "SELECT \(selectList)\nFROM \(target)\nWHERE \(whereClause)\nLIMIT \(defaultPageSize);"
                 }
             }
             cacheTableColumns(
@@ -469,20 +473,25 @@ extension AppState {
         await loadCurrentTabIndexesAndDDL(tabID: tabID)
     }
 
-    private func shouldSelectPGCTID(
+    private func tableDataSelectList(
         connectionID: String,
         database: String,
         schema: String?,
         tableName: String,
         columns: [ColumnMetadata]
-    ) -> Bool {
-        guard isPostgreSQL(connectionID: connectionID) else { return false }
-        guard !columns.contains(where: \.isPrimaryKey) else { return false }
+    ) -> String {
+        guard !columns.contains(where: \.isPrimaryKey) else { return "*" }
         let scopeKey = objectCacheKey(connectionID: connectionID, database: database, schema: schema)
         if objectsByDatabase[scopeKey]?.first(where: { $0.name == tableName })?.kind == .view {
-            return false
+            return "*"
         }
-        return true
+        if isPostgreSQL(connectionID: connectionID) {
+            return "ctid::text AS \"__dbx_ctid\", *"
+        }
+        if isSQLite(connectionID: connectionID) {
+            return "rowid AS \"__dbx_rowid\", *"
+        }
+        return "*"
     }
 
     // MARK: - 表分页、排序、筛选与刷新
@@ -513,13 +522,13 @@ extension AppState {
         let limit = sqlTabs[idx].pageSize
         let offset = sqlTabs[idx].pageIndex * limit
         let offsetPart = offset > 0 ? " OFFSET \(offset)" : ""
-        let selectList = shouldSelectPGCTID(
+        let selectList = tableDataSelectList(
             connectionID: connID,
             database: db,
             schema: schema,
             tableName: table,
             columns: sqlTabs[idx].columns
-        ) ? "ctid::text AS \"__dbx_ctid\", *" : "*"
+        )
 
         sqlTabs[idx].sqlText = "SELECT \(selectList)\nFROM \(target)\(wherePart)\(orderPart)\nLIMIT \(limit)\(offsetPart);"
         await runCurrentSQL(bypassSafetyCheck: true, targetTabID: tabID)
@@ -1264,8 +1273,8 @@ extension AppState {
         statusMessage = "查询已中止"
     }
 
-    func toggleTransactionMode() async {
-        guard let idx = activeTabIndex else { return }
+    func toggleTransactionMode(tabID: UUID? = nil) async {
+        guard let idx = tabID.flatMap({ tabIndex(for: $0) }) ?? activeTabIndex else { return }
         let targetTabID = sqlTabs[idx].id
         let sessionID = targetTabID.uuidString
         let connID = sqlTabs[idx].connectionID
@@ -2684,7 +2693,7 @@ extension AppState {
                 postStatus = "已事务提交 " + summaryParts.joined(separator: "、") + "（影响 \(affected) 行）"
             }
             await runCurrentSQL(overrideSQL: refreshSQL, bypassSafetyCheck: true, bypassParameterPrompt: true, targetTabID: targetTabID)
-            if insertCount > 0 && !isQueryTab {
+            if (plan.insertCount > 0 || plan.deleteCount > 0) && !isQueryTab {
                 await fetchCurrentTableRowCount(tabID: targetTabID)
             }
             statusMessage = postStatus
@@ -2765,7 +2774,7 @@ extension AppState {
             )
         }
 
-        if !tab.pendingEdits.isEmpty || !tab.pendingInserts.isEmpty {
+        if tab.hasAnyPendingGridChanges {
             guardPendingGridChanges(tabID: tab.id, actionName: "删除数据行") {
                 showDeleteConfirm()
             }
@@ -3104,10 +3113,11 @@ extension AppState {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let connID = tab?.connectionID ?? selectedProfileID ?? ""
-        let isPG = isPostgreSQL(connectionID: connID)
-        let isSQLite = isSQLite(connectionID: connID)
-        let tableIdent = quoteIdent(tab?.tableName ?? selectedTable ?? "exported_table", isPG: isPG)
-        let pkCols = tab?.primaryKeys.filter { projected.columns.contains($0) } ?? []
+        let connEngine = engine(for: connID)
+        let isPG = connEngine == .postgresql
+        let isSQLite = connEngine == .sqlite
+        let tableIdent = SQLBuilder.quoteIdent(tab?.tableName ?? selectedTable ?? "exported_table", engine: connEngine)
+        let pkCols = (tab?.columns ?? []).filter(\.isPrimaryKey).map(\.name).filter { projected.columns.contains($0) }
 
         Task { @MainActor in
             let busyToken = beginBusy()
@@ -3156,8 +3166,15 @@ extension AppState {
         }
         let sqlVal: (String?) -> String = { raw in
             guard let raw else { return "NULL" }
-            let escaped = raw.replacingOccurrences(of: "'", with: "''")
-            return "'\(escaped)'"
+            if isPG || isSQLite {
+                let escaped = raw.replacingOccurrences(of: "'", with: "''")
+                return "'\(escaped)'"
+            } else {
+                let escaped = raw
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "'", with: "''")
+                return "'\(escaped)'"
+            }
         }
 
         switch options.format {

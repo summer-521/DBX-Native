@@ -14,7 +14,7 @@ struct GeneratedSQLRequest: Identifiable {
     let id = UUID()
     let kind: GeneratedSQLKind
     let connectionTitle: String
-    let isPostgreSQL: Bool
+    let engine: DatabaseEngine
     let database: String?
     let schema: String?
     let tableName: String
@@ -151,10 +151,10 @@ struct GeneratedSQLSheet: View {
     private func quoteIdent(_ ident: String) -> String {
         let isSimple = ident.range(of: #"^[a-zA-Z_][a-zA-Z0-9_]*$"#, options: .regularExpression) != nil
         let isReserved = Self.reservedKeywords.contains(ident.lowercased())
-        let needsPGCaseQuote = request.isPostgreSQL && ident != ident.lowercased()
+        let needsPGCaseQuote = request.engine == .postgresql && ident != ident.lowercased()
 
         if !isSimple || isReserved || needsPGCaseQuote {
-            return SQLBuilder.quoteIdent(ident, isPG: request.isPostgreSQL)
+            return SQLBuilder.quoteIdent(ident, engine: request.engine)
         }
         return ident
     }
@@ -163,12 +163,15 @@ struct GeneratedSQLSheet: View {
         let table = quoteIdent(request.tableName)
         guard useFullyQualifiedName else { return table }
 
-        if request.isPostgreSQL {
+        switch request.engine {
+        case .postgresql:
             if let schema = request.schema, !schema.isEmpty {
                 return "\(quoteIdent(schema)).\(table)"
             }
             return table
-        } else {
+        case .sqlite:
+            return table
+        default:
             if let db = request.database, !db.isEmpty {
                 return "\(quoteIdent(db)).\(table)"
             }
@@ -204,7 +207,7 @@ struct GeneratedSQLSheet: View {
             return trimmed.lowercased()
         }
 
-        return SQLBuilder.sqlLiteral(raw, isPG: request.isPostgreSQL)
+        return SQLBuilder.sqlLiteral(raw, engine: request.engine)
     }
 
     private var effectiveKeyIndices: [Int] {

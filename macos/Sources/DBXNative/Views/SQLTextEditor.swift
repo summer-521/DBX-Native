@@ -22,7 +22,7 @@ struct SQLTextEditor: NSViewRepresentable {
     var snippets: [SQLSnippet] = []
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
-    var onAnalyzeDiagnostics: ((String) -> [SQLDiagnostic])? = nil
+    var onAnalyzeDiagnostics: (@Sendable (String) -> [SQLDiagnostic])? = nil
     var onRequestTableColumns: ((String) -> Void)? = nil
     var onSelectionChange: ((String) -> Void)? = nil
     var onExecuteAll: (() -> Void)? = nil
@@ -2027,7 +2027,7 @@ struct SQLTextEditor: NSViewRepresentable {
             var selectedRangeAfterInsert: NSRange? = nil
 
             // Snippet trigger completion -> expand with tabstops
-            if item.detail.hasPrefix("片段 · "),
+            if item.detail?.hasPrefix("片段 · ") == true,
                let matchedSnippet = parent.snippets.first(where: { $0.trigger.caseInsensitiveCompare(item.text) == .orderedSame }) {
                 isProgrammaticEdit = true
                 parent.controller?.insertSnippet(matchedSnippet.body, inRange: currentReplacementRange)

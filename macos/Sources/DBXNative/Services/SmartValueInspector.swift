@@ -87,20 +87,7 @@ enum SmartValueInspector {
         }
 
         let date = Date(timeIntervalSince1970: seconds)
-        let localFmt = DateFormatter()
-        localFmt.locale = Locale(identifier: "en_US_POSIX")
-        localFmt.timeZone = TimeZone.current
-        localFmt.dateFormat = isMs ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
-
-        let utcFmt = DateFormatter()
-        utcFmt.locale = Locale(identifier: "en_US_POSIX")
-        utcFmt.timeZone = TimeZone(secondsFromGMT: 0)
-        utcFmt.dateFormat = isMs ? "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'" : "yyyy-MM-dd'T'HH:mm:ss'Z'"
-
-        let relFmt = RelativeDateTimeFormatter()
-        relFmt.locale = Locale(identifier: "zh_Hans")
-        relFmt.unitsStyle = .short
-        let relative = relFmt.localizedString(for: date, relativeTo: Date())
+        let (localFormatted, utcFormatted, relative) = formatUnixTimestamp(date: date, isMs: isMs)
 
         let tzOffsetSec = TimeZone.current.secondsFromGMT(for: date)
         let tzHours = tzOffsetSec / 3600
@@ -111,10 +98,57 @@ enum SmartValueInspector {
             rawNumeric: num,
             isMilliseconds: isMs,
             date: date,
-            localFormatted: localFmt.string(from: date),
-            utcFormatted: utcFmt.string(from: date),
+            localFormatted: localFormatted,
+            utcFormatted: utcFormatted,
             relativeText: relative,
             timeZoneLabel: tzLabel
+        )
+    }
+
+    private static let formatterLock = NSLock()
+    private static let localSecFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+    private static let localMsFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+    private static let utcSecFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return f
+    }()
+    private static let utcMsFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+        return f
+    }()
+    nonisolated(unsafe) private static let relativeFmt: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_Hans")
+        f.unitsStyle = .short
+        return f
+    }()
+
+    private static func formatUnixTimestamp(date: Date, isMs: Bool) -> (String, String, String) {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        let localFmt = isMs ? localMsFmt : localSecFmt
+        localFmt.timeZone = TimeZone.current
+        let utcFmt = isMs ? utcMsFmt : utcSecFmt
+        return (
+            localFmt.string(from: date),
+            utcFmt.string(from: date),
+            relativeFmt.localizedString(for: date, relativeTo: Date())
         )
     }
 

@@ -1867,10 +1867,18 @@ struct RedisWorkspaceView: View {
                     guard !elements.isEmpty else { return }
                     hllAddInput = ""
                     Task {
-                        let escKey = item.key.replacingOccurrences(of: "\"", with: "\\\"")
-                        let args = elements.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: " ")
-                        _ = try? await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: appState.currentRedisDBIndex, command: "PFADD \"\(escKey)\" \(args)")
-                        await appState.selectRedisKey(item)
+                        let escapeArg: (String) -> String = { s in
+                            s.replacingOccurrences(of: "\\", with: "\\\\")
+                             .replacingOccurrences(of: "\"", with: "\\\"")
+                        }
+                        let escKey = escapeArg(item.key)
+                        let args = elements.map { "\"\(escapeArg($0))\"" }.joined(separator: " ")
+                        do {
+                            _ = try await appState.backend.executeRedisCommand(connectionId: connID, dbIndex: appState.currentRedisDBIndex, command: "PFADD \"\(escKey)\" \(args)")
+                            await appState.selectRedisKey(item)
+                        } catch {
+                            appState.errorMessage = appState.formatError(error)
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)

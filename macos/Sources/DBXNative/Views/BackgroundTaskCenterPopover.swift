@@ -85,18 +85,20 @@ struct BackgroundTaskCenterPopover: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
-                Button {
-                    if isExpanded {
-                        expandedLogIDs.remove(task.id)
-                    } else {
-                        expandedLogIDs.insert(task.id)
+                if !task.logs.isEmpty {
+                    Button {
+                        if isExpanded {
+                            expandedLogIDs.remove(task.id)
+                        } else {
+                            expandedLogIDs.insert(task.id)
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2)
                     }
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
+                    .buttonStyle(.plain)
+                    .help("展开/收起任务日志")
                 }
-                .buttonStyle(.plain)
-                .help("展开/收起任务日志")
             }
 
             if task.status == .running {

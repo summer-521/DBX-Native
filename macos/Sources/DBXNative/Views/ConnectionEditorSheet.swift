@@ -500,7 +500,7 @@ struct ConnectionEditorSheet: View {
                     let profile = buildProfile()
                     if httpTunnelEnabled && !httpTunnelToken.isEmpty {
                         _ = KeychainService.savePassword(httpTunnelToken, account: "\(profile.id)::http_tunnel_token")
-                    } else if !httpTunnelEnabled {
+                    } else {
                         _ = KeychainService.deletePassword(account: "\(profile.id)::http_tunnel_token")
                     }
                     Task {
@@ -870,6 +870,7 @@ struct ConnectionEditorSheet: View {
                     switch val {
                     case "disable":
                         useTLS = false
+                        pgDisableSSL = true
                     case "verify-full", "verify_identity":
                         useTLS = true
                         tlsMode = "verify-full"
@@ -901,7 +902,8 @@ struct ConnectionEditorSheet: View {
             password: password,
             sshPassword: sshPassword,
             sshPassphrase: sshPassphrase,
-            redisSentinelPassword: (engine == .redis && redisMode == .sentinel) ? redisSentinelPassword : nil
+            redisSentinelPassword: (engine == .redis && redisMode == .sentinel) ? redisSentinelPassword : nil,
+            httpTunnelToken: httpTunnelEnabled ? httpTunnelToken : nil
         )
         switch outcome {
         case .success(let msg):

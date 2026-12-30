@@ -627,7 +627,7 @@ fn build_connection_url(
 
     let raw_target_host = config.host.trim();
     let effective_ip = effective_host.parse::<std::net::IpAddr>().ok();
-    let preserve_tls_sni = config.ssh_tunnel.is_some()
+    let preserve_tls_sni = (config.ssh_tunnel.is_some() || config.http_tunnel.is_some())
         && config.use_tls
         && !raw_target_host.is_empty()
         && !raw_target_host.eq_ignore_ascii_case(effective_host)
@@ -2124,19 +2124,23 @@ impl DbxNativeEngine {
             resolve_endpoint(&config, &self.http_tunnels, &http_key).await?;
         let url = build_connection_url(&config, &eff_host, eff_port, None);
         let timeout = Duration::from_secs(config.connect_timeout_secs.unwrap_or(10).clamp(3, 120));
-        let ca_cert = config
-            .ca_cert_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let ca_cert = if config.use_tls {
+            config
+                .ca_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let init_queries: Vec<String> = config
             .init_script
             .as_deref()
             .map(|s| {
-                s.split(';')
-                    .map(str::trim)
+                sql_core::split_sql_statements_for_database(s, to_dbx_database_type(config.engine))
+                    .into_iter()
+                    .map(|stmt| stmt.trim().to_string())
                     .filter(|stmt| !stmt.is_empty())
-                    .map(ToOwned::to_owned)
                     .collect()
             })
             .unwrap_or_default();
@@ -2301,11 +2305,15 @@ impl DbxNativeEngine {
             resolve_endpoint(&config, &self.http_tunnels, &test_key).await?;
         let url = build_connection_url(&config, &eff_host, eff_port, None);
         let timeout = Duration::from_secs(config.connect_timeout_secs.unwrap_or(8).clamp(3, 60));
-        let ca_cert = config
-            .ca_cert_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let ca_cert = if config.use_tls {
+            config
+                .ca_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
         let result: Result<String, DbxError> = match config.engine {
             NativeEngineKind::MySql | NativeEngineKind::MariaDb => {

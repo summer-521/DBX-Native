@@ -969,18 +969,14 @@ struct ERDiagramSheet: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         ForEach(edges) { edge in
+                            let badgeColor: Color = edge.kind == .physicalFK ? .blue : (edge.kind == .inferredLogical ? .teal : .purple)
                             HStack(spacing: 8) {
                                 Text(edge.kind.displayName)
                                     .font(.system(size: 10, weight: .semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(
-                                        (edge.kind == .physicalFK ? Color.blue : (edge.kind == .inferredLogical ? Color.teal : Color.purple)).opacity(0.14),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(
-                                        edge.kind == .physicalFK ? .blue : (edge.kind == .inferredLogical ? .teal : .purple)
-                                    )
+                                    .background(badgeColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(badgeColor)
 
                                 Text("\(edge.fromTable).\(edge.fromColumns.joined(separator: ",")) → \(edge.toTable).\(edge.toColumns.joined(separator: ","))")
                                     .font(.system(size: 11, design: .monospaced))
@@ -995,11 +991,11 @@ struct ERDiagramSheet: View {
                                         appState.openSQLInNewTab(
                                             title: "外键 DDL: \(edge.fromTable)",
                                             sql: ddl,
-                                            connectionID: target.connection.id,
+                                            connectionID: target.connectionID,
                                             database: target.database,
                                             schema: target.schema
                                         )
-                                        dismiss()
+                                        if !isDetachedWindow { dismiss() }
                                     } label: {
                                         Image(systemName: "link.badge.plus")
                                             .font(.caption)
@@ -2001,9 +1997,10 @@ struct ERDiagramSheet: View {
     }
 
     private func generatePhysicalForeignKeyDDL(for edge: ERDRelationEdge) -> String {
-        let isPG = target.connection.engine == .postgresql
+        let engine = appState.engine(for: target.connectionID)
+        let isPG = engine == .postgresql
         let q: (String) -> String = { ident in
-            isPG ? "\"\(ident.replacingOccurrences(of: "\"", with: "\"\""))\"" : "`\(ident.replacingOccurrences(of: "`", with: "``"))`"
+            SQLBuilder.quoteIdent(ident, engine: engine)
         }
         let scopePrefix: String = {
             if isPG, let sc = target.schema, !sc.isEmpty { return "\(q(sc))." }

@@ -47,6 +47,9 @@
 		D1A000010000000000000009 /* DetachedSQLTabWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A000020000000000000009 /* DetachedSQLTabWindowView.swift */; };
 		D1A00001000000000000000A /* ResultDiffSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A00002000000000000000A /* ResultDiffSheet.swift */; };
 		D1A00001000000000000000B /* MockDataGeneratorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A00002000000000000000B /* MockDataGeneratorSheet.swift */; };
+		D1A00001000000000000000C /* BackgroundTaskCenterPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A00002000000000000000C /* BackgroundTaskCenterPopover.swift */; };
+		D1A00001000000000000000D /* DMLPreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A00002000000000000000D /* DMLPreviewSheet.swift */; };
+		D1A00001000000000000000E /* ExportOptionsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A00002000000000000000E /* ExportOptionsSheet.swift */; };
 		A0DC910B00A50E0EEEB03BCA /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04E8B3DA182EFDAE2F0EAB07 /* AppState.swift */; };
 		A4C8312C2CC19E4C66637833 /* StreamingSQLStatementReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FE64651E4519CF06E97DB44 /* StreamingSQLStatementReader.swift */; };
 		A942D12AFEDD32671E01A37D /* dbx_ffi.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AD3CF7C95C687FCF5F0BBC1F /* dbx_ffi.xcframework */; };
@@ -104,6 +107,9 @@
 		D1A000020000000000000009 /* DetachedSQLTabWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetachedSQLTabWindowView.swift; sourceTree = "<group>"; };
 		D1A00002000000000000000A /* ResultDiffSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultDiffSheet.swift; sourceTree = "<group>"; };
 		D1A00002000000000000000B /* MockDataGeneratorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockDataGeneratorSheet.swift; sourceTree = "<group>"; };
+		D1A00002000000000000000C /* BackgroundTaskCenterPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundTaskCenterPopover.swift; sourceTree = "<group>"; };
+		D1A00002000000000000000D /* DMLPreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DMLPreviewSheet.swift; sourceTree = "<group>"; };
+		D1A00002000000000000000E /* ExportOptionsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportOptionsSheet.swift; sourceTree = "<group>"; };
 		3DC46BA648B555D53171262B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		428D98EC2EC9766C1938B6F6 /* InfoPlist.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; path = InfoPlist.strings; sourceTree = "<group>"; };
 		45671A0561A291ED2738F0AF /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
@@ -273,6 +279,9 @@
 				D1A000020000000000000009 /* DetachedSQLTabWindowView.swift */,
 				D1A00002000000000000000A /* ResultDiffSheet.swift */,
 				D1A00002000000000000000B /* MockDataGeneratorSheet.swift */,
+				D1A00002000000000000000C /* BackgroundTaskCenterPopover.swift */,
+				D1A00002000000000000000D /* DMLPreviewSheet.swift */,
+				D1A00002000000000000000E /* ExportOptionsSheet.swift */,
 				BB7205BD2091D72FA77B11F0 /* ExplainPlanSheet.swift */,
 				295F1E6DA2B1FB913F9C0775 /* GeneratedSQLSheet.swift */,
 				A573C120DF2E7B6B1A609A87 /* ImportDataSheet.swift */,
@@ -456,6 +465,9 @@
 				D1A000010000000000000009 /* DetachedSQLTabWindowView.swift in Sources */,
 				D1A00001000000000000000A /* ResultDiffSheet.swift in Sources */,
 				D1A00001000000000000000B /* MockDataGeneratorSheet.swift in Sources */,
+				D1A00001000000000000000C /* BackgroundTaskCenterPopover.swift in Sources */,
+				D1A00001000000000000000D /* DMLPreviewSheet.swift in Sources */,
+				D1A00001000000000000000E /* ExportOptionsSheet.swift in Sources */,
 				7F8385494DB1994581B9AB63 /* DatabaseModels.swift in Sources */,
 				ABFDDDDCC3FD5613317416E8 /* ExplainPlanSheet.swift in Sources */,
 				856721DF6B2F1D9C6A55E18C /* GeneratedSQLSheet.swift in Sources */,

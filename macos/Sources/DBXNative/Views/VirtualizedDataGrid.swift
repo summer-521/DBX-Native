@@ -807,6 +807,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         private static let searchMatchBgColor = NSColor.systemYellow.withAlphaComponent(0.24)
         private static let activeSearchMatchBgColor = NSColor.systemOrange.withAlphaComponent(0.42)
         private static let internalCTIDColumn = "__dbx_ctid"
+        private static let internalRowIDColumn = "__dbx_rowid"
+        private static func isInternalRowColumn(_ name: String) -> Bool {
+            name == internalCTIDColumn || name == internalRowIDColumn
+        }
         private static let cellIdentifier = NSUserInterfaceItemIdentifier("DataGridCell")
         private static let rowNumberCellIdentifier = NSUserInterfaceItemIdentifier("RowNumberCell")
         private static let rowNumberColumnID = NSUserInterfaceItemIdentifier("row_number")
@@ -900,13 +904,13 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             guard !tables.isEmpty else {
                 return parent.result.columns.indices.filter { idx in
                     let name = parent.result.columns[idx]
-                    return name != Self.internalCTIDColumn && !parent.hiddenColumns.contains(name)
+                    return !Self.isInternalRowColumn(name) && !parent.hiddenColumns.contains(name)
                 }
             }
             return tables.flatMap { tv in
                 tv.tableColumns.compactMap { dataColIndex(for: $0) }
             }
-            .filter { $0 >= 0 && $0 < parent.result.columns.count && parent.result.columns[$0] != Self.internalCTIDColumn }
+            .filter { $0 >= 0 && $0 < parent.result.columns.count && !Self.isInternalRowColumn(parent.result.columns[$0]) }
         }
 
         private func rowNumberWidth(for rowCount: Int) -> CGFloat {
@@ -943,7 +947,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             var pinnedIndices: [Int] = []
             var pinnedIndexSet = Set<Int>()
             for pinnedName in parent.pinnedColumns {
-                if pinnedName != Self.internalCTIDColumn,
+                if !Self.isInternalRowColumn(pinnedName),
                    !parent.hiddenColumns.contains(pinnedName),
                    let idx = result.columns.indices.first(where: { result.columns[$0] == pinnedName && !pinnedIndexSet.contains($0) })
                 {
@@ -953,7 +957,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
             var normalIndices: [Int] = []
             for (idx, name) in result.columns.enumerated() {
-                if name == Self.internalCTIDColumn || parent.hiddenColumns.contains(name) || pinnedIndexSet.contains(idx) {
+                if Self.isInternalRowColumn(name) || parent.hiddenColumns.contains(name) || pinnedIndexSet.contains(idx) {
                     continue
                 }
                 normalIndices.append(idx)
@@ -1391,7 +1395,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                   dataCol < parent.result.columns.count
             else { return false }
             let colName = parent.result.columns[dataCol]
-            if colName == "__dbx_ctid" { return false }
+            if Self.isInternalRowColumn(colName) { return false }
             if let allowed = parent.editableColumnNames {
                 return allowed.contains(colName.lowercased())
             }

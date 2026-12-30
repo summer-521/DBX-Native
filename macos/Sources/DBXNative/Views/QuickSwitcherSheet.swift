@@ -268,7 +268,7 @@ struct QuickSwitcherSheet: View {
             let schemaName: String? = parts.count >= 3 && !parts[2].isEmpty ? parts[2] : nil
             let connName = appState.profile(for: connID)?.name ?? ""
             let ctxPrefix = [connName, dbName, schemaName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
-            let pinnedSet = Set(appState.pinnedTables(for: connID, database: dbName, schema: schemaName))
+            let pinnedSet = Set(appState.pinnedTables(for: connID, database: dbName, schema: schemaName).map(\.tableName))
 
             for obj in objs where obj.kind == .table || obj.kind == .view {
                 let isPinned = pinnedSet.contains(obj.name)

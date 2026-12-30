@@ -51,7 +51,7 @@ final class AppState {
     private static let savedQueriesKey = "com.dbx.native.savedQueries.v1"
     private static let savedSessionTabsKey = "com.dbx.native.savedSessionTabs.v1"
     private static let queryHistoryFile = "query_history.json"
-    private static let savedQueriesFile = "saved_queries.json"
+    static let savedQueriesFile = "saved_queries.json"
     private static let savedSessionTabsFile = "session_tabs.json"
     private static let pinnedTablesFile = "pinned_tables.json"
     private static let preferencesKey = "com.dbx.native.preferences.v1"
@@ -62,6 +62,9 @@ final class AppState {
     var creatingConnectionGroupID: String?
     var profiles: [ConnectionProfile] = []
     var selectedProfileID: String?
+    var selectedProfile: ConnectionProfile? {
+        selectedProfileID.flatMap { profile(for: $0) }
+    }
     var connectedIDs: Set<String> = []
 
     // 侧边栏树形结构数据缓存与过滤
@@ -507,27 +510,9 @@ final class AppState {
 
     func cloneConnection(_ source: ConnectionProfile) {
         let newID = UUID().uuidString
-        let copy = ConnectionProfile(
-            id: newID,
-            name: "\(source.name) 副本",
-            engine: source.engine,
-            host: source.host,
-            port: source.port,
-            username: source.username,
-            database: source.database,
-            useTLS: source.useTLS,
-            sshTunnel: source.sshTunnel,
-            groupID: source.groupID,
-            environment: source.environment,
-            isReadOnly: source.isReadOnly,
-            redisMode: source.redisMode,
-            redisNodes: source.redisNodes,
-            redisSentinelMaster: source.redisSentinelMaster,
-            tlsMode: source.tlsMode,
-            tlsInsecure: source.tlsInsecure,
-            visibleDatabases: source.visibleDatabases,
-            showSystemDatabases: source.showSystemDatabases
-        )
+        var copy = source
+        copy.id = newID
+        copy.name = "\(source.name) 副本"
         let pwd = KeychainService.loadPassword(account: source.id)
         if !pwd.isEmpty {
             KeychainService.savePassword(pwd, account: newID)
@@ -543,6 +528,10 @@ final class AppState {
         let sentinelPwd = KeychainService.loadPassword(account: "\(source.id)::redis_sentinel")
         if !sentinelPwd.isEmpty {
             KeychainService.savePassword(sentinelPwd, account: "\(newID)::redis_sentinel")
+        }
+        let httpToken = KeychainService.loadPassword(account: "\(source.id)::http_tunnel_token")
+        if !httpToken.isEmpty {
+            KeychainService.savePassword(httpToken, account: "\(newID)::http_tunnel_token")
         }
 
         if let idx = profiles.firstIndex(where: { $0.id == source.id }) {
@@ -1708,7 +1697,7 @@ final class AppState {
         database: String? = nil,
         schema: String? = nil
     ) -> UUID {
-        let connID = connectionID ?? selectedProfileID
+        let connID = connectionID ?? selectedProfileID ?? ""
         let db = database ?? selectedDatabase
         let sc = schema ?? selectedSchema
         let tab = SQLWorkspaceTab(
@@ -1723,7 +1712,7 @@ final class AppState {
         activeTabID = tab.id
         activeDesignerID = nil
         showingObjectBrowser = false
-        scheduleSaveSessionTabs()
+        schedulePersistSessionTabs()
         return tab.id
     }
 
@@ -1816,12 +1805,14 @@ final class AppState {
             )
             return
         }
-        let dirtyGridTabs = sqlTabs.filter { $0.connectionID == profile.id && (!$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty) }
+        let dirtyGridTabs = sqlTabs.filter { $0.connectionID == profile.id && $0.hasAnyPendingGridChanges }
         let dirtyDesigners = designerTabs.filter { $0.connectionID == profile.id && $0.hasUnsavedChanges }
-        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty {
+        let dirtySQLTabs = sqlTabs.filter { $0.connectionID == profile.id && $0.isModified }
+        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty || !dirtySQLTabs.isEmpty {
             var parts: [String] = []
             if !dirtyGridTabs.isEmpty { parts.append("\(dirtyGridTabs.count) 个表格修改") }
             if !dirtyDesigners.isEmpty { parts.append("\(dirtyDesigners.count) 个表设计器修改") }
+            if !dirtySQLTabs.isEmpty { parts.append("\(dirtySQLTabs.count) 个未保存的 SQL 文件/查询") }
             pendingGridDiscardPrompt = PendingGridDiscardPrompt(
                 actionName: "断开连接",
                 message: "连接「\(profile.name)」存在未保存的\(parts.joined(separator: "、"))，断开后这些修改将被丢弃。",
@@ -1884,6 +1875,7 @@ final class AppState {
         KeychainService.deletePassword(account: "\(profile.id)::ssh")
         KeychainService.deletePassword(account: "\(profile.id)::ssh_passphrase")
         KeychainService.deletePassword(account: "\(profile.id)::redis_sentinel")
+        KeychainService.deletePassword(account: "\(profile.id)::http_tunnel_token")
         profiles.removeAll { $0.id == profile.id }
         if pinnedTables.contains(where: { $0.connectionID == profile.id }) {
             pinnedTables.removeAll { $0.connectionID == profile.id }
@@ -2154,15 +2146,22 @@ final class AppState {
             return
         }
         let dirtyGridTabs = sqlTabs.filter {
-            $0.connectionID == connectionID && $0.database == database && (!$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty)
+            $0.connectionID == connectionID && $0.database == database && $0.hasAnyPendingGridChanges
         }
         let dirtyDesigners = designerTabs.filter {
             $0.connectionID == connectionID && $0.database == database && $0.hasUnsavedChanges
         }
-        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty {
+        let dirtySQLTabs = sqlTabs.filter {
+            $0.connectionID == connectionID && $0.database == database && $0.isModified
+        }
+        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty || !dirtySQLTabs.isEmpty {
+            var parts: [String] = []
+            if !dirtyGridTabs.isEmpty { parts.append("\(dirtyGridTabs.count) 个表格修改") }
+            if !dirtyDesigners.isEmpty { parts.append("\(dirtyDesigners.count) 个表设计器修改") }
+            if !dirtySQLTabs.isEmpty { parts.append("\(dirtySQLTabs.count) 个未保存的 SQL 文件/查询") }
             pendingGridDiscardPrompt = PendingGridDiscardPrompt(
                 actionName: "关闭数据库",
-                message: "数据库「\(database)」存在未保存的表格或表设计器修改，关闭后这些修改将被丢弃。",
+                message: "数据库「\(database)」存在未保存的\(parts.joined(separator: "、"))，关闭后这些修改将被丢弃。",
                 onDiscard: { [weak self] in
                     self?.closeDatabase(connectionID: connectionID, database: database)
                 }
@@ -2227,7 +2226,8 @@ final class AppState {
         password: String,
         sshPassword: String = "",
         sshPassphrase: String = "",
-        redisSentinelPassword: String? = nil
+        redisSentinelPassword: String? = nil,
+        httpTunnelToken: String? = nil
     ) async -> Result<String, Error> {
         do {
             let msg = try await backend.testConnection(
@@ -2235,7 +2235,8 @@ final class AppState {
                 password: password,
                 sshPassword: sshPassword.isEmpty ? nil : sshPassword,
                 sshPassphrase: sshPassphrase.isEmpty ? nil : sshPassphrase,
-                redisSentinelPassword: redisSentinelPassword
+                redisSentinelPassword: redisSentinelPassword,
+                httpTunnelToken: httpTunnelToken
             )
             return .success(msg)
         } catch {

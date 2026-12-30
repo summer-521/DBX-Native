@@ -547,7 +547,7 @@ struct RedisMemoryAnalysisView: View {
                         keysRawBase64: rawKeys
                     )) ?? [:]
                     for (k, rawKey) in zip(slice, rawKeys) {
-                        let memBytes = Int64(clamping: memMap[rawKey] ?? 0 ?? 0)
+                        let memBytes = Int64(clamping: (memMap[rawKey] ?? nil) ?? 0)
                         entries.append(RedisMemoryKeyEntry(
                             key: k.key,
                             keyRawBase64: k.keyRawBase64,
@@ -581,7 +581,7 @@ struct RedisMemoryAnalysisView: View {
             let prev = map[prefix] ?? (0, 0)
             map[prefix] = (prev.count + 1, prev.bytes + item.memoryBytes)
         }
-        return map.map { ($0.key, $0.value.count, $0.value.bytes) }
+        return map.map { (prefix: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
             .sorted { $0.bytes > $1.bytes }
             .prefix(8)
             .map { $0 }

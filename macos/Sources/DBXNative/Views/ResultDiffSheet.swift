@@ -15,6 +15,7 @@ struct ResultDiffRequest: Identifiable {
     let initialRightID: String
     let initialRowA: Int
     let initialRowB: Int
+    var engine: DatabaseEngine = .mysql
 }
 
 enum ResultDiffMode: String, CaseIterable, Identifiable {
@@ -769,31 +770,30 @@ struct ResultDiffSheet: View {
 
     private func copySyncPatchSQL() {
         guard let summary else { return }
-        let tablePlaceholder = "target_table"
-        let sqlVal: (String?) -> String = { v in
-            guard let v else { return "NULL" }
-            return "'\(v.replacingOccurrences(of: "'", with: "''"))'"
-        }
+        let engine = request.engine
+        let tablePlaceholder = SQLBuilder.quoteIdent("target_table", engine: engine)
+        let qIdent: (String) -> String = { SQLBuilder.quoteIdent($0, engine: engine) }
+        let sqlVal: (String?) -> String = { SQLBuilder.sqlLiteral($0, engine: engine) }
         let keyColIdx: Int? = alignColumnName == "__ROW_INDEX__"
             ? (summary.columns.isEmpty ? nil : 0)
             : summary.columns.firstIndex(of: alignColumnName)
 
         var stmts: [String] = [
-            "-- Sync Patch SQL (将基准 A 同步至对比 B；请先替换表名 \(tablePlaceholder) 并核对 WHERE 条件)"
+            "-- Sync Patch SQL (将基准 A 同步至对比 B；请先替换表名 target_table 并核对 WHERE 条件)"
         ]
         for row in summary.rows {
             switch row.status {
             case .unchanged:
                 continue
             case .added:
-                let cols = summary.columns.joined(separator: ", ")
+                let cols = summary.columns.map(qIdent).joined(separator: ", ")
                 let vals = summary.columns.indices.map { cIdx in
                     sqlVal(cIdx < row.rightValues.count ? row.rightValues[cIdx] : nil)
                 }.joined(separator: ", ")
                 stmts.append("INSERT INTO \(tablePlaceholder) (\(cols)) VALUES (\(vals));")
             case .removed:
                 if let kIdx = keyColIdx {
-                    let kCol = summary.columns[kIdx]
+                    let kCol = qIdent(summary.columns[kIdx])
                     let kVal = kIdx < row.leftValues.count ? row.leftValues[kIdx] : nil
                     let whereClause = kVal == nil ? "\(kCol) IS NULL" : "\(kCol) = \(sqlVal(kVal))"
                     stmts.append("DELETE FROM \(tablePlaceholder) WHERE \(whereClause);")
@@ -801,12 +801,12 @@ struct ResultDiffSheet: View {
             case .modified:
                 let setClauses = row.changedColumnIndices.sorted().compactMap { cIdx -> String? in
                     guard cIdx < summary.columns.count else { return nil }
-                    let col = summary.columns[cIdx]
+                    let col = qIdent(summary.columns[cIdx])
                     let newVal = cIdx < row.rightValues.count ? row.rightValues[cIdx] : nil
                     return "\(col) = \(sqlVal(newVal))"
                 }
                 guard !setClauses.isEmpty, let kIdx = keyColIdx else { continue }
-                let kCol = summary.columns[kIdx]
+                let kCol = qIdent(summary.columns[kIdx])
                 let kVal = kIdx < row.leftValues.count ? row.leftValues[kIdx] : nil
                 let whereClause = kVal == nil ? "\(kCol) IS NULL" : "\(kCol) = \(sqlVal(kVal))"
                 stmts.append("UPDATE \(tablePlaceholder) SET \(setClauses.joined(separator: ", ")) WHERE \(whereClause);")

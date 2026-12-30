@@ -5,13 +5,13 @@ struct VisualFilterBarView: View {
     @Binding var logic: TableFilterLogic
     let columns: [ColumnMetadata]
     let fallbackColumnNames: [String]
-    let isPostgreSQL: Bool
+    let engine: DatabaseEngine
     var onApply: (String) -> Void
     var onClear: () -> Void
 
     private var availableColumnNames: [String] {
         let names = columns.isEmpty ? fallbackColumnNames : columns.map(\.name)
-        return names.filter { $0 != "__dbx_ctid" }
+        return names.filter { $0 != "__dbx_ctid" && $0 != "__dbx_rowid" }
     }
 
     var body: some View {
@@ -59,7 +59,7 @@ struct VisualFilterBarView: View {
                         rules: rules,
                         logic: logic,
                         columns: columns,
-                        isPostgreSQL: isPostgreSQL
+                        engine: engine
                     )
                     onApply(sql)
                 } label: {
@@ -118,7 +118,7 @@ struct VisualFilterBarView: View {
                                         rules: rules,
                                         logic: logic,
                                         columns: columns,
-                                        isPostgreSQL: isPostgreSQL
+                                        engine: engine
                                     )
                                     onApply(sql)
                                 }
@@ -137,7 +137,7 @@ struct VisualFilterBarView: View {
                                             rules: rules,
                                             logic: logic,
                                             columns: columns,
-                                            isPostgreSQL: isPostgreSQL
+                                            engine: engine
                                         )
                                         onApply(sql)
                                     }
@@ -174,15 +174,15 @@ struct VisualFilterBarView: View {
         rules: [TableFilterRule],
         logic: TableFilterLogic,
         columns: [ColumnMetadata],
-        isPostgreSQL: Bool
+        engine: DatabaseEngine
     ) -> String {
-        let colTypeMap = Dictionary(uniqueKeysWithValues: columns.map { ($0.name, $0.dataType.lowercased()) })
+        let colTypeMap = Dictionary(columns.map { ($0.name, $0.dataType.lowercased()) }, uniquingKeysWith: { first, _ in first })
         var clauses: [String] = []
 
         for rule in rules where rule.isEnabled {
             let colName = rule.column.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !colName.isEmpty else { continue }
-            let colIdent = quoteIdent(colName, isPG: isPostgreSQL)
+            let colIdent = SQLBuilder.quoteIdent(colName, engine: engine)
             let dataType = colTypeMap[colName] ?? ""
             let isNumeric = isNumericType(dataType)
 
@@ -194,17 +194,17 @@ struct VisualFilterBarView: View {
             case .equals, .notEquals, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual:
                 let raw = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !raw.isEmpty else { continue }
-                let lit = formatScalar(raw, isNumeric: isNumeric, isPG: isPostgreSQL)
+                let lit = formatScalar(raw, isNumeric: isNumeric, engine: engine)
                 clauses.append("\(colIdent) \(rule.op.rawValue) \(lit)")
             case .contains:
                 let raw = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !raw.isEmpty else { continue }
-                let lit = quoteString("%\(raw)%", isPG: isPostgreSQL)
-                clauses.append(isPostgreSQL ? "\(colIdent)::text ILIKE \(lit)" : "\(colIdent) LIKE \(lit)")
+                let lit = quoteString("%\(raw)%", engine: engine)
+                clauses.append(engine == .postgresql ? "\(colIdent)::text ILIKE \(lit)" : "\(colIdent) LIKE \(lit)")
             case .like, .notLike:
                 let raw = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !raw.isEmpty else { continue }
-                let lit = quoteString(raw, isPG: isPostgreSQL)
+                let lit = quoteString(raw, engine: engine)
                 clauses.append("\(colIdent) \(rule.op.rawValue) \(lit)")
             case .inList, .notInList:
                 let parts = rule.value
@@ -212,26 +212,19 @@ struct VisualFilterBarView: View {
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                 guard !parts.isEmpty else { continue }
-                let formatted = parts.map { formatScalar($0, isNumeric: isNumeric, isPG: isPostgreSQL) }
+                let formatted = parts.map { formatScalar($0, isNumeric: isNumeric, engine: engine) }
                 clauses.append("\(colIdent) \(rule.op.rawValue) (\(formatted.joined(separator: ", ")))")
             case .between:
                 let a = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 let b = rule.secondValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !a.isEmpty && !b.isEmpty else { continue }
-                let litA = formatScalar(a, isNumeric: isNumeric, isPG: isPostgreSQL)
-                let litB = formatScalar(b, isNumeric: isNumeric, isPG: isPostgreSQL)
+                let litA = formatScalar(a, isNumeric: isNumeric, engine: engine)
+                let litB = formatScalar(b, isNumeric: isNumeric, engine: engine)
                 clauses.append("\(colIdent) BETWEEN \(litA) AND \(litB)")
             }
         }
 
         return clauses.joined(separator: " \(logic.rawValue) ")
-    }
-
-    private static func quoteIdent(_ ident: String, isPG: Bool) -> String {
-        if isPG {
-            return "\"\(ident.replacingOccurrences(of: "\"", with: "\"\""))\""
-        }
-        return "`\(ident.replacingOccurrences(of: "`", with: "``"))`"
     }
 
     private static func isNumericType(_ dataType: String) -> Bool {
@@ -244,22 +237,14 @@ struct VisualFilterBarView: View {
             || dataType.contains("serial")
     }
 
-    private static func formatScalar(_ raw: String, isNumeric: Bool, isPG: Bool) -> String {
+    private static func formatScalar(_ raw: String, isNumeric: Bool, engine: DatabaseEngine) -> String {
         if isNumeric, Double(raw) != nil {
             return raw
         }
-        return quoteString(raw, isPG: isPG)
+        return quoteString(raw, engine: engine)
     }
 
-    private static func quoteString(_ raw: String, isPG: Bool) -> String {
-        if isPG {
-            let escaped = raw.replacingOccurrences(of: "\0", with: "")
-                .replacingOccurrences(of: "'", with: "''")
-            return "'\(escaped)'"
-        }
-        let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\0", with: "\\0")
-            .replacingOccurrences(of: "'", with: "''")
-        return "'\(escaped)'"
+    private static func quoteString(_ raw: String, engine: DatabaseEngine) -> String {
+        SQLBuilder.sqlLiteral(raw, engine: engine)
     }
 }

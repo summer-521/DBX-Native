@@ -1237,8 +1237,12 @@ struct TableDesignerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             TextField("如 ENUM('a','b') / vector(1536)", text: Binding(
-                                get: { draft.fields[idx].baseType },
-                                set: { draft.fields[idx].baseType = $0 }
+                                get: { draft.fields.first(where: { $0.id == fieldID })?.baseType ?? "" },
+                                set: { newValue in
+                                    if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                        draft.fields[idx].baseType = newValue
+                                    }
+                                }
                             ))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
@@ -1250,8 +1254,12 @@ struct TableDesignerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             TextField("如 age >= 0", text: Binding(
-                                get: { draft.fields[idx].checkExpression },
-                                set: { draft.fields[idx].checkExpression = $0 }
+                                get: { draft.fields.first(where: { $0.id == fieldID })?.checkExpression ?? "" },
+                                set: { newValue in
+                                    if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                        draft.fields[idx].checkExpression = newValue
+                                    }
+                                }
                             ))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
@@ -1263,8 +1271,12 @@ struct TableDesignerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             TextField("GENERATED AS 表达式", text: Binding(
-                                get: { draft.fields[idx].generatedExpression },
-                                set: { draft.fields[idx].generatedExpression = $0 }
+                                get: { draft.fields.first(where: { $0.id == fieldID })?.generatedExpression ?? "" },
+                                set: { newValue in
+                                    if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                        draft.fields[idx].generatedExpression = newValue
+                                    }
+                                }
                             ))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
@@ -1277,8 +1289,12 @@ struct TableDesignerView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 TextField("PG 类型转换表达式", text: Binding(
-                                    get: { draft.fields[idx].pgUsingExpression },
-                                    set: { draft.fields[idx].pgUsingExpression = $0 }
+                                    get: { draft.fields.first(where: { $0.id == fieldID })?.pgUsingExpression ?? "" },
+                                    set: { newValue in
+                                        if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                            draft.fields[idx].pgUsingExpression = newValue
+                                        }
+                                    }
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)

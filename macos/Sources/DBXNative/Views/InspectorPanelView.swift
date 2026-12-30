@@ -425,8 +425,8 @@ struct InspectorPanelView: View {
                                 Text("\(fk.columns.joined(separator: ", ")) → \(fk.referencedTable)(\(fk.referencedColumns.joined(separator: ", ")))")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.blue)
-                                if let onDel = fk.onDelete, !onDel.isEmpty {
-                                    Text("ON DELETE \(onDel)")
+                                if !fk.onDelete.isEmpty {
+                                    Text("ON DELETE \(fk.onDelete)")
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }

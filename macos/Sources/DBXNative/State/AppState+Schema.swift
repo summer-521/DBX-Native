@@ -241,11 +241,15 @@ extension AppState {
     }
 
     func runTableMaintenance(connectionID: String, database: String, schema: String?, tableName: String, action: String) async {
+        let normalizedAction = action.uppercased()
+        if normalizedAction != "INTEGRITY" {
+            guard !blockIfSQLReadOnly(connectionID, action: "表维护（\(action)）") else { return }
+        }
         let isPG = isPostgreSQL(connectionID: connectionID)
         let isSQLite = isSQLite(connectionID: connectionID)
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
         let sql: String
-        switch action.uppercased() {
+        switch normalizedAction {
         case "VACUUM":
             sql = isSQLite ? "VACUUM;" : "VACUUM (ANALYZE) \(target);"
         case "ANALYZE":
@@ -257,19 +261,39 @@ extension AppState {
         default:
             return
         }
+        let queryID = UUID().uuidString
         let taskID = registerTrackedTask(title: "\(action) \(tableName)", kind: "表维护", detail: sql)
-        let busyToken = beginBusy()
-        defer { endBusy(busyToken) }
-        do {
-            let res = try await backend.executeSQL(connectionId: connectionID, sql: sql, database: database, schema: schema)
-            let msg = "表维护完成：\(action) \(tableName)（耗时 \(res.executionTimeMs) ms）"
-            statusMessage = msg
-            finishBackgroundTask(taskID, status: .completed, detail: msg)
-        } catch {
-            let err = formatError(error)
-            errorMessage = "表维护失败：\(err)"
-            finishBackgroundTask(taskID, status: .failed, detail: err)
+        let backend = self.backend
+        let worker = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let busyToken = self.beginBusy()
+            defer { self.endBusy(busyToken) }
+            do {
+                let res = try await withTaskCancellationHandler {
+                    try await backend.executeSQL(
+                        connectionId: connectionID,
+                        sql: sql,
+                        database: database,
+                        schema: schema,
+                        queryId: queryID
+                    )
+                } onCancel: {
+                    Task { await backend.cancelQuery(queryId: queryID) }
+                }
+                let msg = "表维护完成：\(action) \(tableName)（耗时 \(res.executionTimeMs) ms）"
+                self.statusMessage = msg
+                self.finishBackgroundTask(taskID, status: .completed, detail: msg)
+            } catch is CancellationError {
+                self.statusMessage = "已取消表维护：\(action) \(tableName)"
+                self.finishBackgroundTask(taskID, status: .cancelled, detail: "已取消")
+            } catch {
+                let err = self.formatError(error)
+                self.errorMessage = "表维护失败：\(err)"
+                self.finishBackgroundTask(taskID, status: .failed, detail: err)
+            }
         }
+        attachHandle(worker, toBackgroundTask: taskID)
+        await worker.value
     }
 
     func requestTruncateTable(connectionID: String, database: String, schema: String? = nil, tableName: String) {
@@ -1136,9 +1160,10 @@ extension AppState {
             )
         }
 
-        let isPG = isPostgreSQL(connectionID: connectionID)
+        let connEngine = engine(for: connectionID)
+        let isPG = connEngine == .postgresql
         let target = qualifiedTableTarget(connectionID: connectionID, database: database, schema: schema, tableName: tableName)
-        let colList = columns.map { quoteIdent($0, isPG: isPG) }.joined(separator: ", ")
+        let colList = columns.map { SQLBuilder.quoteIdent($0, engine: connEngine) }.joined(separator: ", ")
         let colIndexMap = Dictionary(columns.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
 
         if mode == .appendOrUpdate && isPG && primaryKeyColumns.isEmpty {
@@ -1188,7 +1213,7 @@ extension AppState {
                         colIndexMap: colIndexMap,
                         chunkRows: chunkRows,
                         mode: mode,
-                        isPG: isPG,
+                        engine: connEngine,
                         includeCopyDelete: includeCopyDelete
                     )
                 }.value

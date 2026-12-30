@@ -556,8 +556,23 @@ struct MockDataGeneratorSheet: View {
         let cols = activeConfigs
         let pools = fkSamplePools
         let nullRate = nullRatePercent
+        let dstEngine = targetEngine
+        let dateFmt = DateFormatter()
+        dateFmt.locale = Locale(identifier: "en_US_POSIX")
+        dateFmt.dateFormat = "yyyy-MM-dd"
+        let tsFmt = DateFormatter()
+        tsFmt.locale = Locale(identifier: "en_US_POSIX")
+        tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         previewRows = (0..<5).map { idx in
-            Self.generateRow(index: idx, configs: cols, fkPools: pools, nullRatePercent: nullRate)
+            Self.generateRow(
+                index: idx,
+                configs: cols,
+                fkPools: pools,
+                nullRatePercent: nullRate,
+                engine: dstEngine,
+                dateFmt: dateFmt,
+                tsFmt: tsFmt
+            )
         }
     }
 

@@ -81,8 +81,12 @@ struct SQLResultPanelView: View {
         nonmutating set { resultDisplayBridge.filteredCache = newValue }
     }
 
+    private var currentTabIndex: Int? {
+        appState.tabIndex(for: tabID)
+    }
+
     private var rawTabResult: QueryResultSet? {
-        guard let tab = currentTab else { return appState.queryResult }
+        guard let tab = currentTab else { return nil }
         if let pinnedID = tab.activePinnedResultID,
            let pinned = tab.pinnedResults.first(where: { $0.id == pinnedID })
         {
@@ -261,7 +265,7 @@ struct SQLResultPanelView: View {
                     VStack(spacing: 0) {
                         tableModeStrip(tab: tab)
                         if tab.viewMode == .data && tab.showVisualFilterBar,
-                           let tabIdx = appState.activeTabIndex
+                           let tabIdx = currentTabIndex
                         {
                             Divider()
                             VisualFilterBarView(
@@ -275,7 +279,7 @@ struct SQLResultPanelView: View {
                                 ),
                                 columns: tab.columns,
                                 fallbackColumnNames: tab.result?.columns ?? [],
-                                isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
+                                engine: appState.engine(for: tab.connectionID),
                                 onApply: { generatedWhere in
                                     Task { await appState.applyTableFilter(generatedWhere) }
                                 },
@@ -315,7 +319,7 @@ struct SQLResultPanelView: View {
             resultSearchComputeTask = nil
             resultDisplayBridge.filteredCache = nil
         }
-        .onChange(of: appState.activeTabID) { _, _ in
+        .onChange(of: tabID) { _, _ in
             resultSearchText = ""
             selectedGridRows = []
             selectedGridCol = nil
@@ -351,12 +355,11 @@ struct SQLResultPanelView: View {
             refreshFilteredGridCache()
         }
         .onChange(of: appState.resultFindTriggerToken) { _, _ in
-            if let idx = appState.activeTabIndex {
-                appState.sqlTabs[idx].showingMessages = false
-            }
+            guard tabID == appState.activeTabID, let idx = currentTabIndex else { return }
+            appState.sqlTabs[idx].showingMessages = false
             isResultSearchFocused = true
         }
-        .onChange(of: appState.queryResult?.id) { _, _ in
+        .onChange(of: rawTabResult?.id) { _, _ in
             selectedGridRows = []
             selectedGridCol = nil
             cachedSelectionStats = nil
@@ -480,7 +483,7 @@ struct SQLResultPanelView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
-                            if tab.result != nil, let idx = appState.activeTabIndex {
+                            if tab.result != nil, let idx = currentTabIndex {
                                 Button("返回数据视图") {
                                     appState.sqlTabs[idx].errorMessage = nil
                                     appState.errorMessage = nil
@@ -494,7 +497,7 @@ struct SQLResultPanelView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if tab.showingMessages {
                     VStack(spacing: 0) {
-                        resultHeaderBar(tab: tab, currentResult: appState.queryResult)
+                        resultHeaderBar(tab: tab, currentResult: rawTabResult)
                         Divider()
                         executionLogsView(tab: tab)
                     }
@@ -630,7 +633,7 @@ struct SQLResultPanelView: View {
                                 generatedSQLRequest = GeneratedSQLRequest(
                                     kind: kind,
                                     connectionTitle: connProfile?.name ?? tab.database ?? "SQL",
-                                    isPostgreSQL: connProfile?.engine == .postgresql,
+                                    engine: connProfile?.engine ?? .mysql,
                                     database: tab.database,
                                     schema: tab.schema,
                                     tableName: tab.tableName ?? "table_name",
@@ -2048,7 +2051,8 @@ struct SQLResultPanelView: View {
             initialLeftID: leftID,
             initialRightID: rightID,
             initialRowA: rowA,
-            initialRowB: rowB
+            initialRowB: rowB,
+            engine: appState.engine(for: tab.connectionID)
         )
     }
 

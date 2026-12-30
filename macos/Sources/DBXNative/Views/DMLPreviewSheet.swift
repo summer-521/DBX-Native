@@ -178,55 +178,65 @@ struct DMLPreviewSheet: View {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 Section {
                     ForEach(Array(result.rows.enumerated()), id: \.offset) { rowIdx, row in
-                        HStack(spacing: 0) {
-                            Text("\(rowIdx + 1)")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 44, alignment: .trailing)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 5)
-
-                            ForEach(Array(result.columns.enumerated()), id: \.offset) { colIdx, colName in
-                                let val = colIdx < row.count ? row[colIdx] : nil
-                                let isNewCol = colName.hasPrefix("__new_") || colName.hasSuffix(" (new)")
-                                Text(val ?? "NULL")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(val == nil ? .tertiary : (isNewCol ? operationColor : .primary))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(width: 150, alignment: .leading)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(isNewCol ? operationColor.opacity(0.06) : Color.clear)
-                            }
-                        }
-                        .background(rowIdx % 2 == 1 ? Color.secondary.opacity(0.04) : Color.clear)
+                        previewRowView(rowIdx: rowIdx, row: row, columns: result.columns)
                         Divider()
                     }
                 } header: {
-                    HStack(spacing: 0) {
-                        Text("#")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 6)
-
-                        ForEach(Array(result.columns.enumerated()), id: \.offset) { _, colName in
-                            let isNewCol = colName.hasPrefix("__new_") || colName.hasSuffix(" (new)")
-                            Text(colName)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(isNewCol ? operationColor : .primary)
-                                .lineLimit(1)
-                                .frame(width: 150, alignment: .leading)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                        }
-                    }
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    Divider()
+                    previewHeaderView(columns: result.columns)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func previewRowView(rowIdx: Int, row: [String?], columns: [String]) -> some View {
+        HStack(spacing: 0) {
+            Text("\(rowIdx + 1)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .frame(width: 44, alignment: .trailing)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+
+            ForEach(Array(columns.enumerated()), id: \.offset) { colIdx, colName in
+                let val: String? = colIdx < row.count ? row[colIdx] : nil
+                let isNewCol = colName.hasPrefix("__new_") || colName.hasSuffix(" (new)")
+                let textColor: Color = val == nil ? Color.secondary.opacity(0.6) : (isNewCol ? operationColor : Color.primary)
+                Text(val ?? "NULL")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(textColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 150, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(isNewCol ? operationColor.opacity(0.06) : Color.clear)
+            }
+        }
+        .background(rowIdx % 2 == 1 ? Color.secondary.opacity(0.04) : Color.clear)
+    }
+
+    @ViewBuilder
+    private func previewHeaderView(columns: [String]) -> some View {
+        HStack(spacing: 0) {
+            Text("#")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .trailing)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+
+            ForEach(Array(columns.enumerated()), id: \.offset) { _, colName in
+                let isNewCol = colName.hasPrefix("__new_") || colName.hasSuffix(" (new)")
+                Text(colName)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isNewCol ? operationColor : Color.primary)
+                    .lineLimit(1)
+                    .frame(width: 150, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 }
