@@ -282,10 +282,12 @@ struct ContentView: View {
             Button("取消", role: .cancel) {
                 appState.cancelDangerousSQL()
             }
-            Button("预览变更 (Dry-Run)") {
-                let sqlToPreview = snapshot.sql
-                appState.cancelDangerousSQL()
-                Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview) }
+            if snapshot.supportsDMLDryRun {
+                Button("预览变更 (Dry-Run)") {
+                    let sqlToPreview = snapshot.sql
+                    appState.cancelDangerousSQL()
+                    Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview) }
+                }
             }
             Button("确认执行", role: .destructive) {
                 Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }

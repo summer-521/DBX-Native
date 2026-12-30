@@ -9,6 +9,8 @@ struct CreateDatabaseSheet: View {
     @State private var dbName: String = ""
     @State private var charset: String = "utf8mb4"
     @State private var collation: String = "utf8mb4_general_ci"
+    @State private var isCreating: Bool = false
+    @State private var errorText: String? = nil
 
     private let mysqlCharsets = ["utf8mb4", "utf8mb3", "latin1", "gbk"]
     private var availableCollations: [String] {
@@ -26,6 +28,9 @@ struct CreateDatabaseSheet: View {
 
             Form {
                 TextField("数据库名称", text: $dbName, prompt: Text("例如：app_analytics"))
+                    .onChange(of: dbName) { _, _ in
+                        if errorText != nil { errorText = nil }
+                    }
                 if connection.engine == .mysql || connection.engine == .mariadb {
                     Picker("字符集", selection: $charset) {
                         ForEach(mysqlCharsets, id: \.self) { Text($0).tag($0) }
@@ -40,6 +45,16 @@ struct CreateDatabaseSheet: View {
                         ForEach(availableCollations, id: \.self) { Text($0).tag($0) }
                     }
                 }
+                if let errorText {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                }
             }
             .formStyle(.grouped)
 
@@ -49,26 +64,32 @@ struct CreateDatabaseSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("创建数据库") {
+                    .disabled(isCreating)
+                Button(isCreating ? "创建中…" : "创建数据库") {
                     Task {
+                        isCreating = true
+                        errorText = nil
                         await appState.createDatabase(
                             connection: connection,
                             name: dbName,
                             charset: charset,
                             collation: collation
                         )
-                        if appState.errorMessage == nil {
+                        isCreating = false
+                        if let err = appState.errorMessage, !err.isEmpty {
+                            errorText = err
+                        } else {
                             dismiss()
                         }
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(dbName.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(isCreating || dbName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(14)
         }
-        .frame(width: 440, height: connection.engine == .postgresql ? 220 : 280)
+        .frame(minWidth: 440, idealWidth: 440, minHeight: connection.engine == .postgresql ? 230 : 290)
     }
 }
 

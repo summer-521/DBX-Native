@@ -77,6 +77,7 @@ struct SQLWorkspacePanelView: View {
                                 functionCompletionWithParams: appState.preferences.functionCompletionWithParams,
                                 autoAddTableAlias: appState.preferences.autoAddTableAlias,
                                 preferredTableAlias: appState.preferences.preferredTableAlias,
+                                diagnosticsEnabled: appState.preferences.sqlDiagnosticsEnabled,
                                 snippets: appState.sqlSnippets,
                                 completionItems: appState.sqlCompletionItems,
                                 columnsByTable: appState.columnsByTableForCurrentContext,

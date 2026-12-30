@@ -164,6 +164,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         if resultChanged || columnLayoutChanged {
+            if resultChanged {
+                coordinator.lastReportedSelectedRow = nil
+            }
             coordinator.clearCellUndoHistory(in: container.window)
             if coordinator.lastColumns != result.columns
                 || coordinator.lastColumnTypes != result.columnTypes
@@ -264,10 +267,24 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         coordinator.syncSortIndicatorsIfNeeded()
 
         if let row = selectedRowIndex, row >= 0, row < totalRows {
-            if tableView.selectedRowIndexes.count <= 1 && tableView.selectedRow != row {
+            let externalChange = (coordinator.lastReportedSelectedRow != row)
+            if externalChange {
+                // 外部（如行详情上一行/下一行、结果搜索跳转）改变了目标行：取消多选、单选目标行并滚动至可见
+                coordinator.lastReportedSelectedRow = row
+                coordinator.selectRowIndexesAcrossTables(IndexSet(integer: row))
+                tableView.scrollRowToVisible(row)
+                coordinator.pinnedTableView?.scrollRowToVisible(row)
+                if row < result.rows.count {
+                    let callback = onSelectionChanged
+                    DispatchQueue.main.async {
+                        callback?([row], nil)
+                    }
+                }
+            } else if tableView.selectedRowIndexes.count <= 1 && tableView.selectedRow != row {
                 coordinator.selectRowIndexesAcrossTables(IndexSet(integer: row))
             }
         } else if selectedRowIndex == nil && !tableView.selectedRowIndexes.isEmpty {
+            coordinator.lastReportedSelectedRow = nil
             coordinator.deselectAllAcrossTables()
         }
     }
@@ -851,6 +868,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastActiveSearchMatch: CellCoordinate? = nil
         var lastSortColumn: String? = nil
         var lastSortAscending: Bool = true
+        var lastReportedSelectedRow: Int? = nil
         weak var containerView: FrozenGridContainerView?
         weak var pinnedTableView: NSTableView?
         weak var tableView: NSTableView?
@@ -1455,10 +1473,19 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return
             }
 
-            // 超长、多行、JSON 或二进制内容双击时打开智能详情编辑器（单击仅选中行，避免误弹大窗）
+            // 二进制 (BLOB/BYTEA) 与 MySQL SET(...) 列（含 NULL 值）不进入普通行内文本编辑，双击直接弹出智能详情编辑器
+            if SmartValueInspector.isBinaryColumnType(colType)
+                || SmartValueInspector.setOptions(forColumnType: colType) != nil
+            {
+                if !isSingleClick, let inspect = parent.onInspectCell {
+                    inspect(row, dataCol, colName, colType, currentVal)
+                }
+                return
+            }
+
+            // 超长、多行内容双击时打开智能详情编辑器（单击仅选中行，避免误弹大窗）
             if let val = currentVal,
-               (val.count > 200 || val.contains("\n") || val.contains("\r")
-                   || SmartValueInspector.isBinaryColumnType(colType))
+               (val.count > 200 || val.contains("\n") || val.contains("\r"))
             {
                 if !isSingleClick, let inspect = parent.onInspectCell {
                     inspect(row, dataCol, colName, colType, val)
@@ -1748,6 +1775,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
             let row = sourceTable.selectedRow
             let next: Int? = row >= 0 ? row : nil
+            lastReportedSelectedRow = next
             if parent.selectedRowIndex != next {
                 parent.selectedRowIndex = next
             }

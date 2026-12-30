@@ -61,9 +61,13 @@ struct SQLTypeSpec {
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "1", defaultDecimals: "")
         case "datetime", "timestamp", "timestamptz", "time", "timetz":
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
-        case "text", "longtext", "mediumtext", "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial":
+        case "text", "longtext", "mediumtext", "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial", "enum", "set":
             return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
         default:
+            let lower = rawType.lowercased()
+            if lower.hasPrefix("enum(") || lower.hasPrefix("set(") {
+                return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+            }
             return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
         }
     }
@@ -114,8 +118,15 @@ struct DesignerFieldRow: Identifiable, Hashable {
     }
 
     mutating func applyTypeChange(_ newType: String) {
-        baseType = newType
-        let spec = SQLTypeSpec.spec(for: newType)
+        let lower = newType.lowercased()
+        if lower == "enum" {
+            baseType = "enum('a','b')"
+        } else if lower == "set" {
+            baseType = "set('a','b')"
+        } else {
+            baseType = newType
+        }
+        let spec = SQLTypeSpec.spec(for: baseType)
         length = spec.defaultLength
         decimals = spec.defaultDecimals
         if !spec.supportsUnsigned {
@@ -234,7 +245,7 @@ struct DesignerIndexRow: Identifiable, Hashable {
 }
 
 struct TableDesignerDraft: Identifiable {
-    let id: UUID = UUID()
+    var id: UUID = UUID()
     let isNewTable: Bool
     let connectionID: String
     let database: String
@@ -847,7 +858,7 @@ struct TableDesignerView: View {
         }
         return [
             "bigint", "int", "tinyint", "smallint", "varchar", "char", "text", "longtext",
-            "decimal", "double", "float", "datetime", "timestamp", "date", "json", "boolean", "blob",
+            "decimal", "double", "float", "datetime", "timestamp", "date", "json", "boolean", "blob", "enum", "set",
         ]
     }
 
@@ -1273,7 +1284,7 @@ struct TableDesignerView: View {
                             Text("自定义类型")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            TextField("如 ENUM('a','b') / vector(1536)", text: Binding(
+                            TextField("如 ENUM('a','b') / SET('a','b')", text: Binding(
                                 get: { draft.fields.first(where: { $0.id == fieldID })?.baseType ?? "" },
                                 set: { newValue in
                                     if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {

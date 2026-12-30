@@ -116,92 +116,115 @@ struct CellDetailEditorSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部标题栏
-            HStack(spacing: 10) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.title3)
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
+            // 顶部标题栏（两行清晰排版，避免窄屏时状态徽章与按钮挤压折行）
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
                     Text("单元格详情 — \(request.columnName)")
                         .font(.headline)
-                    HStack(spacing: 8) {
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 12)
+
+                    if !isNull && availableModes.count > 1 {
+                        Picker("", selection: $viewMode) {
+                            ForEach(availableModes) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text("第 #\(request.rowIndex + 1) 行")
+                            .fixedSize()
                         if !request.columnType.isEmpty {
                             Text("· \(request.columnType)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                         if isNull {
                             Text("· NULL")
                                 .foregroundStyle(.orange)
+                                .fixedSize()
                         } else if let bin = binaryPayload {
                             Text("· \(bin.detectedFormat) · \(ByteCountFormatter.string(fromByteCount: Int64(bin.data.count), countStyle: .file))")
                                 .foregroundStyle(.blue)
+                                .fixedSize()
                         } else {
                             Text("· \(text.count) 字符 (\(text.utf8.count) B)")
+                                .fixedSize()
                         }
                         if let jsonVal = jsonValidationResult {
-                            Label(jsonVal.isValid ? "JSON 有效" : "JSON 语法错误", systemImage: jsonVal.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(jsonVal.isValid ? .green : .red)
-                                .help(jsonVal.errorMessage ?? "JSON 语法校验通过")
+                            Label(
+                                jsonVal.isValid ? "JSON 有效" : "JSON 语法错误",
+                                systemImage: jsonVal.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                            )
+                            .foregroundStyle(jsonVal.isValid ? .green : .red)
+                            .fixedSize()
+                            .help(jsonVal.errorMessage ?? "JSON 语法校验通过")
                         }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                }
-                Spacer()
 
-                if !isNull && availableModes.count > 1 {
-                    Picker("", selection: $viewMode) {
-                        ForEach(availableModes) { mode in
-                            Text(mode.rawValue).tag(mode)
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        if request.isEditable && (isBinaryColumn || binaryPayload != nil) {
+                            Button {
+                                loadBinaryFromFile()
+                            } label: {
+                                Label("从文件导入…", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .help("从本地文件读取二进制内容并按十六进制写入 BLOB/BYTEA 字段")
                         }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(maxWidth: CGFloat(availableModes.count * 76))
-                }
 
-                if request.isEditable && (isBinaryColumn || binaryPayload != nil) {
-                    Button {
-                        loadBinaryFromFile()
-                    } label: {
-                        Label("上传文件…", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("从本地文件读取二进制内容并按十六进制写入 BLOB/BYTEA 字段")
-                }
+                        if !isNull && viewMode == .text && looksLikeJSON {
+                            Button {
+                                formatJSON(pretty: true)
+                            } label: {
+                                Label("格式化", systemImage: "curlybraces")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
 
-                if !isNull && viewMode == .text && looksLikeJSON {
-                    Button {
-                        formatJSON(pretty: true)
-                    } label: {
-                        Label("格式化", systemImage: "curlybraces")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                            Button {
+                                formatJSON(pretty: false)
+                            } label: {
+                                Text("压缩")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
 
-                    Button {
-                        formatJSON(pretty: false)
-                    } label: {
-                        Text("压缩")
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(isNull ? "NULL" : text, forType: .string)
+                            formatNotice = "已复制到剪贴板"
+                        } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
-
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(isNull ? "NULL" : text, forType: .string)
-                    formatNotice = "已复制到剪贴板"
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
             .background(.bar)
 
             // Unix 时间戳智能提示条
@@ -294,9 +317,9 @@ struct CellDetailEditorSheet: View {
                 .background(.bar.opacity(0.5))
             }
 
-            // MySQL SET(...) 多选选择器
-            if let options = setOptions, !isNull {
-                let selectedSet = Set(
+            // MySQL SET(...) 多选选择器（即便当前为 NULL 也展示，点选任意芯片自动取消 NULL）
+            if let options = setOptions {
+                let selectedSet: Set<String> = isNull ? [] : Set(
                     text.split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
@@ -317,6 +340,7 @@ struct CellDetailEditorSheet: View {
                                 } else {
                                     next.insert(opt)
                                 }
+                                isNull = false
                                 text = options.filter { next.contains($0) }.joined(separator: ",")
                                 stagedBinaryExpression = nil
                             } label: {

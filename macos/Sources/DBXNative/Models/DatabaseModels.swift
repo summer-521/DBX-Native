@@ -1161,6 +1161,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var autoAddTableAlias: Bool = false
     var preferredTableAlias: String = ""
     var editorWordWrap: Bool = true
+    var sqlDiagnosticsEnabled: Bool = true
     var maxQueryRows: Int = 10_000
     var queryTimeoutSeconds: Int = 60
     var gridDensity: GridDensity = .standard
@@ -1177,6 +1178,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case autoAddTableAlias
         case preferredTableAlias
         case editorWordWrap
+        case sqlDiagnosticsEnabled
         case maxQueryRows
         case queryTimeoutSeconds
         case gridDensity
@@ -1194,6 +1196,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         autoAddTableAlias: Bool = false,
         preferredTableAlias: String = "",
         editorWordWrap: Bool = true,
+        sqlDiagnosticsEnabled: Bool = true,
         maxQueryRows: Int = 10_000,
         queryTimeoutSeconds: Int = 60,
         gridDensity: GridDensity = .standard
@@ -1209,6 +1212,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         self.autoAddTableAlias = autoAddTableAlias
         self.preferredTableAlias = preferredTableAlias
         self.editorWordWrap = editorWordWrap
+        self.sqlDiagnosticsEnabled = sqlDiagnosticsEnabled
         self.maxQueryRows = maxQueryRows
         self.queryTimeoutSeconds = queryTimeoutSeconds
         self.gridDensity = gridDensity
@@ -1227,6 +1231,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         autoAddTableAlias = try c.decodeIfPresent(Bool.self, forKey: .autoAddTableAlias) ?? false
         preferredTableAlias = try c.decodeIfPresent(String.self, forKey: .preferredTableAlias) ?? ""
         editorWordWrap = try c.decodeIfPresent(Bool.self, forKey: .editorWordWrap) ?? true
+        sqlDiagnosticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .sqlDiagnosticsEnabled) ?? true
         maxQueryRows = try c.decodeIfPresent(Int.self, forKey: .maxQueryRows) ?? 10_000
         queryTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .queryTimeoutSeconds) ?? 60
         gridDensity = try c.decodeIfPresent(GridDensity.self, forKey: .gridDensity) ?? .standard

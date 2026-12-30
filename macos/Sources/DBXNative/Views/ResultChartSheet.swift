@@ -395,6 +395,8 @@ struct ResultChartSheet: View {
                     .foregroundStyle(.secondary)
             }
 
+            let xDomain = points.map(\.label)
+
             switch chartKind {
             case .bar:
                 Chart(points) { pt in
@@ -417,6 +419,7 @@ struct ResultChartSheet: View {
                         }
                     }
                 }
+                .chartXScale(domain: xDomain)
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
                 .chartOverlay { proxy in
@@ -424,26 +427,28 @@ struct ResultChartSheet: View {
                 }
 
             case .line:
-                Chart(points) { pt in
-                    LineMark(
-                        x: .value(xColumnName, pt.label),
-                        y: .value(yColumnName, pt.value)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(Color.accentColor)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2))
+                Chart {
+                    ForEach(points) { pt in
+                        LineMark(
+                            x: .value(xColumnName, pt.label),
+                            y: .value(yColumnName, pt.value)
+                        )
+                        .interpolationMethod(.catmullRom)
+                        .foregroundStyle(Color.accentColor)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2))
 
-                    PointMark(
-                        x: .value(xColumnName, pt.label),
-                        y: .value(yColumnName, pt.value)
-                    )
-                    .symbolSize((!isExport && hoveredPointLabel == pt.label) ? 80 : 36)
-                    .foregroundStyle(Color.accentColor)
-                    .annotation(position: .top) {
-                        if showValueLabels || (!isExport && hoveredPointLabel == pt.label) {
-                            Text(formatNumber(pt.value))
-                                .font(.system(size: 9.5, weight: hoveredPointLabel == pt.label ? .bold : .regular).monospacedDigit())
-                                .foregroundStyle(hoveredPointLabel == pt.label ? Color.primary : Color.secondary)
+                        PointMark(
+                            x: .value(xColumnName, pt.label),
+                            y: .value(yColumnName, pt.value)
+                        )
+                        .symbolSize((!isExport && hoveredPointLabel == pt.label) ? 80 : 36)
+                        .foregroundStyle(Color.accentColor)
+                        .annotation(position: .top) {
+                            if showValueLabels || (!isExport && hoveredPointLabel == pt.label) {
+                                Text(formatNumber(pt.value))
+                                    .font(.system(size: 9.5, weight: hoveredPointLabel == pt.label ? .bold : .regular).monospacedDigit())
+                                    .foregroundStyle(hoveredPointLabel == pt.label ? Color.primary : Color.secondary)
+                            }
                         }
                     }
 
@@ -453,6 +458,7 @@ struct ResultChartSheet: View {
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     }
                 }
+                .chartXScale(domain: xDomain)
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
                 .chartOverlay { proxy in
@@ -460,27 +466,29 @@ struct ResultChartSheet: View {
                 }
 
             case .area:
-                Chart(points) { pt in
-                    AreaMark(
-                        x: .value(xColumnName, pt.label),
-                        y: .value(yColumnName, pt.value)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.42), Color.accentColor.opacity(0.05)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                Chart {
+                    ForEach(points) { pt in
+                        AreaMark(
+                            x: .value(xColumnName, pt.label),
+                            y: .value(yColumnName, pt.value)
                         )
-                    )
+                        .interpolationMethod(.catmullRom)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.accentColor.opacity(0.42), Color.accentColor.opacity(0.05)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
-                    LineMark(
-                        x: .value(xColumnName, pt.label),
-                        y: .value(yColumnName, pt.value)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(Color.accentColor)
-                    .lineStyle(StrokeStyle(lineWidth: 2))
+                        LineMark(
+                            x: .value(xColumnName, pt.label),
+                            y: .value(yColumnName, pt.value)
+                        )
+                        .interpolationMethod(.catmullRom)
+                        .foregroundStyle(Color.accentColor)
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                    }
 
                     if !isExport, let hovered = hoveredPoint {
                         RuleMark(x: .value(xColumnName, hovered.label))
@@ -492,8 +500,14 @@ struct ResultChartSheet: View {
                         )
                         .symbolSize(72)
                         .foregroundStyle(Color.accentColor)
+                        .annotation(position: .top) {
+                            Text(formatNumber(hovered.value))
+                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Color.primary)
+                        }
                     }
                 }
+                .chartXScale(domain: xDomain)
                 .chartXAxisLabel(xColumnName)
                 .chartYAxisLabel(yColumnName)
                 .chartOverlay { proxy in
@@ -503,17 +517,55 @@ struct ResultChartSheet: View {
             case .pie:
                 let positivePoints = points.filter { $0.value > 0 }
                 let total = positivePoints.reduce(0.0) { $0 + $1.value }
+                let hoveredPiePoint = isExport ? nil : positivePoints.first(where: { $0.label == hoveredPointLabel })
                 HStack(spacing: 24) {
                     Chart(positivePoints) { pt in
+                        let isHovered = !isExport && hoveredPointLabel == pt.label
                         SectorMark(
                             angle: .value(yColumnName, pt.value),
-                            innerRadius: .ratio(0.48),
+                            innerRadius: .ratio(0.52),
+                            outerRadius: isHovered ? .ratio(1.0) : .ratio(0.94),
                             angularInset: 1.5
                         )
                         .cornerRadius(4)
                         .foregroundStyle(by: .value(xColumnName, pt.label))
+                        .opacity((!isExport && hoveredPointLabel != nil && !isHovered) ? 0.45 : 1.0)
                     }
                     .chartLegend(position: .trailing, alignment: .center, spacing: 12)
+                    .chartBackground { proxy in
+                        GeometryReader { geo in
+                            if let plotFrame = proxy.plotFrame {
+                                let frame = geo[plotFrame]
+                                VStack(spacing: 2) {
+                                    if let pt = hoveredPiePoint {
+                                        Text(pt.label)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.center)
+                                        Text(formatNumber(pt.value))
+                                            .font(.callout.weight(.bold).monospacedDigit())
+                                        if total > 0 {
+                                            Text(String(format: "%.1f%%", (pt.value / total) * 100))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else {
+                                        Text("总计")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(formatNumber(total))
+                                            .font(.callout.weight(.semibold).monospacedDigit())
+                                    }
+                                }
+                                .frame(maxWidth: min(frame.width, frame.height) * 0.42)
+                                .position(x: frame.midX, y: frame.midY)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .chartOverlay { proxy in
+                        pieHoverOverlay(proxy: proxy, points: positivePoints, total: total, isExport: isExport)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if !isExport && positivePoints.count <= 15 && total > 0 {
@@ -522,19 +574,33 @@ struct ResultChartSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             ForEach(positivePoints.prefix(12)) { pt in
+                                let isHovered = hoveredPointLabel == pt.label
                                 HStack {
                                     Text(pt.label)
-                                        .font(.caption)
+                                        .font(.caption.weight(isHovered ? .semibold : .regular))
                                         .lineLimit(1)
                                     Spacer()
                                     Text(String(format: "%.1f%%", (pt.value / total) * 100))
                                         .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(isHovered ? Color.accentColor : .secondary)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    isHovered ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 4)
+                                )
+                                .onHover { inside in
+                                    if inside {
+                                        hoveredPointLabel = pt.label
+                                    } else if hoveredPointLabel == pt.label {
+                                        hoveredPointLabel = nil
+                                    }
                                 }
                             }
                             Spacer()
                         }
-                        .frame(width: 170)
+                        .frame(width: 180)
                     }
                 }
             }
@@ -614,7 +680,54 @@ struct ResultChartSheet: View {
                             let origin = geo[plotFrame].origin
                             let xPos = location.x - origin.x
                             if let label: String = proxy.value(atX: xPos) {
-                                hoveredPointLabel = label
+                                if hoveredPointLabel != label {
+                                    hoveredPointLabel = label
+                                }
+                            }
+                        case .ended:
+                            hoveredPointLabel = nil
+                        }
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pieHoverOverlay(proxy: ChartProxy, points: [ResultChartPoint], total: Double, isExport: Bool) -> some View {
+        if !isExport && total > 0 {
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(.clear)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            guard let plotFrame = proxy.plotFrame else { return }
+                            let frame = geo[plotFrame]
+                            let dx = location.x - frame.midX
+                            let dy = location.y - frame.midY
+                            let radius = hypot(dx, dy)
+                            let maxRadius = min(frame.width, frame.height) * 0.5
+                            let minRadius = maxRadius * 0.45
+                            guard radius >= minRadius && radius <= maxRadius else {
+                                if hoveredPointLabel != nil { hoveredPointLabel = nil }
+                                return
+                            }
+                            // Swift Charts SectorMark 从 12 点钟方向顺时针排列
+                            var angle = atan2(dx, -dy)
+                            if angle < 0 { angle += 2 * .pi }
+                            let targetVal = (angle / (2 * .pi)) * total
+                            var acc = 0.0
+                            var matched: String? = nil
+                            for pt in points {
+                                acc += pt.value
+                                if targetVal <= acc {
+                                    matched = pt.label
+                                    break
+                                }
+                            }
+                            if hoveredPointLabel != matched {
+                                hoveredPointLabel = matched
                             }
                         case .ended:
                             hoveredPointLabel = nil

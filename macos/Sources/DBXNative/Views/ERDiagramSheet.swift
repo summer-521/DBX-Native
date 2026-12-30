@@ -1151,6 +1151,9 @@ struct ERDiagramSheet: View {
                 schema: target.schema,
                 tableName: tableName
             )
+            if isDetachedWindow {
+                AppDelegate.shared?.bringMainWindowToFront()
+            }
         }
     }
 

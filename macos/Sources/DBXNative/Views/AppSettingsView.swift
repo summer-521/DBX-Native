@@ -198,6 +198,14 @@ struct AppSettingsView: View {
                         prompt: Text("留空按表名首字母生成，重名时自动加数字")
                     )
                 }
+                Toggle(isOn: $appState.preferences.sqlDiagnosticsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("实时 SQL 语法检测")
+                        Text("编辑 SQL 时自动在后台检查语法问题，并在行号栏与代码下方标出提示")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section("查询执行与数据浏览") {

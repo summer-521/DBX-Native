@@ -2094,6 +2094,32 @@ extension AppState {
         let schema: String?
         let tabID: UUID?
         let reason: String
+
+        /// 仅 DML（UPDATE / DELETE / INSERT）支持 Dry-Run 变更预览；DROP DATABASE / DROP TABLE / TRUNCATE 等 DDL 不支持
+        var supportsDMLDryRun: Bool {
+            var s = sql.trimmingCharacters(in: .whitespacesAndNewlines)
+            while true {
+                if s.hasPrefix("--") {
+                    if let nl = s.firstIndex(of: "\n") {
+                        s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        return false
+                    }
+                } else if s.hasPrefix("/*") {
+                    if let end = s.range(of: "*/") {
+                        s = String(s[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        return false
+                    }
+                } else {
+                    break
+                }
+            }
+            let upper = s.uppercased()
+            return upper.hasPrefix("UPDATE ") || upper.hasPrefix("UPDATE\n") || upper.hasPrefix("UPDATE\t")
+                || upper.hasPrefix("DELETE ") || upper.hasPrefix("DELETE\n") || upper.hasPrefix("DELETE\t")
+                || upper.hasPrefix("INSERT ") || upper.hasPrefix("INSERT\n") || upper.hasPrefix("INSERT\t")
+        }
     }
 
     var currentDangerousSQLSnapshot: DangerousSQLSnapshot? {
@@ -2116,6 +2142,20 @@ extension AppState {
         let tabID = snapshot?.tabID ?? pendingDangerousTabID
         clearPendingDangerousSQL()
         guard let sql, !sql.isEmpty else { return }
+
+        // 侧边栏右键发起的 DROP DATABASE / DROP SCHEMA 等 DDL（无关联 SQL Tab）：直接通过后端执行并刷新侧边栏，避免误用当前活跃 Tab 的数据库上下文
+        if tabID == nil, let connID, let profile = profile(for: connID) {
+            let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if upper.hasPrefix("DROP DATABASE ") {
+                await executeDropDatabaseSQL(connection: profile, sql: sql, targetDatabase: db)
+                return
+            }
+            if upper.hasPrefix("DROP SCHEMA "), let db {
+                await executeDropPGSchemaSQL(connectionID: connID, database: db, sql: sql)
+                return
+            }
+        }
+
         await runCurrentSQL(
             overrideSQL: sql,
             bypassSafetyCheck: true,

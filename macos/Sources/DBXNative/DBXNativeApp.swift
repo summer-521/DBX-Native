@@ -2,11 +2,15 @@ import AppKit
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    @MainActor static weak var shared: AppDelegate?
     weak var mainWindow: NSWindow?
     var onWillTerminate: (@MainActor () -> Void)?
     var onShouldTerminate: (@MainActor () -> NSApplication.TerminateReply)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            Self.shared = self
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -50,11 +54,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @MainActor
     func attachMainWindowIfNeeded(_ window: NSWindow) {
+        Self.shared = self
         if mainWindow !== window {
             mainWindow = window
             window.delegate = self
             window.setFrameAutosaveName("DBXNativeMainWindowFrame")
         }
+    }
+
+    @MainActor
+    func bringMainWindowToFront() {
+        NSApp.unhide(nil)
+        if let win = mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain && $0.title == "DBX Native" }) {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 

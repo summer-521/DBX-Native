@@ -78,9 +78,98 @@ extension AppState {
         let sql = "DROP DATABASE \(quoteIdent(database, isPG: isPG));"
         pendingDangerousSQL = sql
         pendingDangerousConnectionID = connection.id
-        pendingDangerousDatabase = nil
+        pendingDangerousDatabase = database
         pendingDangerousSchema = nil
+        pendingDangerousTabID = nil
         dangerousSQLReason = "确认永久删除数据库「\(database)」吗？所有表和数据将不可恢复。"
+    }
+
+    func executeDropDatabaseSQL(connection: ConnectionProfile, sql: String, targetDatabase: String?) async {
+        guard !blockIfSQLReadOnly(connection.id, action: "删除数据库") else { return }
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        let isPG = connection.engine == .postgresql
+        do {
+            if isPG {
+                // PostgreSQL 不能在目标数据库自身上执行 DROP DATABASE，需切换到其他维护库并先终止目标库上的残留会话
+                let targetName = targetDatabase ?? ""
+                let configuredDB = connection.database.trimmingCharacters(in: .whitespacesAndNewlines)
+                let maintenanceDB: String
+                if !configuredDB.isEmpty && configuredDB.caseInsensitiveCompare(targetName) != .orderedSame {
+                    maintenanceDB = configuredDB
+                } else if targetName.caseInsensitiveCompare("postgres") != .orderedSame {
+                    maintenanceDB = "postgres"
+                } else {
+                    maintenanceDB = "template1"
+                }
+                if !targetName.isEmpty {
+                    let literal = SQLBuilder.sqlLiteral(targetName, isPG: true)
+                    let terminateSQL = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = \(literal) AND pid <> pg_backend_pid();"
+                    _ = try? await backend.executeSQL(
+                        connectionId: connection.id,
+                        sql: terminateSQL,
+                        database: maintenanceDB,
+                        schema: nil
+                    )
+                }
+                _ = try await backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: sql,
+                    database: maintenanceDB,
+                    schema: nil
+                )
+            } else {
+                _ = try await backend.executeSQL(
+                    connectionId: connection.id,
+                    sql: sql,
+                    database: nil,
+                    schema: nil
+                )
+            }
+
+            if let targetName = targetDatabase, !targetName.isEmpty {
+                openedDatabaseKeys.remove(databaseKey(connectionID: connection.id, database: targetName))
+                let dbPrefix = "\(connection.id)::\(targetName)::"
+                objectsByDatabase = objectsByDatabase.filter { !$0.key.hasPrefix(dbPrefix) }
+                schemasByDatabase.removeValue(forKey: "\(connection.id)::\(targetName)")
+                if selectedProfileID == connection.id && selectedDatabase == targetName {
+                    selectedDatabase = nil
+                    selectedSchema = nil
+                }
+                statusMessage = "已删除数据库「\(targetName)」"
+            } else {
+                statusMessage = "已删除数据库"
+            }
+
+            let dbs = try await backend.listDatabases(connectionId: connection.id)
+            databasesByConnection[connection.id] = dbs
+        } catch {
+            errorMessage = "删除数据库失败：\(formatError(error))"
+            statusMessage = "删除数据库失败"
+        }
+    }
+
+    func executeDropPGSchemaSQL(connectionID: String, database: String, sql: String) async {
+        guard !blockIfSQLReadOnly(connectionID, action: "删除 Schema") else { return }
+        let busyToken = beginBusy()
+        errorMessage = nil
+        defer { endBusy(busyToken) }
+
+        do {
+            _ = try await backend.executeSQL(
+                connectionId: connectionID,
+                sql: sql,
+                database: database,
+                schema: nil
+            )
+            statusMessage = "已删除 Schema"
+            await loadDatabaseSchemas(connectionID: connectionID, database: database, forceRefresh: true)
+        } catch {
+            errorMessage = "删除 Schema 失败：\(formatError(error))"
+            statusMessage = "删除 Schema 失败"
+        }
     }
 
     func requestDropObject(
@@ -525,89 +614,11 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            async let cols = backend.getColumns(
-                connectionId: connection.id,
+            let draft = try await fetchTableDesignerDraft(
+                connection: connection,
                 database: database,
                 schema: effectiveSchema,
-                table: tableName
-            )
-            async let idxs = backend.listTableIndexes(
-                connectionId: connection.id,
-                database: database,
-                schema: effectiveSchema,
-                table: tableName
-            )
-            async let fks = backend.listTableForeignKeys(
-                connectionId: connection.id,
-                database: database,
-                schema: effectiveSchema,
-                table: tableName
-            )
-            let loadedCols = try await cols
-            let loadedIdxs = try await idxs
-            let loadedFKs = (try? await fks) ?? []
-
-            let fieldRows = loadedCols.map { DesignerFieldRow.fromColumn($0) }
-            let indexRows = loadedIdxs
-                .filter { !$0.isPrimary }
-                .map { idx in
-                    DesignerIndexRow(
-                        originalName: idx.name,
-                        originalSnapshot: "\(idx.name)|\(idx.columns.joined(separator: ","))|\(idx.isUnique ? "UNIQUE" : "NORMAL")|\(idx.indexType ?? "BTREE")",
-                        name: idx.name,
-                        columnsText: idx.columns.joined(separator: ", "),
-                        indexKind: idx.isUnique ? "UNIQUE" : "NORMAL",
-                        indexMethod: idx.indexType ?? "BTREE"
-                    )
-                }
-            let fkRows: [DesignerForeignKeyRow] = loadedFKs.map { fk in
-                var row = DesignerForeignKeyRow(
-                    originalName: fk.name,
-                    originalSnapshot: nil,
-                    name: fk.name,
-                    columnName: fk.columns.joined(separator: ", "),
-                    referencedSchema: fk.referencedSchema,
-                    referencedTable: fk.referencedTable,
-                    referencedColumn: fk.referencedColumns.joined(separator: ", "),
-                    onDelete: fk.onDelete,
-                    onUpdate: fk.onUpdate
-                )
-                row.originalSnapshot = row.snapshotKey
-                return row
-            }
-
-            let cacheKey = objectCacheKey(connectionID: connection.id, database: database, schema: effectiveSchema)
-            let objMeta = (objectsByDatabase[cacheKey] ?? []).first { $0.name == tableName && $0.kind == .table }
-            let tblComment = objMeta?.comment ?? ""
-            let tblEngine = objMeta?.engine ?? "InnoDB"
-            let tblCollation = objMeta?.collation ?? "utf8mb4_general_ci"
-            let tblCharset = tblCollation.split(separator: "_").first.map(String.init) ?? "utf8mb4"
-            let origPKs = loadedCols.filter(\.isPrimaryKey).map(\.name)
-            let origPKConstraintName = loadedIdxs.first(where: \.isPrimary)?.name
-            let origFieldOrder = fieldRows.map(\.name)
-
-            let draft = TableDesignerDraft(
-                isNewTable: false,
-                connectionID: connection.id,
-                database: database,
-                schema: effectiveSchema,
-                engine: connection.engine,
-                originalTableName: tableName,
-                tableName: tableName,
-                originalTableComment: tblComment,
-                tableComment: tblComment,
-                originalStorageEngine: tblEngine,
-                storageEngine: tblEngine,
-                originalCharset: tblCharset,
-                charset: tblCharset,
-                originalCollation: tblCollation,
-                collation: tblCollation,
-                originalPrimaryKeyColumns: origPKs,
-                originalPrimaryKeyConstraintName: origPKConstraintName,
-                originalFieldOrder: origFieldOrder,
-                fields: fieldRows,
-                indexes: indexRows,
-                foreignKeys: fkRows
+                tableName: tableName
             )
             designerTabs.append(draft)
             activeDesignerID = draft.id
@@ -617,6 +628,103 @@ extension AppState {
             errorMessage = formatError(error)
             statusMessage = "加载表结构失败"
         }
+    }
+
+    private func fetchTableDesignerDraft(
+        connection: ConnectionProfile,
+        database: String,
+        schema effectiveSchema: String?,
+        tableName: String,
+        preservingID: UUID? = nil
+    ) async throws -> TableDesignerDraft {
+        async let cols = backend.getColumns(
+            connectionId: connection.id,
+            database: database,
+            schema: effectiveSchema,
+            table: tableName
+        )
+        async let idxs = backend.listTableIndexes(
+            connectionId: connection.id,
+            database: database,
+            schema: effectiveSchema,
+            table: tableName
+        )
+        async let fks = backend.listTableForeignKeys(
+            connectionId: connection.id,
+            database: database,
+            schema: effectiveSchema,
+            table: tableName
+        )
+        let loadedCols = try await cols
+        let loadedIdxs = try await idxs
+        let loadedFKs = (try? await fks) ?? []
+
+        let fieldRows = loadedCols.map { DesignerFieldRow.fromColumn($0) }
+        let indexRows = loadedIdxs
+            .filter { !$0.isPrimary }
+            .map { idx in
+                DesignerIndexRow(
+                    originalName: idx.name,
+                    originalSnapshot: "\(idx.name)|\(idx.columns.joined(separator: ","))|\(idx.isUnique ? "UNIQUE" : "NORMAL")|\(idx.indexType ?? "BTREE")",
+                    name: idx.name,
+                    columnsText: idx.columns.joined(separator: ", "),
+                    indexKind: idx.isUnique ? "UNIQUE" : "NORMAL",
+                    indexMethod: idx.indexType ?? "BTREE"
+                )
+            }
+        let fkRows: [DesignerForeignKeyRow] = loadedFKs.map { fk in
+            var row = DesignerForeignKeyRow(
+                originalName: fk.name,
+                originalSnapshot: nil,
+                name: fk.name,
+                columnName: fk.columns.joined(separator: ", "),
+                referencedSchema: fk.referencedSchema,
+                referencedTable: fk.referencedTable,
+                referencedColumn: fk.referencedColumns.joined(separator: ", "),
+                onDelete: fk.onDelete,
+                onUpdate: fk.onUpdate
+            )
+            row.originalSnapshot = row.snapshotKey
+            return row
+        }
+
+        let cacheKey = objectCacheKey(connectionID: connection.id, database: database, schema: effectiveSchema)
+        let objMeta = (objectsByDatabase[cacheKey] ?? []).first { $0.name == tableName && $0.kind == .table }
+        let tblComment = objMeta?.comment ?? ""
+        let tblEngine = objMeta?.engine ?? "InnoDB"
+        let tblCollation = objMeta?.collation ?? "utf8mb4_general_ci"
+        let tblCharset = tblCollation.split(separator: "_").first.map(String.init) ?? "utf8mb4"
+        let origPKs = loadedCols.filter(\.isPrimaryKey).map(\.name)
+        let origPKConstraintName = loadedIdxs.first(where: \.isPrimary)?.name
+        let origFieldOrder = fieldRows.map(\.name)
+
+        var draft = TableDesignerDraft(
+            isNewTable: false,
+            connectionID: connection.id,
+            database: database,
+            schema: effectiveSchema,
+            engine: connection.engine,
+            originalTableName: tableName,
+            tableName: tableName,
+            originalTableComment: tblComment,
+            tableComment: tblComment,
+            originalStorageEngine: tblEngine,
+            storageEngine: tblEngine,
+            originalCharset: tblCharset,
+            charset: tblCharset,
+            originalCollation: tblCollation,
+            collation: tblCollation,
+            originalPrimaryKeyColumns: origPKs,
+            originalPrimaryKeyConstraintName: origPKConstraintName,
+            originalFieldOrder: origFieldOrder,
+            fields: fieldRows,
+            indexes: indexRows,
+            foreignKeys: fkRows
+        )
+        if let preservingID {
+            draft.id = preservingID
+        }
+        return draft
     }
 
     func closeDesignerTab(_ id: UUID, forceDiscard: Bool = false) {
@@ -698,13 +806,21 @@ extension AppState {
             )
 
             if let conn = profile(for: draft.connectionID) {
-                closeDesignerTab(draft.id, forceDiscard: true)
-                await openEditTableDesigner(
+                let effectiveSchema = conn.engine == .postgresql ? (draft.schema ?? "public") : draft.schema
+                let refreshed = try await fetchTableDesignerDraft(
                     connection: conn,
                     database: draft.database,
-                    schema: draft.schema,
-                    tableName: draft.tableName
+                    schema: effectiveSchema,
+                    tableName: draft.tableName,
+                    preservingID: draft.id
                 )
+                if let idx = designerTabs.firstIndex(where: { $0.id == draft.id }) {
+                    designerTabs[idx] = refreshed
+                } else {
+                    designerTabs.append(refreshed)
+                }
+                activeDesignerID = refreshed.id
+                showingObjectBrowser = false
             }
         } catch {
             errorMessage = formatError(error)

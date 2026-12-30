@@ -240,6 +240,7 @@ final class SQLEditorController {
     /// and diagnostic underlines — never clobbers one layer when updating another.
     func reapplyAllOverlays() {
         guard let tv = textView, let layoutManager = tv.layoutManager else { return }
+        if tv.hasMarkedText() { return }
         let nsText = tv.string as NSString
         let nsLen = nsText.length
         let fullRange = NSRange(location: 0, length: nsLen)
@@ -790,6 +791,7 @@ final class SQLEditorController {
         guard let tv = textView else { return }
         let range = overrideRange ?? tv.selectedRange()
         let parsed = Self.parseSnippetTabstops(snippetBody)
+        pendingTabstops = []
         if tv.shouldChangeText(in: range, replacementString: parsed.text) {
             tv.replaceCharacters(in: range, with: parsed.text)
             tv.didChangeText()
@@ -807,6 +809,25 @@ final class SQLEditorController {
                 tv.setSelectedRange(NSRange(location: newCursor, length: 0))
             }
             tv.window?.makeFirstResponder(tv)
+        }
+    }
+
+    /// Dynamically shifts pending snippet tabstops whenever the text storage edits characters,
+    /// so out-of-order tabstops (e.g. `${2}` before `${1}`, `${3}` after `${1}`) always land on exact ranges.
+    func adjustTabstops(editedRange: NSRange, changeInLength delta: Int) {
+        guard !pendingTabstops.isEmpty else { return }
+        let oldStart = editedRange.location
+        let oldEnd = editedRange.location + editedRange.length - delta
+        let newEnd = editedRange.location + editedRange.length
+        func mapOffset(_ pos: Int) -> Int {
+            if pos <= oldStart { return pos }
+            if pos >= oldEnd { return max(0, pos + delta) }
+            return newEnd
+        }
+        pendingTabstops = pendingTabstops.map { stop in
+            let s = mapOffset(stop.location)
+            let e = mapOffset(NSMaxRange(stop))
+            return NSRange(location: s, length: max(0, e - s))
         }
     }
 

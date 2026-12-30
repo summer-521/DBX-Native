@@ -1673,6 +1673,30 @@ struct SQLResultPanelView: View {
                             .padding(.trailing, 14)
                         }
                         .frame(maxHeight: 260)
+
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            Text("行高密度")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { appState.preferences.gridDensity },
+                                set: { newVal in
+                                    appState.preferences.gridDensity = newVal
+                                    appState.persistPreferences()
+                                }
+                            )) {
+                                ForEach(GridDensity.allCases) { density in
+                                    Text(density.title).tag(density)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            .frame(width: 156)
+                        }
                     }
                     .padding(12)
                     .frame(width: 280)

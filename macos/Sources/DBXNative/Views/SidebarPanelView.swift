@@ -9,6 +9,19 @@ private struct RenameTableTarget: Identifiable {
     let oldName: String
 }
 
+private struct CreatePGSchemaTarget: Identifiable {
+    let id = UUID()
+    let connectionID: String
+    let database: String
+}
+
+private struct RenamePGSchemaTarget: Identifiable {
+    let id = UUID()
+    let connectionID: String
+    let database: String
+    let oldName: String
+}
+
 private struct SidebarFlushRedisTarget: Identifiable {
     let id = UUID()
     let connectionID: String
@@ -27,11 +40,147 @@ struct SidebarPanelView: View {
     @State private var dropTargetGroupID: String? = nil
     @State private var renameTableTarget: RenameTableTarget? = nil
     @State private var renameTableInput: String = ""
+    @State private var createPGSchemaTarget: CreatePGSchemaTarget? = nil
+    @State private var createPGSchemaInput: String = ""
+    @State private var createPGSchemaError: String? = nil
+    @State private var renamePGSchemaTarget: RenamePGSchemaTarget? = nil
+    @State private var renamePGSchemaInput: String = ""
+    @State private var renamePGSchemaError: String? = nil
     @State private var pendingSidebarFlushRedisTarget: SidebarFlushRedisTarget? = nil
     @State private var pendingDeleteConnection: ConnectionProfile? = nil
 
     var body: some View {
         sidebarTreeView
+            .sheet(item: $createPGSchemaTarget) { target in
+                VStack(spacing: 0) {
+                    HStack {
+                        Label("新建 Schema — \(target.database)", systemImage: "square.stack.3d.up")
+                            .font(.title3.weight(.semibold))
+                        Spacer()
+                    }
+                    .padding(18)
+
+                    Form {
+                        TextField("Schema 名称", text: $createPGSchemaInput, prompt: Text("例如：analytics"))
+                            .onChange(of: createPGSchemaInput) { _, _ in
+                                if createPGSchemaError != nil { createPGSchemaError = nil }
+                            }
+                        if let err = createPGSchemaError {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    .formStyle(.grouped)
+
+                    Divider()
+
+                    HStack {
+                        Spacer()
+                        Button("取消") {
+                            createPGSchemaTarget = nil
+                            createPGSchemaError = nil
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        Button("创建 Schema") {
+                            let name = createPGSchemaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty else { return }
+                            Task {
+                                appState.errorMessage = nil
+                                createPGSchemaError = nil
+                                await appState.createPGSchema(
+                                    connectionID: target.connectionID,
+                                    database: target.database,
+                                    schemaName: name
+                                )
+                                if let err = appState.errorMessage, !err.isEmpty {
+                                    createPGSchemaError = err
+                                } else {
+                                    createPGSchemaTarget = nil
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(createPGSchemaInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(14)
+                }
+                .frame(minWidth: 400, idealWidth: 400, minHeight: 200)
+            }
+            .sheet(item: $renamePGSchemaTarget) { target in
+                VStack(spacing: 0) {
+                    HStack {
+                        Label("重命名 Schema", systemImage: "pencil")
+                            .font(.title3.weight(.semibold))
+                        Spacer()
+                    }
+                    .padding(18)
+
+                    Form {
+                        LabeledContent("原 Schema") {
+                            Text(target.oldName)
+                                .foregroundStyle(.secondary)
+                        }
+                        TextField("新 Schema 名称", text: $renamePGSchemaInput, prompt: Text("请输入新的 Schema 名称"))
+                            .onChange(of: renamePGSchemaInput) { _, _ in
+                                if renamePGSchemaError != nil { renamePGSchemaError = nil }
+                            }
+                        if let err = renamePGSchemaError {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    .formStyle(.grouped)
+
+                    Divider()
+
+                    HStack {
+                        Spacer()
+                        Button("取消") {
+                            renamePGSchemaTarget = nil
+                            renamePGSchemaError = nil
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        Button("确认重命名") {
+                            let newName = renamePGSchemaInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !newName.isEmpty, newName != target.oldName else { return }
+                            Task {
+                                appState.errorMessage = nil
+                                renamePGSchemaError = nil
+                                await appState.renamePGSchema(
+                                    connectionID: target.connectionID,
+                                    database: target.database,
+                                    oldName: target.oldName,
+                                    newName: newName
+                                )
+                                if let err = appState.errorMessage, !err.isEmpty {
+                                    renamePGSchemaError = err
+                                } else {
+                                    renamePGSchemaTarget = nil
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(
+                            renamePGSchemaInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || renamePGSchemaInput.trimmingCharacters(in: .whitespacesAndNewlines) == target.oldName
+                        )
+                    }
+                    .padding(14)
+                }
+                .frame(minWidth: 400, idealWidth: 400, minHeight: 220)
+            }
             .sheet(item: $renameTableTarget) { target in
                 VStack(spacing: 0) {
                     HStack {
@@ -622,6 +771,17 @@ struct SidebarPanelView: View {
                         .disabled(profile.isReadOnly)
                     }
                     Divider()
+                    if profile.engine == .postgresql {
+                        Button("新建 Schema…") {
+                            createPGSchemaInput = ""
+                            createPGSchemaError = nil
+                            createPGSchemaTarget = CreatePGSchemaTarget(
+                                connectionID: profile.id,
+                                database: db.name
+                            )
+                        }
+                        .disabled(profile.isReadOnly)
+                    }
                     Button("新建表") {
                         appState.openNewTableDesigner(connection: profile, database: db.name, schema: targetSchema)
                     }
@@ -876,17 +1036,38 @@ struct SidebarPanelView: View {
                     )
                 }
                 Divider()
+                Button("新建 Schema…") {
+                    createPGSchemaInput = ""
+                    createPGSchemaError = nil
+                    createPGSchemaTarget = CreatePGSchemaTarget(
+                        connectionID: profile.id,
+                        database: db.name
+                    )
+                }
+                .disabled(profile.isReadOnly)
                 Button("刷新 Schema 对象") {
                     Task { await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: schema, forceRefresh: true) }
                 }
                 if schema != "public" {
                     Divider()
+                    Button("重命名 Schema…") {
+                        renamePGSchemaInput = schema
+                        renamePGSchemaError = nil
+                        renamePGSchemaTarget = RenamePGSchemaTarget(
+                            connectionID: profile.id,
+                            database: db.name,
+                            oldName: schema
+                        )
+                    }
+                    .disabled(profile.isReadOnly)
                     Button("删除 Schema (DROP)", role: .destructive) {
                         appState.requestDropPGSchema(connectionID: profile.id, database: db.name, schemaName: schema, cascade: false)
                     }
+                    .disabled(profile.isReadOnly)
                     Button("级联删除 Schema (CASCADE)", role: .destructive) {
                         appState.requestDropPGSchema(connectionID: profile.id, database: db.name, schemaName: schema, cascade: true)
                     }
+                    .disabled(profile.isReadOnly)
                 }
             }
 

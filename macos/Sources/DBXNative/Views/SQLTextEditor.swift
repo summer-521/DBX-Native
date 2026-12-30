@@ -19,6 +19,7 @@ struct SQLTextEditor: NSViewRepresentable {
     var functionCompletionWithParams: Bool = true
     var autoAddTableAlias: Bool = false
     var preferredTableAlias: String = ""
+    var diagnosticsEnabled: Bool = true
     var snippets: [SQLSnippet] = []
     var completionItems: [SQLCompletionItem] = []
     var columnsByTable: [String: [ColumnMetadata]] = [:]
@@ -51,6 +52,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         let textView = ExecutableSQLTextView(frame: .zero)
         textView.delegate = context.coordinator
+        textView.textStorage?.delegate = context.coordinator
         textView.autoClosePairsEnabled = autoClosePairs
         if let tabID, let controller {
             textView.customUndoManager = controller.undoManager(for: tabID)
@@ -171,6 +173,7 @@ struct SQLTextEditor: NSViewRepresentable {
         let fontChanged = context.coordinator.parent.fontSize != fontSize
         let wrapChanged = context.coordinator.parent.wordWrapEnabled != wordWrapEnabled
         let engineChanged = context.coordinator.parent.engine != engine
+        let diagnosticsEnabledChanged = context.coordinator.parent.diagnosticsEnabled != diagnosticsEnabled
         let previousTabID = context.coordinator.activeTabID
         let tabSwitched = (tabID != nil && tabID != previousTabID)
 
@@ -211,6 +214,7 @@ struct SQLTextEditor: NSViewRepresentable {
         if tabSwitched, let newTabID = tabID {
             context.coordinator.activeTabID = newTabID
             context.coordinator.dismissCompletion()
+            controller?.clearTabstops()
             if let controller {
                 textView.customUndoManager = controller.undoManager(for: newTabID)
             }
@@ -230,7 +234,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 controller?.recomputeMatches(selectNearest: false)
             }
             context.coordinator.scheduleDiagnosticsUpdate(for: textView)
-        } else if textView.string != text {
+        } else if !textView.hasMarkedText() && textView.string != text {
             let selected = textView.selectedRange()
             let um = textView.undoManager
             um?.disableUndoRegistration()
@@ -251,7 +255,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 controller?.recomputeMatches(selectNearest: false)
             }
             context.coordinator.scheduleDiagnosticsUpdate(for: textView)
-        } else if engineChanged {
+        } else if engineChanged || diagnosticsEnabledChanged {
             context.coordinator.scheduleDiagnosticsUpdate(for: textView)
         }
 
@@ -566,7 +570,7 @@ struct SQLTextEditor: NSViewRepresentable {
             }
 
             // Escape when completion is closed -> clear tabstops / close inline bars
-            if event.keyCode == 53 && flags.isEmpty {
+            if event.keyCode == 53 && flags.isEmpty && !hasMarkedText() {
                 onEscape?()
                 return
             }
@@ -1604,7 +1608,7 @@ struct SQLTextEditor: NSViewRepresentable {
     // MARK: - Coordinator (Highlighting + Context-Aware Completion)
 
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
         var parent: SQLTextEditor
         weak var textView: ExecutableSQLTextView?
         weak var gutterView: LineNumberGutterView?
@@ -1789,6 +1793,18 @@ struct SQLTextEditor: NSViewRepresentable {
             return parent.controller?.undoManager(for: id)
         }
 
+        nonisolated func textStorage(
+            _ textStorage: NSTextStorage,
+            didProcessEditing editedMask: NSTextStorageEditActions,
+            range editedRange: NSRange,
+            changeInLength delta: Int
+        ) {
+            guard editedMask.contains(.editedCharacters) else { return }
+            MainActor.assumeIsolated {
+                self.parent.controller?.adjustTabstops(editedRange: editedRange, changeInLength: delta)
+            }
+        }
+
         func cancelPendingWork() {
             highlightDebounceTask?.cancel()
             highlightDebounceTask = nil
@@ -1814,11 +1830,12 @@ struct SQLTextEditor: NSViewRepresentable {
 
         func scheduleDiagnosticsUpdate(for textView: NSTextView) {
             diagnosticsDebounceTask?.cancel()
-            guard let analyzer = parent.onAnalyzeDiagnostics else {
+            guard parent.diagnosticsEnabled, let analyzer = parent.onAnalyzeDiagnostics else {
                 gutterView?.diagnosticsByLine = [:]
                 parent.controller?.setDiagnostics([])
                 return
             }
+            guard !textView.hasMarkedText() else { return }
             let sqlSnapshot = textView.string
             guard !sqlSnapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   sqlSnapshot.utf16.count <= 80_000 else {
@@ -2117,6 +2134,18 @@ struct SQLTextEditor: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            // 中文/日文等 IME 正在拼写组合期间（markedText 存在），禁止回写 SwiftUI Binding 或改写 textStorage 属性，避免吞字或打断组词
+            if textView.hasMarkedText() {
+                highlightDebounceTask?.cancel()
+                highlightComputeTask?.cancel()
+                completionDebounceTask?.cancel()
+                diagnosticsDebounceTask?.cancel()
+                popup.hide()
+                gutterView?.invalidateLineOffsets()
+                updateGutterWidthIfNeeded()
+                gutterView?.needsDisplay = true
+                return
+            }
             parent.text = textView.string
             parent.controller?.clearErrorHighlight()
             gutterView?.invalidateLineOffsets()
@@ -2369,7 +2398,7 @@ struct SQLTextEditor: NSViewRepresentable {
         }
 
         func applySQLHighlighting(to textView: NSTextView, visibleOnly: Bool = false) {
-            guard textView.textStorage != nil else { return }
+            guard textView.textStorage != nil, !textView.hasMarkedText() else { return }
             let fullString = textView.string
             let nsString = fullString as NSString
             let totalLen = nsString.length
@@ -2448,7 +2477,7 @@ struct SQLTextEditor: NSViewRepresentable {
             baseFont: NSFont,
             boldFont: NSFont
         ) {
-            guard let storage = textView.textStorage else { return }
+            guard let storage = textView.textStorage, !textView.hasMarkedText() else { return }
             guard NSMaxRange(targetRange) <= storage.length else { return }
 
             storage.beginEditing()
