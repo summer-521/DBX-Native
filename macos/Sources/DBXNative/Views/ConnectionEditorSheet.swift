@@ -298,11 +298,8 @@ struct ConnectionEditorSheet: View {
                             )
                         }
                         if engine == .redis {
-                            HStack(spacing: 10) {
-                                TextField("Key 树分隔符", text: $redisKeySeparator, prompt: Text(":"))
-                                    .frame(width: 140)
-                                TextField("库别名（如 0=缓存,1=会话）", text: $redisDBAliasesText, prompt: Text("0=Cache,1=Session"))
-                            }
+                            TextField("Key 树分隔符", text: $redisKeySeparator, prompt: Text(":"))
+                            TextField("库别名（如 0=缓存,1=会话）", text: $redisDBAliasesText, prompt: Text("0=Cache,1=Session"))
                         }
                         Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
                         if !useTLS && engine == .postgresql {

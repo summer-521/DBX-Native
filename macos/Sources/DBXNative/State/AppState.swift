@@ -1000,7 +1000,21 @@ final class AppState {
         engine(for: connectionID) == .sqlite
     }
 
-    /// 打开或创建一个本地 SQLite 连接（用于拖拽 .db / .sqlite / .sqlite3 文件到主窗口）
+    private static let sqliteFileExtensions: Set<String> = ["db", "sqlite", "sqlite3", "db3", "s3db"]
+
+    /// 统一处理通过 Finder 双击、右键「打开方式」或拖拽传入的本地文件（.sqlite/.db/.sql）
+    func handleOpenedFileURLs(_ urls: [URL]) async {
+        for url in urls where url.isFileURL {
+            let ext = url.pathExtension.lowercased()
+            if ext == "sql" {
+                openSQLFile(at: url)
+            } else if Self.sqliteFileExtensions.contains(ext) {
+                await openSQLiteFile(url: url)
+            }
+        }
+    }
+
+    /// 打开或创建一个本地 SQLite 连接（用于拖拽或双击 .db / .sqlite / .sqlite3 文件）
     func openSQLiteFile(url: URL) async {
         let standardizedPath = url.standardizedFileURL.path
         if let existing = profiles.first(where: {
@@ -1012,6 +1026,10 @@ final class AppState {
             let dbName = databasesByConnection[existing.id]?.first?.name ?? "main"
             expandedDatabaseKeys.insert(databaseKey(connectionID: existing.id, database: dbName))
             await expandAndLoadDatabase(connectionID: existing.id, database: dbName)
+            selectedProfileID = existing.id
+            selectedDatabase = dbName
+            activeDesignerID = nil
+            showingObjectBrowser = true
             statusMessage = "已打开 SQLite 连接「\(existing.name)」"
             return
         }
@@ -1026,9 +1044,15 @@ final class AppState {
             database: standardizedPath
         )
         await saveConnection(profile, password: "", sshPassword: "", sshPassphrase: "", redisSentinelPassword: "")
+        expandedConnectionIDs.insert(profile.id)
+        await selectAndConnect(profile: profile)
         let dbName = databasesByConnection[profile.id]?.first?.name ?? "main"
         expandedDatabaseKeys.insert(databaseKey(connectionID: profile.id, database: dbName))
         await expandAndLoadDatabase(connectionID: profile.id, database: dbName)
+        selectedProfileID = profile.id
+        selectedDatabase = dbName
+        activeDesignerID = nil
+        showingObjectBrowser = true
         statusMessage = "已创建并打开 SQLite 连接「\(profile.name)」"
     }
 

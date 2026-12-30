@@ -1478,18 +1478,29 @@ extension AppState {
     }
 
     func openSQLFile(at url: URL) {
-        let connID = activeTab?.connectionID
-            ?? selectedProfileID
-            ?? profiles.first(where: { $0.engine.isSQL })?.id
-        guard let connID else {
-            errorMessage = "请先创建一个 SQL 连接后再打开 .sql 文件。"
-            return
-        }
-
-        if let existing = sqlTabs.first(where: { $0.fileURL == url }) {
+        let standardizedURL = url.standardizedFileURL
+        if let existing = sqlTabs.first(where: { $0.fileURL?.standardizedFileURL == standardizedURL }) {
+            selectedProfileID = existing.connectionID
+            if let db = existing.database {
+                selectedDatabase = db
+            }
             activeTabID = existing.id
             activeDesignerID = nil
             showingObjectBrowser = false
+            return
+        }
+
+        let preferredConnID: String? = {
+            if let tabConn = activeTab?.connectionID, engine(for: tabConn).isSQL {
+                return tabConn
+            }
+            if let selConn = selectedProfileID, engine(for: selConn).isSQL {
+                return selConn
+            }
+            return profiles.first(where: { $0.engine.isSQL })?.id
+        }()
+        guard let connID = preferredConnID else {
+            errorMessage = "请先创建一个 SQL 连接后再打开 .sql 文件。"
             return
         }
 
@@ -1506,9 +1517,10 @@ extension AppState {
                 sqlText: content,
                 statusMessage: "已打开 \(url.lastPathComponent)"
             )
-            tab.fileURL = url
+            tab.fileURL = standardizedURL
             tab.savedSQLSnapshot = content
             sqlTabs.append(tab)
+            selectedProfileID = connID
             activeTabID = tab.id
             activeDesignerID = nil
             showingObjectBrowser = false

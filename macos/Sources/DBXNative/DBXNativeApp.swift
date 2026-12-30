@@ -6,6 +6,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var mainWindow: NSWindow?
     var onWillTerminate: (@MainActor () -> Void)?
     var onShouldTerminate: (@MainActor () -> NSApplication.TerminateReply)?
+    @MainActor private var pendingOpenURLs: [URL] = []
+    @MainActor var onOpenURLs: (@MainActor ([URL]) -> Void)? {
+        didSet {
+            guard let handler = onOpenURLs, !pendingOpenURLs.isEmpty else { return }
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            bringMainWindowToFront()
+            handler(queued)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            guard !urls.isEmpty else { return }
+            if let handler = onOpenURLs {
+                bringMainWindowToFront()
+                handler(urls)
+            } else {
+                pendingOpenURLs.append(contentsOf: urls)
+            }
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
@@ -111,6 +133,11 @@ struct DBXNativeApp: App {
                 .frame(minWidth: 1160, minHeight: 700)
                 .background(MainWindowCloseHider(delegate: appDelegate))
                 .onAppear {
+                    appDelegate.onOpenURLs = { [appState] urls in
+                        Task { @MainActor in
+                            await appState.handleOpenedFileURLs(urls)
+                        }
+                    }
                     appDelegate.onWillTerminate = { [appState] in
                         appState.flushPendingPersistence()
                     }
@@ -437,6 +464,11 @@ struct DBXNativeApp: App {
         Settings {
             AppSettingsView(appState: appState)
                 .onAppear {
+                    appDelegate.onOpenURLs = { [appState] urls in
+                        Task { @MainActor in
+                            await appState.handleOpenedFileURLs(urls)
+                        }
+                    }
                     appDelegate.onWillTerminate = { [appState] in
                         appState.flushPendingPersistence()
                     }
