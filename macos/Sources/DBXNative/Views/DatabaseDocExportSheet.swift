@@ -82,34 +82,6 @@ enum DatabaseDocRenderer {
         }
         lines.append("")
 
-        // 1.5 内嵌 Mermaid ERD（存在外键或表数 <= 30 时自动生成）
-        let allFKs = tables.flatMap { t in t.foreignKeys.map { (table: t.name, fk: $0) } }
-        if !allFKs.isEmpty || tables.count <= 30 {
-            let safeID: (String) -> String = { raw in
-                let cleaned = raw.map { ($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) ? $0 : "_" }
-                return String(cleaned)
-            }
-            lines.append("## 实体关系图 (Mermaid ERD)")
-            lines.append("")
-            lines.append("```mermaid")
-            lines.append("erDiagram")
-            for t in tables {
-                lines.append("    \(safeID(t.name)) {")
-                for col in t.columns.prefix(20) {
-                    let typ = safeID(col.dataType.split(separator: "(").first.map(String.init) ?? col.dataType)
-                    let pkFlag = col.isPrimaryKey ? " PK" : ""
-                    lines.append("        \(typ.isEmpty ? "string" : typ) \(safeID(col.name))\(pkFlag)")
-                }
-                lines.append("    }")
-            }
-            for item in allFKs {
-                let label = "\(item.fk.columns.joined(separator: ",")) -> \(item.fk.referencedColumns.joined(separator: ","))"
-                lines.append("    \(safeID(item.table)) }o--|| \(safeID(item.fk.referencedTable)) : \"\(label)\"")
-            }
-            lines.append("```")
-            lines.append("")
-        }
-
         // 2. 逐表详细定义
         for (idx, t) in tables.enumerated() {
             lines.append("---")
