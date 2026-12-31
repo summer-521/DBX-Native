@@ -1243,6 +1243,11 @@ struct RedisWorkspaceView: View {
 
                 Spacer(minLength: 4)
 
+                if let profile = appState.activeProfile,
+                   profile.environment != .none || profile.isReadOnly {
+                    ConnectionEnvironmentBadgesView(profile: profile)
+                }
+
                 Menu {
                     Button {
                         Task { await appState.exportRedisKeysJSON() }

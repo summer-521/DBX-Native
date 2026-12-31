@@ -226,53 +226,17 @@ struct ContentView: View {
     @ViewBuilder
     private var workspaceView: some View {
         if let profile = appState.activeProfile {
-            VStack(spacing: 0) {
-                if profile.environment != .none || profile.isReadOnly {
-                    environmentBanner(for: profile)
-                }
-                if profile.engine.isSQL {
-                    SQLWorkspacePanelView(
-                        appState: appState,
-                        editorController: editorController,
-                        resultDisplayBridge: resultDisplayBridge
-                    )
-                } else {
-                    RedisWorkspaceView(appState: appState)
-                }
+            if profile.engine.isSQL {
+                SQLWorkspacePanelView(
+                    appState: appState,
+                    editorController: editorController,
+                    resultDisplayBridge: resultDisplayBridge
+                )
+            } else {
+                RedisWorkspaceView(appState: appState)
             }
         } else {
             emptyStateView
-        }
-    }
-
-    private func environmentBanner(for profile: ConnectionProfile) -> some View {
-        let bannerColor: Color = profile.environment != .none ? profile.environment.tintColor : .orange
-        return HStack(spacing: 8) {
-            if profile.environment != .none {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(bannerColor)
-                        .frame(width: 6, height: 6)
-                    Text("\(profile.environment.displayName)环境")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(bannerColor)
-                }
-            }
-            if profile.isReadOnly {
-                Label("只读保护已开启（已禁止写入/修改/删除）", systemImage: "lock.shield.fill")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(bannerColor)
-            }
-            Spacer()
-            Text("\(profile.name) · \(profile.displayAddress)")
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 24)
-        .background(bannerColor.opacity(0.08))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(bannerColor.opacity(0.25)).frame(height: 1)
         }
     }
 
@@ -354,8 +318,19 @@ struct ContentView: View {
         if let window = NSApp.keyWindow, let contentView = window.contentView {
             let screenPt = NSEvent.mouseLocation
             let windowPt = window.convertPoint(fromScreen: screenPt)
-            let viewPt = contentView.convert(windowPt, from: nil)
-            menu.popUp(positioning: nil, at: NSPoint(x: viewPt.x - 8, y: viewPt.y - 12), in: contentView)
+            // 优先定位到实际被点击的工具栏按钮视图，在其底边下方精准弹出
+            if let frameView = contentView.superview,
+               let hitView = frameView.hitTest(windowPt),
+               hitView !== frameView,
+               hitView !== contentView
+            {
+                let anchorY: CGFloat = hitView.isFlipped ? (hitView.bounds.maxY + 6) : (hitView.bounds.minY - 6)
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorY), in: hitView)
+            } else {
+                let viewPt = contentView.convert(windowPt, from: nil)
+                let yOffset: CGFloat = contentView.isFlipped ? 22 : -22
+                menu.popUp(positioning: nil, at: NSPoint(x: viewPt.x - 10, y: viewPt.y + yOffset), in: contentView)
+            }
         } else {
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
@@ -398,6 +373,49 @@ struct ContentView: View {
             }
         }
         return true
+    }
+}
+
+/// 环境标识与只读保护胶囊徽章（内嵌在 Tab 栏右侧，避免横幅显隐引起工作区上下跳动）
+struct ConnectionEnvironmentBadgesView: View {
+    let profile: ConnectionProfile
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if profile.environment != .none {
+                let tint = profile.environment.tintColor
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 6, height: 6)
+                    Text("\(profile.environment.displayName)环境")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(tint.opacity(0.12), in: Capsule())
+                .overlay(Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 0.75))
+                .fixedSize()
+                .help("\(profile.name) · \(profile.displayAddress)")
+            }
+
+            if profile.isReadOnly {
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10.5))
+                    Text("只读")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(Color.orange.opacity(0.12), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75))
+                .fixedSize()
+                .help("只读保护已开启（已禁止写入、修改与删除操作）")
+            }
+        }
     }
 }
 

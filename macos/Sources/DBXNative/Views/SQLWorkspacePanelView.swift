@@ -15,42 +15,78 @@ struct SQLWorkspacePanelView: View {
     @State private var draggingTabID: UUID? = nil
     @State private var lastTabTapID: UUID? = nil
     @State private var lastTabTapTime: Date = .distantPast
+    @State private var cachedTableTabID: UUID? = nil
+    @State private var cachedQueryTabID: UUID? = nil
+
+    private var activeTableTab: SQLWorkspaceTab? {
+        if let active = appState.activeTab, active.tableName != nil {
+            return active
+        }
+        if let cached = cachedTableTabID,
+           let tab = appState.sqlTabs.first(where: { $0.id == cached && $0.tableName != nil }) {
+            return tab
+        }
+        return appState.sqlTabs.first(where: { $0.tableName != nil })
+    }
+
+    private var activeQueryTab: SQLWorkspaceTab? {
+        if let active = appState.activeTab, active.tableName == nil {
+            return active
+        }
+        if let cached = cachedQueryTabID,
+           let tab = appState.sqlTabs.first(where: { $0.id == cached && $0.tableName == nil }) {
+            return tab
+        }
+        return appState.sqlTabs.first(where: { $0.tableName == nil })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             sqlTabBar
             Divider()
 
-            if appState.showingObjectBrowser {
-                ObjectBrowserView(appState: appState)
-            } else if let designerID = appState.activeDesignerID,
-                      let currentDraft = appState.designerTabs.first(where: { $0.id == designerID }) {
-                let safeDraftBinding = Binding<TableDesignerDraft>(
-                    get: {
-                        appState.designerTabs.first(where: { $0.id == designerID }) ?? currentDraft
-                    },
-                    set: { newValue in
-                        if let idx = appState.designerTabs.firstIndex(where: { $0.id == designerID }) {
-                            appState.designerTabs[idx] = newValue
-                        }
-                    }
-                )
-                TableDesignerView(appState: appState, draft: safeDraftBinding)
-            } else if let tab = appState.activeTab {
-                if tab.tableName != nil {
+            let showObjectBrowser = appState.showingObjectBrowser
+            let activeDesignerDraft: TableDesignerDraft? = {
+                guard !showObjectBrowser, let designerID = appState.activeDesignerID else { return nil }
+                return appState.designerTabs.first(where: { $0.id == designerID })
+            }()
+            let isShowingTableTab = !showObjectBrowser && activeDesignerDraft == nil && appState.activeTab?.tableName != nil
+            let isShowingQueryTab = !showObjectBrowser && activeDesignerDraft == nil && appState.activeTab != nil && appState.activeTab?.tableName == nil
+
+            ZStack {
+                // 1. 保活的表数据层：切到查询 Tab / 对象浏览器 / 表设计器时不销毁 NSTableView，切回时零延迟且保留滚动位置
+                if let tableTab = activeTableTab {
                     SQLResultPanelView(
                         appState: appState,
-                        tabID: tab.id,
+                        tabID: tableTab.id,
                         editorController: editorController,
                         resultDisplayBridge: resultDisplayBridge,
                         mode: .table
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    let tabEngine = appState.engine(for: tab.connectionID)
+                    .opacity(isShowingTableTab ? 1 : 0)
+                    .allowsHitTesting(isShowingTableTab)
+                    .accessibilityHidden(!isShowingTableTab)
+                    .zIndex(isShowingTableTab ? 1 : 0)
+                }
+
+                // 2. 保活的查询编辑器 + 结果层：切到表 Tab 时不销毁 VSplitView / NSTextView / NSTableView，切回瞬间响应
+                if let queryTab = activeQueryTab {
+                    let tabEngine = appState.engine(for: queryTab.connectionID)
+                    let queryTabID = queryTab.id
+                    let querySQLBinding = Binding<String>(
+                        get: {
+                            appState.sqlTabs.first(where: { $0.id == queryTabID })?.sqlText ?? ""
+                        },
+                        set: { newValue in
+                            if let idx = appState.sqlTabs.firstIndex(where: { $0.id == queryTabID }) {
+                                appState.sqlTabs[idx].sqlText = newValue
+                            }
+                        }
+                    )
                     VSplitView {
                         VStack(spacing: 0) {
-                            sqlEditorToolbar(tab: tab)
+                            sqlEditorToolbar(tab: queryTab)
 
                             Divider()
 
@@ -65,8 +101,8 @@ struct SQLWorkspacePanelView: View {
                             }
 
                             SQLTextEditor(
-                                text: $appState.sqlText,
-                                tabID: tab.id,
+                                text: querySQLBinding,
+                                tabID: queryTab.id,
                                 engine: tabEngine,
                                 controller: editorController,
                                 fontSize: CGFloat(appState.preferences.editorFontSize),
@@ -79,8 +115,8 @@ struct SQLWorkspacePanelView: View {
                                 preferredTableAlias: appState.preferences.preferredTableAlias,
                                 diagnosticsEnabled: appState.preferences.sqlDiagnosticsEnabled,
                                 snippets: appState.sqlSnippets,
-                                completionItems: appState.sqlCompletionItems,
-                                columnsByTable: appState.columnsByTableForCurrentContext,
+                                completionItems: isShowingQueryTab ? appState.sqlCompletionItems : [],
+                                columnsByTable: isShowingQueryTab ? appState.columnsByTableForCurrentContext : [:],
                                 onAnalyzeDiagnostics: { [backend = appState.backend] sql in
                                     backend.analyzeSQLDiagnostics(engine: tabEngine, sql: sql)
                                 },
@@ -106,7 +142,7 @@ struct SQLWorkspacePanelView: View {
                             .frame(maxWidth: .infinity, minHeight: 110, idealHeight: 170)
 
                             Divider()
-                            editorStatusBar(tab: tab, engine: tabEngine)
+                            editorStatusBar(tab: queryTab, engine: tabEngine)
                         }
                         .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 210)
                         .onAppear {
@@ -114,24 +150,25 @@ struct SQLWorkspacePanelView: View {
                                 backend.findSQLStatementAtCursor(engine: tabEngine, sql: sql, utf16Offset: offset)
                             }
                         }
-                        .onChange(of: tab.connectionID) { _, newConnID in
+                        .onChange(of: queryTab.connectionID) { _, newConnID in
                             let newEngine = appState.engine(for: newConnID)
                             editorController.statementAtCursorResolver = { [backend = appState.backend] sql, offset in
                                 backend.findSQLStatementAtCursor(engine: newEngine, sql: sql, utf16Offset: offset)
                             }
                         }
                         .onChange(of: appState.findBarTriggerToken) { _, _ in
+                            guard isShowingQueryTab else { return }
                             editorController.openFind(showReplace: appState.findBarShowReplace)
                         }
                         .onChange(of: appState.errorJumpToken) { _, _ in
-                            if appState.errorJumpTabID == tab.id, let loc = appState.errorJumpLocation {
+                            if appState.errorJumpTabID == queryTab.id, let loc = appState.errorJumpLocation {
                                 editorController.jumpToErrorLocation(loc)
                             }
                         }
 
                         SQLResultPanelView(
                             appState: appState,
-                            tabID: tab.id,
+                            tabID: queryTab.id,
                             editorController: editorController,
                             resultDisplayBridge: resultDisplayBridge,
                             mode: .query
@@ -139,20 +176,54 @@ struct SQLWorkspacePanelView: View {
                         .frame(maxWidth: .infinity, minHeight: 260, maxHeight: .infinity)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(isShowingQueryTab ? 1 : 0)
+                    .allowsHitTesting(isShowingQueryTab)
+                    .accessibilityHidden(!isShowingQueryTab)
+                    .zIndex(isShowingQueryTab ? 1 : 0)
                 }
-            } else {
-                ContentUnavailableView(
-                    "暂无打开的标签页",
-                    systemImage: "doc.text",
-                    description: Text("点击左侧数据表，或点击上方“+”新建 SQL 查询。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 3. 覆盖层：对象浏览器 / 表设计器 / 空状态
+                if showObjectBrowser {
+                    ObjectBrowserView(appState: appState)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                        .zIndex(2)
+                } else if let currentDraft = activeDesignerDraft {
+                    let designerID = currentDraft.id
+                    let safeDraftBinding = Binding<TableDesignerDraft>(
+                        get: {
+                            appState.designerTabs.first(where: { $0.id == designerID }) ?? currentDraft
+                        },
+                        set: { newValue in
+                            if let idx = appState.designerTabs.firstIndex(where: { $0.id == designerID }) {
+                                appState.designerTabs[idx] = newValue
+                            }
+                        }
+                    )
+                    TableDesignerView(appState: appState, draft: safeDraftBinding)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                        .zIndex(2)
+                } else if appState.activeTab == nil {
+                    ContentUnavailableView(
+                        "暂无打开的标签页",
+                        systemImage: "doc.text",
+                        description: Text("点击左侧数据表，或点击上方“+”新建 SQL 查询。")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .zIndex(2)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onChange(of: appState.activeTabID) { _, newID in
             editorController.selectedText = ""
             resultDisplayBridge.filteredCache = nil
             if let newID, let tab = appState.sqlTabs.first(where: { $0.id == newID }) {
+                if tab.tableName != nil {
+                    cachedTableTabID = newID
+                } else {
+                    cachedQueryTabID = newID
+                }
                 let eng = appState.engine(for: tab.connectionID)
                 editorController.statementAtCursorResolver = { [backend = appState.backend] sql, offset in
                     backend.findSQLStatementAtCursor(engine: eng, sql: sql, utf16Offset: offset)
@@ -757,8 +828,9 @@ struct SQLWorkspacePanelView: View {
     }
 
     private var sqlTabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
                 HStack(spacing: 6) {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 11.5))
@@ -981,9 +1053,18 @@ struct SQLWorkspacePanelView: View {
                     .accessibilityLabel("新建查询标签页")
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 36)
+                .padding(.horizontal, 8)
+                .frame(height: 36)
+            }
+
+            if let profile = appState.activeProfile,
+               profile.environment != .none || profile.isReadOnly {
+                ConnectionEnvironmentBadgesView(profile: profile)
+                    .padding(.leading, 6)
+                    .padding(.trailing, 10)
+            }
         }
+        .frame(height: 36)
         .background(.bar)
     }
 
