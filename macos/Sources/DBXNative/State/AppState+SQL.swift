@@ -147,8 +147,32 @@ extension AppState {
         if runningQueriesByTab[tabID] != nil {
             cancelActiveQuery(tabID: tabID)
         }
-        let hadTx = sqlTabs[idx].hasOpenTransaction || sqlTabs[idx].manualTransactionMode
+        let closedTab = sqlTabs[idx]
+        let hadTx = closedTab.hasOpenTransaction || closedTab.manualTransactionMode
         sqlTabs.remove(at: idx)
+
+        let restorableTab = closedTab
+        restorableTab.manualTransactionMode = false
+        restorableTab.hasOpenTransaction = false
+        restorableTab.hasUncommittedTxChanges = false
+        restorableTab.isPinned = false
+        restorableTab.pendingEdits.removeAll()
+        restorableTab.pendingInserts.removeAll()
+        restorableTab.pendingDeletes.removeAll()
+        restorableTab.pendingExpressionCells.removeAll()
+        recentlyClosedTabs.append(restorableTab)
+        if recentlyClosedTabs.count > 15 {
+            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - 15)
+        }
+        showToast(
+            "已关闭标签页「\(closedTab.title)」",
+            systemImage: "xmark.circle",
+            duration: 3.2,
+            undoTitle: "撤销"
+        ) { [weak self] in
+            self?.reopenLastClosedTab()
+        }
+
         if hadTx {
             let sid = tabID.uuidString
             Task { await backend.closeTransactionSession(sessionId: sid) }
@@ -185,6 +209,30 @@ extension AppState {
                 }
             }
         }
+    }
+
+    func reopenLastClosedTab() {
+        guard let restored = recentlyClosedTabs.popLast() else { return }
+        sqlTabs.append(restored)
+        showingObjectBrowser = false
+        activeDesignerID = nil
+        activeTabID = restored.id
+        selectedProfileID = restored.connectionID
+        selectedDatabase = restored.database
+        selectedSchema = restored.schema
+        selectedTable = restored.tableName
+        schedulePersistSessionTabs()
+        showToast("已恢复标签页「\(restored.title)」", systemImage: "arrow.uturn.backward.circle.fill")
+    }
+
+    func selectVisibleTab(at oneBasedIndex: Int) {
+        let visibleTabs = sqlTabs.filter { !detachedTabIDs.contains($0.id) }
+        guard oneBasedIndex >= 1, oneBasedIndex <= visibleTabs.count else { return }
+        let target = visibleTabs[oneBasedIndex - 1]
+        showingObjectBrowser = false
+        activeDesignerID = nil
+        activeTabID = target.id
+        Task { await selectTab(target.id) }
     }
 
     func togglePinTab(_ tabID: UUID) {

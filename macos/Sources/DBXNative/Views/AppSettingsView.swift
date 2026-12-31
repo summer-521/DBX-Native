@@ -12,31 +12,36 @@ struct AppSettingsView: View {
     @State private var knownHostsError: String? = nil
 
     var body: some View {
-        TabView {
+        TabView(selection: $appState.selectedSettingsTab) {
             generalTab
                 .tabItem {
                     Label("通用与外观", systemImage: "gearshape")
                 }
+                .tag(AppSettingsTab.general)
 
             snippetsTab
                 .tabItem {
                     Label("SQL 代码片段", systemImage: "curlybraces.square")
                 }
+                .tag(AppSettingsTab.snippets)
 
             sshKnownHostsTab
                 .tabItem {
                     Label("SSH 指纹", systemImage: "key.viewfinder")
                 }
+                .tag(AppSettingsTab.sshKnownHosts)
 
             backupTab
                 .tabItem {
                     Label("连接备份", systemImage: "externaldrive.badge.timemachine")
                 }
+                .tag(AppSettingsTab.backup)
 
             aboutTab
                 .tabItem {
                     Label("关于", systemImage: "info.circle")
                 }
+                .tag(AppSettingsTab.about)
         }
         .frame(width: 620, height: 590)
     }

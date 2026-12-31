@@ -49,6 +49,7 @@ struct QuickSwitchEntry: Identifiable {
 
 struct QuickSwitcherSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
     @Bindable var appState: AppState
     var onOpenProcessMonitor: () -> Void
 
@@ -180,6 +181,19 @@ struct QuickSwitcherSheet: View {
             }
         ))
         list.append(QuickSwitchEntry(
+            id: "act::shortcuts",
+            title: "快捷键速查表 (⌘/)",
+            subtitle: "查看导航、标签页、SQL 编辑与数据网格的全部快捷键",
+            badge: "命令",
+            systemImage: "keyboard",
+            tint: .secondary,
+            kind: .action,
+            keywords: "shortcuts keys hotkeys help cheat sheet",
+            action: {
+                appState.showShortcutCheatSheet = true
+            }
+        ))
+        list.append(QuickSwitchEntry(
             id: "act::settings",
             title: "打开偏好设置…",
             subtitle: "外观、SQL 编辑器、代码片段、SSH 指纹与备份",
@@ -189,7 +203,7 @@ struct QuickSwitcherSheet: View {
             kind: .action,
             keywords: "settings preferences ssh known_hosts snippets",
             action: {
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                openSettings()
             }
         ))
 

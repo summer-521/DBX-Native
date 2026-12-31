@@ -29,11 +29,19 @@ struct InspectorPanelView: View {
 
     // MARK: - 右侧检查器
 
+    private var availableInspectorTabs: [InspectorTab] {
+        // 表浏览模式的主区域已内置「数据 / 结构 / DDL」切换，右侧检查器自动隐藏重复项
+        if appState.activeTab?.tableName != nil {
+            return [.rowDetail, .history]
+        }
+        return InspectorTab.allCases
+    }
+
     private var inspectorView: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Picker("", selection: $inspectorTab) {
-                    ForEach(InspectorTab.allCases) { tab in
+                    ForEach(availableInspectorTabs) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
                 }
@@ -59,6 +67,11 @@ struct InspectorPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: appState.activeTabID) { _, _ in
+            if !availableInspectorTabs.contains(inspectorTab) {
+                inspectorTab = .rowDetail
+            }
+        }
     }
 
     @ViewBuilder
@@ -100,6 +113,7 @@ struct InspectorPanelView: View {
                         .controlSize(.small)
                         .disabled(rowIdx <= 0)
                         .help("上一行")
+                        .accessibilityLabel("上一行")
 
                         Button {
                             if let tabIdx = appState.activeTabIndex, rowIdx + 1 < result.rows.count {
@@ -113,6 +127,7 @@ struct InspectorPanelView: View {
                         .controlSize(.small)
                         .disabled(rowIdx + 1 >= result.rows.count)
                         .help("下一行")
+                        .accessibilityLabel("下一行")
 
                         Spacer()
 
@@ -140,6 +155,7 @@ struct InspectorPanelView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("清除字段搜索")
                         }
                     }
                     .padding(.horizontal, 8)
@@ -188,6 +204,7 @@ struct InspectorPanelView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help("复制字段值")
+                                    .accessibilityLabel("复制字段 \(colName)")
                                 }
                                 if canEdit && isEditingInspectorRow {
                                     TextField(

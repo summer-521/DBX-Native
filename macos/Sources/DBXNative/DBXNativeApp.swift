@@ -245,6 +245,12 @@ struct DBXNativeApp: App {
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(appState.activeDesignerID == nil && appState.activeTabID == nil)
 
+                Button("重新打开关闭的标签页") {
+                    appState.reopenLastClosedTab()
+                }
+                .keyboardShortcut("t", modifiers: [.shift, .command])
+                .disabled(appState.recentlyClosedTabs.isEmpty)
+
                 Button("上一个标签页") {
                     let visibleTabs = appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }
                     guard visibleTabs.count > 1,
@@ -272,6 +278,16 @@ struct DBXNativeApp: App {
                 }
                 .keyboardShortcut("]", modifiers: [.shift, .command])
                 .disabled(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.count <= 1)
+
+                Menu("切换到标签页") {
+                    ForEach(1...9, id: \.self) { index in
+                        Button("标签页 \(index)") {
+                            appState.selectVisibleTab(at: index)
+                        }
+                        .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
+                        .disabled(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.count < index)
+                    }
+                }
             }
             CommandMenu("查询") {
                 Button("执行选中 / 当前 SQL") {
@@ -384,6 +400,16 @@ struct DBXNativeApp: App {
                     appState.showQuickSwitcher.toggle()
                 }
                 .keyboardShortcut("k", modifiers: .command)
+
+                Button("聚焦侧边栏搜索") {
+                    appState.sidebarSearchFocusTriggerToken += 1
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Button("快捷键速查表…") {
+                    appState.showShortcutCheatSheet.toggle()
+                }
+                .keyboardShortcut("/", modifiers: .command)
 
                 Button("生成数据库文档 (Markdown / HTML)…") {
                     if let connID = appState.selectedProfileID,

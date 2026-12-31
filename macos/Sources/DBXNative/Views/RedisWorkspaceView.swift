@@ -29,6 +29,15 @@ private enum RedisDetailTab: String, CaseIterable, Identifiable {
         case .serverInfo: "gauge.with.dots.needle.67percent"
         }
     }
+
+    static let primaryTabs: [RedisDetailTab] = [.detail, .cli, .advancedTypes]
+    static let opsStreamTabs: [RedisDetailTab] = [.monitor, .pubsub, .lua]
+    static let opsPerfTabs: [RedisDetailTab] = [.memory, .slowlog]
+    static let opsAdminTabs: [RedisDetailTab] = [.admin, .serverInfo]
+
+    var isOpsTab: Bool {
+        !Self.primaryTabs.contains(self)
+    }
 }
 
 private enum RedisStringViewFormat: String, CaseIterable, Identifiable {
@@ -1126,34 +1135,110 @@ struct RedisWorkspaceView: View {
 
     // MARK: - 右侧多模式工作区（键详情 / 命令行 / 慢日志）
 
+    private func selectRedisRightTab(_ tab: RedisDetailTab) {
+        activeRightTab = tab
+        if tab == .slowlog {
+            Task { await appState.loadRedisSlowlog() }
+        } else if tab == .serverInfo {
+            Task { await appState.loadRedisServerInfo() }
+        }
+    }
+
     private var rightWorkspacePane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(RedisDetailTab.allCases) { tab in
-                            let isSelected = activeRightTab == tab
-                            Button {
-                                activeRightTab = tab
-                                if tab == .slowlog {
-                                    Task { await appState.loadRedisSlowlog() }
-                                } else if tab == .serverInfo {
-                                    Task { await appState.loadRedisServerInfo() }
-                                }
-                            } label: {
-                                Label(tab.rawValue, systemImage: tab.systemImage)
+                HStack(spacing: 4) {
+                    ForEach(RedisDetailTab.primaryTabs) { tab in
+                        let isSelected = activeRightTab == tab
+                        Button {
+                            selectRedisRightTab(tab)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 11.5))
+                                Text(tab.rawValue)
                                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 24)
-                                    .background(
-                                        isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6)
-                                    )
-                                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6))
+                            .foregroundStyle(isSelected ? Color.accentColor : .primary)
                         }
+                        .buttonStyle(.plain)
                     }
+
+                    Divider()
+                        .frame(height: 14)
+                        .padding(.horizontal, 2)
+
+                    Menu {
+                        Section("实时流与脚本") {
+                            ForEach(RedisDetailTab.opsStreamTabs) { tab in
+                                Button {
+                                    selectRedisRightTab(tab)
+                                } label: {
+                                    HStack {
+                                        Label(tab.rawValue, systemImage: tab.systemImage)
+                                        if activeRightTab == tab {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("性能与诊断") {
+                            ForEach(RedisDetailTab.opsPerfTabs) { tab in
+                                Button {
+                                    selectRedisRightTab(tab)
+                                } label: {
+                                    HStack {
+                                        Label(tab.rawValue, systemImage: tab.systemImage)
+                                        if activeRightTab == tab {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("服务器与集群") {
+                            ForEach(RedisDetailTab.opsAdminTabs) { tab in
+                                Button {
+                                    selectRedisRightTab(tab)
+                                } label: {
+                                    HStack {
+                                        Label(tab.rawValue, systemImage: tab.systemImage)
+                                        if activeRightTab == tab {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: activeRightTab.isOpsTab ? activeRightTab.systemImage : "wrench.and.screwdriver")
+                                .font(.system(size: 11))
+                            Text(activeRightTab.isOpsTab ? activeRightTab.rawValue : "运维与诊断")
+                                .font(.system(size: 11.5, weight: activeRightTab.isOpsTab ? .semibold : .regular))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(
+                            activeRightTab.isOpsTab ? Color.accentColor.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                        .foregroundStyle(activeRightTab.isOpsTab ? Color.accentColor : .primary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("实时监控、Pub/Sub、Lua 脚本、内存分析、慢日志与服务器信息")
                 }
 
                 Spacer(minLength: 4)
@@ -1326,10 +1411,13 @@ struct RedisWorkspaceView: View {
                                 Task { await appState.selectRedisKey(keyItem) }
                             } label: {
                                 Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 12))
+                                    .frame(width: 16, height: 16)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .help("刷新键值")
+                            .accessibilityLabel("刷新键值")
 
                             Button {
                                 NSPasteboard.general.clearContents()
@@ -1337,20 +1425,26 @@ struct RedisWorkspaceView: View {
                                 appState.statusMessage = "已复制键名 \(keyItem.key)"
                             } label: {
                                 Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 12))
+                                    .frame(width: 16, height: 16)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .help("复制键名")
+                            .accessibilityLabel("复制键名")
 
                             Button {
                                 renameInput = keyItem.key
                                 showRenamePopover = true
                             } label: {
                                 Image(systemName: "pencil")
+                                    .font(.system(size: 12))
+                                    .frame(width: 16, height: 16)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .help("重命名键")
+                            .accessibilityLabel("重命名键")
                             .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("重命名键")
@@ -1377,28 +1471,31 @@ struct RedisWorkspaceView: View {
                                 showDeleteKeyAlert = true
                             } label: {
                                 Image(systemName: "trash")
+                                    .font(.system(size: 12))
+                                    .frame(width: 16, height: 16)
                                     .foregroundStyle(.red)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .help("删除键")
+                            .accessibilityLabel("删除键")
                         }
 
-                        // 类型 + 大小 + 可点击 TTL 徽标
-                        HStack(spacing: 10) {
+                        // 类型 + 大小 + 可点击 TTL 徽标 + 复制/移动操作（统一 24pt 高度）
+                        HStack(spacing: 8) {
                             Text(keyItem.keyType.uppercased())
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                .font(.system(size: 11, weight: .bold))
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
                                 .foregroundStyle(.green)
 
                             if appState.redisValueDetail?.isBinary == true {
                                 Text("二进制 (只读保护)")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
+                                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
                                     .foregroundStyle(.orange)
                             }
 
@@ -1415,10 +1512,10 @@ struct RedisWorkspaceView: View {
                                 return appState.redisValueText.utf8.count
                             }()
                             Text("大小: \(formattedByteCount(byteSize))")
-                                .font(.caption.monospacedDigit())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
                                 .foregroundStyle(.secondary)
 
                             Button {
@@ -1427,12 +1524,13 @@ struct RedisWorkspaceView: View {
                                 HStack(spacing: 4) {
                                     Text(keyItem.ttl < 0 ? "永不过期" : "TTL: \(formattedTTL(keyItem.ttl))")
                                     Image(systemName: "pencil")
-                                        .font(.system(size: 9))
+                                        .font(.system(size: 9.5))
                                 }
-                                .font(.caption.monospacedDigit())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(RoundedRectangle(cornerRadius: 6))
                                 .foregroundStyle(.orange)
                             }
                             .buttonStyle(.plain)
@@ -1461,11 +1559,19 @@ struct RedisWorkspaceView: View {
                                 copyTargetKeyInput = keyItem.key + "_copy"
                                 showCopyKeyPopover = true
                             } label: {
-                                Label("复制 Key", systemImage: "plus.square.on.square")
-                                    .font(.caption)
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus.square.on.square")
+                                        .font(.system(size: 11))
+                                    Text("复制 Key")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(RoundedRectangle(cornerRadius: 6))
+                                .foregroundStyle(.primary)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.plain)
                             .popover(isPresented: $showCopyKeyPopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("复制键 (COPY)")
@@ -1493,11 +1599,19 @@ struct RedisWorkspaceView: View {
                                     moveTargetDBIndex = Int(appState.currentRedisDBIndex == 0 ? 1 : 0)
                                     showMoveKeyPopover = true
                                 } label: {
-                                    Label("移动库", systemImage: "arrow.right.doc.on.clipboard")
-                                        .font(.caption)
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.right.doc.on.clipboard")
+                                            .font(.system(size: 11))
+                                        Text("移动库")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
+                                    .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(.primary)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .buttonStyle(.plain)
                                 .popover(isPresented: $showMoveKeyPopover, arrowEdge: .bottom) {
                                     VStack(alignment: .leading, spacing: 8) {
                                         Text("移动键到其它数据库 (MOVE)")

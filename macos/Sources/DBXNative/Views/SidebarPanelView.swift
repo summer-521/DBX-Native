@@ -48,6 +48,8 @@ struct SidebarPanelView: View {
     @State private var renamePGSchemaError: String? = nil
     @State private var pendingSidebarFlushRedisTarget: SidebarFlushRedisTarget? = nil
     @State private var pendingDeleteConnection: ConnectionProfile? = nil
+    @FocusState private var isSidebarSearchFocused: Bool
+    @FocusState private var isSidebarTreeFocused: Bool
 
     var body: some View {
         sidebarTreeView
@@ -341,9 +343,22 @@ struct SidebarPanelView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("过滤库、Schema 或表…", text: $appState.sidebarFilter)
+                TextField("过滤库、Schema 或表… (⌘0)", text: $appState.sidebarFilter)
                     .textFieldStyle(.plain)
                     .font(.callout)
+                    .focused($isSidebarSearchFocused)
+                    .onKeyPress(.downArrow) {
+                        isSidebarTreeFocused = true
+                        moveSidebarSelection(delta: 1)
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        if !appState.sidebarFilter.isEmpty {
+                            appState.sidebarFilter = ""
+                            return .handled
+                        }
+                        return .ignored
+                    }
                 if !appState.sidebarFilter.isEmpty {
                     Button {
                         appState.sidebarFilter = ""
@@ -353,6 +368,7 @@ struct SidebarPanelView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清除侧边栏过滤")
                 }
             }
             .padding(.horizontal, 10)
@@ -361,6 +377,9 @@ struct SidebarPanelView: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
             .padding(.bottom, 4)
+            .onChange(of: appState.sidebarSearchFocusTriggerToken) { _, _ in
+                isSidebarSearchFocused = true
+            }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
@@ -377,6 +396,29 @@ struct SidebarPanelView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .contentShape(Rectangle())
+            .focusable()
+            .focused($isSidebarTreeFocused)
+            .focusEffectDisabled()
+            .onKeyPress(.downArrow) {
+                moveSidebarSelection(delta: 1)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                moveSidebarSelection(delta: -1)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                expandOrStepIntoSelectedSidebarNode()
+                return .handled
+            }
+            .onKeyPress(.leftArrow) {
+                collapseOrStepOutSelectedSidebarNode()
+                return .handled
+            }
+            .onKeyPress(.return) {
+                activateSelectedSidebarNode()
+                return .handled
+            }
             .contextMenu {
                 Button("新建连接") {
                     appState.beginCreateConnection()
@@ -1758,6 +1800,246 @@ private struct SidebarRowView<Label: View>: View {
             } else {
                 onSingleClick()
             }
+        }
+    }
+}
+
+private enum SidebarNavNode: Equatable {
+    case connection(ConnectionProfile)
+    case database(ConnectionProfile, DatabaseNode)
+    case schema(ConnectionProfile, DatabaseNode, String)
+    case table(ConnectionProfile, DatabaseNode, String?, String)
+}
+
+private extension SidebarPanelView {
+    func visibleSidebarNodes() -> [SidebarNavNode] {
+        var nodes: [SidebarNavNode] = []
+
+        func appendConnection(_ profile: ConnectionProfile) {
+            nodes.append(.connection(profile))
+            guard appState.expandedConnectionIDs.contains(profile.id) else { return }
+            let dbs = appState.databases(for: profile.id)
+            for db in dbs {
+                nodes.append(.database(profile, db))
+                let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+                guard appState.expandedDatabaseKeys.contains(dbKey) else { continue }
+                if profile.engine == .postgresql {
+                    let schemas = appState.schemasByDatabase[dbKey] ?? []
+                    for schema in schemas {
+                        nodes.append(.schema(profile, db, schema))
+                        let schemaKey = "\(dbKey)::\(schema)"
+                        guard appState.expandedSchemaKeys.contains(schemaKey) else { continue }
+                        appendTables(profile: profile, db: db, schema: schema)
+                    }
+                } else if profile.engine.isSQL {
+                    appendTables(profile: profile, db: db, schema: nil)
+                }
+            }
+        }
+
+        func appendTables(profile: ConnectionProfile, db: DatabaseNode, schema: String?) {
+            let scopePrefix = appState.objectCacheKey(connectionID: profile.id, database: db.name, schema: schema)
+            if appState.expandedCategoryKeys.contains("\(scopePrefix)::tables") {
+                for item in appState.objects(for: profile.id, database: db.name, schema: schema, kind: .table) {
+                    nodes.append(.table(profile, db, schema, item.name))
+                }
+            }
+            if appState.expandedCategoryKeys.contains("\(scopePrefix)::views") {
+                for item in appState.objects(for: profile.id, database: db.name, schema: schema, kind: .view) {
+                    nodes.append(.table(profile, db, schema, item.name))
+                }
+            }
+        }
+
+        for group in appState.connectionGroups {
+            if appState.expandedGroupIDs.contains(group.id) {
+                for profile in appState.profiles(inGroup: group.id) {
+                    appendConnection(profile)
+                }
+            }
+        }
+        for profile in appState.ungroupedProfiles {
+            appendConnection(profile)
+        }
+        return nodes
+    }
+
+    func currentSelectedSidebarNodeIndex(in nodes: [SidebarNavNode]) -> Int? {
+        guard let connID = appState.selectedProfileID else { return nil }
+        if let table = appState.selectedTable, let db = appState.selectedDatabase {
+            if let idx = nodes.firstIndex(where: {
+                if case .table(let p, let d, let s, let t) = $0 {
+                    return p.id == connID && d.name == db && s == appState.selectedSchema && t == table
+                }
+                return false
+            }) {
+                return idx
+            }
+        }
+        if let schema = appState.selectedSchema, let db = appState.selectedDatabase {
+            if let idx = nodes.firstIndex(where: {
+                if case .schema(let p, let d, let s) = $0 {
+                    return p.id == connID && d.name == db && s == schema
+                }
+                return false
+            }) {
+                return idx
+            }
+        }
+        if let db = appState.selectedDatabase {
+            if let idx = nodes.firstIndex(where: {
+                if case .database(let p, let d) = $0 {
+                    return p.id == connID && d.name == db
+                }
+                return false
+            }) {
+                return idx
+            }
+        }
+        return nodes.firstIndex(where: {
+            if case .connection(let p) = $0 {
+                return p.id == connID
+            }
+            return false
+        })
+    }
+
+    func applySidebarNodeSelection(_ node: SidebarNavNode) {
+        switch node {
+        case .connection(let profile):
+            appState.selectedProfileID = profile.id
+            appState.selectedDatabase = nil
+            appState.selectedSchema = nil
+            appState.selectedTable = nil
+            appState.showingObjectBrowser = false
+        case .database(let profile, let db):
+            appState.selectedProfileID = profile.id
+            appState.selectedDatabase = db.name
+            appState.selectedSchema = nil
+            appState.selectedTable = nil
+        case .schema(let profile, let db, let schema):
+            appState.selectedProfileID = profile.id
+            appState.selectedDatabase = db.name
+            appState.selectedSchema = schema
+            appState.selectedTable = nil
+        case .table(let profile, let db, let schema, let tableName):
+            appState.selectedProfileID = profile.id
+            appState.selectedDatabase = db.name
+            appState.selectedSchema = schema
+            appState.selectedTable = tableName
+        }
+    }
+
+    func moveSidebarSelection(delta: Int) {
+        let nodes = visibleSidebarNodes()
+        guard !nodes.isEmpty else { return }
+        if let current = currentSelectedSidebarNodeIndex(in: nodes) {
+            let next = max(0, min(nodes.count - 1, current + delta))
+            applySidebarNodeSelection(nodes[next])
+        } else {
+            applySidebarNodeSelection(delta >= 0 ? nodes[0] : nodes[nodes.count - 1])
+        }
+    }
+
+    func expandOrStepIntoSelectedSidebarNode() {
+        let nodes = visibleSidebarNodes()
+        guard let idx = currentSelectedSidebarNodeIndex(in: nodes) else { return }
+        switch nodes[idx] {
+        case .connection(let profile):
+            if !appState.expandedConnectionIDs.contains(profile.id) {
+                appState.expandedConnectionIDs.insert(profile.id)
+                Task { await appState.selectAndConnect(profile: profile) }
+            } else if idx + 1 < nodes.count {
+                applySidebarNodeSelection(nodes[idx + 1])
+            }
+        case .database(let profile, let db):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            if !appState.expandedDatabaseKeys.contains(dbKey) {
+                appState.expandedDatabaseKeys.insert(dbKey)
+                Task { await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name) }
+            } else if idx + 1 < nodes.count {
+                applySidebarNodeSelection(nodes[idx + 1])
+            }
+        case .schema(let profile, let db, let schema):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            let schemaKey = "\(dbKey)::\(schema)"
+            if !appState.expandedSchemaKeys.contains(schemaKey) {
+                appState.expandedSchemaKeys.insert(schemaKey)
+                Task { await appState.loadDatabaseObjects(connectionID: profile.id, database: db.name, schema: schema) }
+            } else if idx + 1 < nodes.count {
+                applySidebarNodeSelection(nodes[idx + 1])
+            }
+        case .table(let profile, let db, let schema, let tableName):
+            Task { await appState.selectTable(connectionID: profile.id, database: db.name, schema: schema, tableName: tableName) }
+        }
+    }
+
+    func collapseOrStepOutSelectedSidebarNode() {
+        let nodes = visibleSidebarNodes()
+        guard let idx = currentSelectedSidebarNodeIndex(in: nodes) else { return }
+        switch nodes[idx] {
+        case .connection(let profile):
+            appState.expandedConnectionIDs.remove(profile.id)
+        case .database(let profile, let db):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            if appState.expandedDatabaseKeys.contains(dbKey) {
+                appState.expandedDatabaseKeys.remove(dbKey)
+            } else {
+                applySidebarNodeSelection(.connection(profile))
+            }
+        case .schema(let profile, let db, let schema):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            let schemaKey = "\(dbKey)::\(schema)"
+            if appState.expandedSchemaKeys.contains(schemaKey) {
+                appState.expandedSchemaKeys.remove(schemaKey)
+            } else {
+                applySidebarNodeSelection(.database(profile, db))
+            }
+        case .table(let profile, let db, let schema, _):
+            if let schema {
+                applySidebarNodeSelection(.schema(profile, db, schema))
+            } else {
+                applySidebarNodeSelection(.database(profile, db))
+            }
+        }
+    }
+
+    func activateSelectedSidebarNode() {
+        let nodes = visibleSidebarNodes()
+        guard let idx = currentSelectedSidebarNodeIndex(in: nodes) else { return }
+        switch nodes[idx] {
+        case .connection(let profile):
+            appState.expandedConnectionIDs.insert(profile.id)
+            Task { await appState.selectAndConnect(profile: profile) }
+        case .database(let profile, let db):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            appState.expandedDatabaseKeys.insert(dbKey)
+            if profile.engine == .redis {
+                Task { await appState.openRedisDatabase(connectionID: profile.id, database: db.name) }
+            } else {
+                Task {
+                    await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name)
+                    await appState.showObjectBrowser(
+                        connectionID: profile.id,
+                        database: db.name,
+                        schema: profile.engine == .postgresql ? (appState.selectedSchema ?? "public") : nil,
+                        filter: .all
+                    )
+                }
+            }
+        case .schema(let profile, let db, let schema):
+            let dbKey = appState.databaseKey(connectionID: profile.id, database: db.name)
+            appState.expandedSchemaKeys.insert("\(dbKey)::\(schema)")
+            Task {
+                await appState.showObjectBrowser(
+                    connectionID: profile.id,
+                    database: db.name,
+                    schema: schema,
+                    filter: .all
+                )
+            }
+        case .table(let profile, let db, let schema, let tableName):
+            Task { await appState.selectTable(connectionID: profile.id, database: db.name, schema: schema, tableName: tableName) }
         }
     }
 }

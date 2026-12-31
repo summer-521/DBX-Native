@@ -513,11 +513,16 @@ struct SQLWorkspacePanelView: View {
                     Task { await appState.runCurrentSQL(overrideSQL: override) }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(currentProfile?.environment == .prod ? .red : nil)
                 .controlSize(.small)
                 .font(barFont)
                 .fixedSize()
                 .disabled(appState.runningQueriesByTab[tab.id] != nil || !hasContent)
-                .help(editorController.hasSelection ? "点击执行选中 SQL (⌘↩)，点击箭头展开更多执行选项" : "点击执行全部 SQL (⌘↩)，点击箭头展开更多执行选项")
+                .help(
+                    currentProfile?.environment == .prod
+                        ? "当前为生产环境 (PROD)！请谨慎执行 SQL (⌘↩)"
+                        : (editorController.hasSelection ? "点击执行选中 SQL (⌘↩)，点击箭头展开更多执行选项" : "点击执行全部 SQL (⌘↩)，点击箭头展开更多执行选项")
+                )
 
                 if editorController.hasSelection {
                     Button {
@@ -615,6 +620,7 @@ struct SQLWorkspacePanelView: View {
                         Label("格式化", systemImage: "text.alignleft")
                     }
                     .help("格式化 SQL (⇧⌥F)")
+                    .accessibilityLabel("格式化 SQL")
 
                     Button {
                         let target = editorController.hasSelection
@@ -680,6 +686,7 @@ struct SQLWorkspacePanelView: View {
                             .frame(minWidth: 16, minHeight: 15)
                     }
                     .help("格式化 SQL (⇧⌥F)")
+                    .accessibilityLabel("格式化 SQL")
 
                     Button {
                         let target = editorController.hasSelection
@@ -737,6 +744,7 @@ struct SQLWorkspacePanelView: View {
                     .menuStyle(.borderedButton)
                     .fixedSize()
                     .help("更多编辑器操作")
+                    .accessibilityLabel("更多编辑器操作")
                 }
             }
             .buttonStyle(.bordered)
@@ -823,6 +831,9 @@ struct SQLWorkspacePanelView: View {
                         && appState.sqlTabs.suffix(from: tabIndex + 1).contains { !$0.isPinned }
                     let hasAnyUnpinned = appState.sqlTabs.contains { !$0.isPinned }
 
+                    let tabProfile = appState.profile(for: tab.connectionID)
+                    let tabEnv = tabProfile?.environment ?? .none
+
                     HStack(spacing: 6) {
                         if tab.isPinned {
                             Image(systemName: "pin.fill")
@@ -835,6 +846,15 @@ struct SQLWorkspacePanelView: View {
                         Text(tab.title)
                             .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                             .lineLimit(1)
+                        if tab.hasUncommittedManualTransaction {
+                            Text("TX")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.orange, in: Capsule())
+                                .help("存在未提交的手动事务，请注意及时提交或回滚")
+                        }
                         if !tab.pendingEdits.isEmpty || !tab.pendingInserts.isEmpty || tab.isModified {
                             Circle()
                                 .fill(tab.isModified ? .orange : (tab.pendingEdits.isEmpty ? .green : .orange))
@@ -849,6 +869,7 @@ struct SQLWorkspacePanelView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("关闭标签页 \(tab.title)")
                         }
                     }
                     .padding(.horizontal, 10)
@@ -857,6 +878,14 @@ struct SQLWorkspacePanelView: View {
                         isActive ? Color.accentColor.opacity(0.14) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6)
                     )
+                    .overlay(alignment: .top) {
+                        if tabEnv != .none {
+                            Capsule()
+                                .fill(tabEnv.tintColor.opacity(isActive ? 0.9 : 0.45))
+                                .frame(height: 2)
+                                .padding(.horizontal, 6)
+                        }
+                    }
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(
@@ -949,6 +978,7 @@ struct SQLWorkspacePanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("新建查询标签页 (⌘T)")
+                    .accessibilityLabel("新建查询标签页")
                 }
             }
             .padding(.horizontal, 8)

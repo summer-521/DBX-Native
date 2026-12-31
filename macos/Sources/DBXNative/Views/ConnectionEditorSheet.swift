@@ -142,13 +142,37 @@ struct ConnectionEditorSheet: View {
     @State private var showVisibleDatabasesPicker: Bool = false
 
     @FocusState private var focusedField: Field?
+    @State private var activeTab: EditorTab = .general
 
     private enum Field {
         case name, host
     }
 
+    private enum EditorTab: String, CaseIterable, Identifiable {
+        case general = "常规"
+        case ssl = "SSL / TLS"
+        case tunnel = "SSH 与隧道"
+        case advanced = "高级"
+
+        var id: String { rawValue }
+    }
+
     private var isEditing: Bool {
         appState.editingProfile != nil
+    }
+
+    private func tabLabel(for tab: EditorTab) -> String {
+        switch tab {
+        case .general:
+            return tab.rawValue
+        case .ssl:
+            return useTLS ? "\(tab.rawValue) •" : tab.rawValue
+        case .tunnel:
+            return (sshEnabled || httpTunnelEnabled) ? "\(tab.rawValue) •" : tab.rawValue
+        case .advanced:
+            let hasCustom = !extraParams.isEmpty || !initScript.isEmpty || (connectTimeoutText != "10" && !connectTimeoutText.isEmpty)
+            return hasCustom ? "\(tab.rawValue) •" : tab.rawValue
+        }
     }
 
     var body: some View {
@@ -157,150 +181,188 @@ struct ConnectionEditorSheet: View {
                 Label(isEditing ? "编辑数据库连接" : "新建数据库连接", systemImage: engine.systemImage)
                     .font(.title3.weight(.semibold))
                 Spacer()
+                if !engine.isLocalFile {
+                    Picker("", selection: $activeTab) {
+                        ForEach(EditorTab.allCases) { tab in
+                            Text(tabLabel(for: tab)).tag(tab)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 300)
+                }
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            Divider()
 
             Form {
-                if !isEditing {
-                    Section("从连接串快速解析") {
-                        HStack(spacing: 8) {
-                            TextField(
-                                "连接串 URI",
-                                text: $uriInput,
-                                prompt: Text("mysql://user:pass@host:3306/db 或 postgres:// / redis://")
-                            )
-                            .onSubmit {
-                                parseConnectionURI()
-                            }
-                            Button("解析填入") {
-                                parseConnectionURI()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        if let uriParseHint {
-                            Text(uriParseHint)
-                                .font(.caption)
-                                .foregroundStyle(uriParseHint.hasPrefix("已解析") ? .green : .orange)
-                        }
-                    }
-                }
-
-                Section("基本配置") {
-                    Picker("数据库类型", selection: $engine) {
-                        ForEach(DatabaseEngine.allCases) { item in
-                            Label(item.displayName, systemImage: item.systemImage)
-                                .tag(item)
-                        }
-                    }
-                    .onChange(of: engine) { _, newValue in
-                        if suppressEngineDefaults {
-                            suppressEngineDefaults = false
-                            return
-                        }
-                        guard !isEditing else { return }
-                        portText = String(newValue.defaultPort)
-                        if newValue == .postgresql && username == "root" {
-                            username = "postgres"
-                        } else if newValue == .redis {
-                            username = ""
-                            database = "0"
-                        } else if newValue == .sqlite {
-                            host = ""
-                            username = ""
-                            password = ""
-                            useTLS = false
-                            sshEnabled = false
-                            if database == "0" { database = "" }
-                        } else if host.isEmpty {
-                            host = "127.0.0.1"
-                            if username.isEmpty {
-                                username = newValue == .postgresql ? "postgres" : "root"
-                            }
-                        }
-                    }
-
-                    TextField("连接名称", text: $name, prompt: Text(engine == .sqlite ? "例如：本地应用 SQLite" : "例如：本地开发 MySQL"))
-                        .focused($focusedField, equals: .name)
-                    if !appState.connectionGroups.isEmpty {
-                        Picker("分组", selection: $selectedGroupID) {
-                            Text("无分组").tag("")
-                            ForEach(appState.connectionGroups) { group in
-                                Text(group.name).tag(group.id)
-                            }
-                        }
-                    }
-                    if engine.isLocalFile {
-                        HStack(spacing: 8) {
-                            TextField("数据库文件", text: $database, prompt: Text("/path/to/app.db 或 :memory:"))
-                                .focused($focusedField, equals: .host)
-                            Button("选择文件…") {
-                                pickSQLiteFile()
-                            }
-                            Button("新建…") {
-                                createSQLiteFile()
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            Text("支持 .db / .sqlite / .sqlite3 文件，也可直接拖入主窗口打开")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("使用内存库 (:memory:)") {
-                                database = ":memory:"
-                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    name = "SQLite 内存库"
-                                }
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                        }
-                    } else {
-                        if engine == .redis {
-                            Picker("Redis 部署模式", selection: $redisMode) {
-                                ForEach(RedisConnectionMode.allCases) { mode in
-                                    Text(mode.displayName).tag(mode)
-                                }
-                            }
-                            if redisMode == .cluster || redisMode == .sentinel {
+                if engine.isLocalFile || activeTab == .general {
+                    if !isEditing {
+                        Section("从连接串快速解析") {
+                            HStack(spacing: 8) {
                                 TextField(
-                                    redisMode == .cluster ? "集群节点列表" : "哨兵节点列表",
-                                    text: $redisNodes,
-                                    prompt: Text(redisMode == .cluster ? "10.0.0.1:7000,10.0.0.2:7001" : "10.0.0.1:26379,10.0.0.2:26379")
+                                    "连接串 URI",
+                                    text: $uriInput,
+                                    prompt: Text("mysql://user:pass@host:3306/db 或 postgres:// / redis://")
+                                )
+                                .onSubmit {
+                                    parseConnectionURI()
+                                }
+                                Button("解析填入") {
+                                    parseConnectionURI()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            if let uriParseHint {
+                                Text(uriParseHint)
+                                    .font(.caption)
+                                    .foregroundStyle(uriParseHint.hasPrefix("已解析") ? .green : .orange)
+                            }
+                        }
+                    }
+
+                    Section("基本配置") {
+                        Picker("数据库类型", selection: $engine) {
+                            ForEach(DatabaseEngine.allCases) { item in
+                                Label(item.displayName, systemImage: item.systemImage)
+                                    .tag(item)
+                            }
+                        }
+                        .onChange(of: engine) { _, newValue in
+                            if newValue.isLocalFile {
+                                activeTab = .general
+                            }
+                            if suppressEngineDefaults {
+                                suppressEngineDefaults = false
+                                return
+                            }
+                            guard !isEditing else { return }
+                            portText = String(newValue.defaultPort)
+                            if newValue == .postgresql && username == "root" {
+                                username = "postgres"
+                            } else if newValue == .redis {
+                                username = ""
+                                database = "0"
+                            } else if newValue == .sqlite {
+                                host = ""
+                                username = ""
+                                password = ""
+                                useTLS = false
+                                sshEnabled = false
+                                if database == "0" { database = "" }
+                            } else if host.isEmpty {
+                                host = "127.0.0.1"
+                                if username.isEmpty {
+                                    username = newValue == .postgresql ? "postgres" : "root"
+                                }
+                            }
+                        }
+
+                        TextField("连接名称", text: $name, prompt: Text(engine == .sqlite ? "例如：本地应用 SQLite" : "例如：本地开发 MySQL"))
+                            .focused($focusedField, equals: .name)
+                        if !appState.connectionGroups.isEmpty {
+                            Picker("分组", selection: $selectedGroupID) {
+                                Text("无分组").tag("")
+                                ForEach(appState.connectionGroups) { group in
+                                    Text(group.name).tag(group.id)
+                                }
+                            }
+                        }
+                        if engine.isLocalFile {
+                            HStack(spacing: 8) {
+                                TextField("数据库文件", text: $database, prompt: Text("/path/to/app.db 或 :memory:"))
+                                    .focused($focusedField, equals: .host)
+                                Button("选择文件…") {
+                                    pickSQLiteFile()
+                                }
+                                Button("新建…") {
+                                    createSQLiteFile()
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                Text("支持 .db / .sqlite / .sqlite3 文件，也可直接拖入主窗口打开")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("使用内存库 (:memory:)") {
+                                    database = ":memory:"
+                                    if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        name = "SQLite 内存库"
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            }
+                        } else {
+                            if engine == .redis {
+                                Picker("Redis 部署模式", selection: $redisMode) {
+                                    ForEach(RedisConnectionMode.allCases) { mode in
+                                        Text(mode.displayName).tag(mode)
+                                    }
+                                }
+                                if redisMode == .cluster || redisMode == .sentinel {
+                                    TextField(
+                                        redisMode == .cluster ? "集群节点列表" : "哨兵节点列表",
+                                        text: $redisNodes,
+                                        prompt: Text(redisMode == .cluster ? "10.0.0.1:7000,10.0.0.2:7001" : "10.0.0.1:26379,10.0.0.2:26379")
+                                    )
+                                }
+                                if redisMode == .sentinel {
+                                    TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
+                                    TextField("Sentinel 用户名", text: $redisSentinelUsername, prompt: Text("ACL 用户名，无则留空"))
+                                    LabeledContent("Sentinel 密码") {
+                                        RevealablePasswordField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
+                                    }
+                                    Toggle("Sentinel 节点独立启用 TLS", isOn: $redisSentinelTLS)
+                                }
+                            }
+                            if engine != .redis || redisMode == .standalone {
+                                HStack {
+                                    TextField("主机地址", text: $host)
+                                        .focused($focusedField, equals: .host)
+                                    TextField("端口", text: $portText)
+                                        .frame(width: 90)
+                                }
+                            }
+                            TextField("用户名", text: $username)
+                            LabeledContent("密码") {
+                                RevealablePasswordField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
+                            }
+                            if engine != .redis || redisMode != .cluster {
+                                TextField(
+                                    engine == .redis ? "库编号（0-15）" : "默认数据库",
+                                    text: $database
                                 )
                             }
-                            if redisMode == .sentinel {
-                                TextField("Master 名称", text: $redisSentinelMaster, prompt: Text("例如：mymaster"))
-                                TextField("Sentinel 用户名", text: $redisSentinelUsername, prompt: Text("ACL 用户名，无则留空"))
-                                LabeledContent("Sentinel 密码") {
-                                    RevealablePasswordField(placeholder: "无密码可留空（存入钥匙串）", text: $redisSentinelPassword)
+                        }
+                    }
+
+                    Section("安全与环境标识") {
+                        Picker("环境标识", selection: $environment) {
+                            ForEach(ConnectionEnvironment.allCases) { env in
+                                HStack(spacing: 6) {
+                                    if env != .none {
+                                        Circle()
+                                            .fill(env.tintColor)
+                                            .frame(width: 7, height: 7)
+                                    }
+                                    Text(env.displayName)
                                 }
-                                Toggle("Sentinel 节点独立启用 TLS", isOn: $redisSentinelTLS)
+                                .tag(env)
                             }
                         }
-                        if engine != .redis || redisMode == .standalone {
-                            HStack {
-                                TextField("主机地址", text: $host)
-                                    .focused($focusedField, equals: .host)
-                                TextField("端口", text: $portText)
-                                    .frame(width: 90)
-                            }
-                        }
-                        TextField("用户名", text: $username)
-                        LabeledContent("密码") {
-                            RevealablePasswordField(placeholder: "将安全存入 macOS 钥匙串", text: $password)
-                        }
-                        if engine != .redis || redisMode != .cluster {
-                            TextField(
-                                engine == .redis ? "库编号（0-15）" : "默认数据库",
-                                text: $database
-                            )
-                        }
-                        if engine == .redis {
-                            TextField("Key 树分隔符", text: $redisKeySeparator, prompt: Text(":"))
-                            TextField("库别名（如 0=缓存,1=会话）", text: $redisDBAliasesText, prompt: Text("0=Cache,1=Session"))
-                        }
+                        .pickerStyle(.segmented)
+
+                        Toggle("只读保护模式（阻止写入、修改与删除操作）", isOn: $isReadOnly)
+                    }
+                } else if activeTab == .ssl {
+                    Section("TLS / SSL 加密") {
                         Toggle("启用 TLS / SSL 加密连接", isOn: $useTLS)
                         if !useTLS && engine == .postgresql {
                             Toggle("强制禁用 SSL (sslmode=disable)", isOn: $pgDisableSSL)
@@ -333,84 +395,63 @@ struct ConnectionEditorSheet: View {
                             }
                         }
                     }
-                }
-
-                Section("安全与环境标识") {
-                    Picker("环境标识", selection: $environment) {
-                        ForEach(ConnectionEnvironment.allCases) { env in
-                            HStack(spacing: 6) {
-                                if env != .none {
-                                    Circle()
-                                        .fill(env.tintColor)
-                                        .frame(width: 7, height: 7)
-                                }
-                                Text(env.displayName)
-                            }
-                            .tag(env)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Toggle("只读保护模式（阻止写入、修改与删除操作）", isOn: $isReadOnly)
-                }
-
-                if !engine.isLocalFile {
+                } else if activeTab == .tunnel {
                     Section("SSH 跳板机隧道") {
-                    Toggle("启用 SSH 隧道", isOn: $sshEnabled)
-                        .onChange(of: sshEnabled) { _, on in
-                            if on { httpTunnelEnabled = false }
-                        }
-                    if sshEnabled {
-                        if !sshConfigHosts.isEmpty {
-                            HStack {
-                                Text("从 ~/.ssh/config 快速填入")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Menu("选择 SSH 主机 (\(sshConfigHosts.count))") {
-                                    ForEach(sshConfigHosts) { item in
-                                        Button {
-                                            sshHost = item.hostName
-                                            sshPortText = String(item.port)
-                                            if let user = item.user, !user.isEmpty {
-                                                sshUsername = user
+                        Toggle("启用 SSH 隧道", isOn: $sshEnabled)
+                            .onChange(of: sshEnabled) { _, on in
+                                if on { httpTunnelEnabled = false }
+                            }
+                        if sshEnabled {
+                            if !sshConfigHosts.isEmpty {
+                                HStack {
+                                    Text("从 ~/.ssh/config 快速填入")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Menu("选择 SSH 主机 (\(sshConfigHosts.count))") {
+                                        ForEach(sshConfigHosts) { item in
+                                            Button {
+                                                sshHost = item.hostName
+                                                sshPortText = String(item.port)
+                                                if let user = item.user, !user.isEmpty {
+                                                    sshUsername = user
+                                                }
+                                                if let keyPath = item.identityFile, !keyPath.isEmpty {
+                                                    sshPrivateKeyPath = keyPath
+                                                }
+                                            } label: {
+                                                Text("\(item.alias)  (\(item.user.map { "\($0)@" } ?? "")\(item.hostName):\(item.port))")
                                             }
-                                            if let keyPath = item.identityFile, !keyPath.isEmpty {
-                                                sshPrivateKeyPath = keyPath
-                                            }
-                                        } label: {
-                                            Text("\(item.alias)  (\(item.user.map { "\($0)@" } ?? "")\(item.hostName):\(item.port))")
                                         }
                                     }
+                                    .controlSize(.small)
                                 }
-                                .controlSize(.small)
                             }
-                        }
-                        HStack {
-                            TextField("SSH 主机", text: $sshHost, prompt: Text("例如：bastion.example.com"))
-                            TextField("端口", text: $sshPortText)
-                                .frame(width: 80)
-                        }
-                        TextField("SSH 用户名", text: $sshUsername)
-                        LabeledContent("SSH 密码") {
-                            RevealablePasswordField(placeholder: "可选（使用私钥或 SSH Agent 时留空）", text: $sshPassword)
-                        }
-                        HStack {
-                            TextField("私钥文件路径", text: $sshPrivateKeyPath, prompt: Text("例如：~/.ssh/id_ed25519"))
-                            Button("选择…") {
-                                pickPrivateKeyFile()
+                            HStack {
+                                TextField("SSH 主机", text: $sshHost, prompt: Text("例如：bastion.example.com"))
+                                TextField("端口", text: $sshPortText)
+                                    .frame(width: 80)
                             }
-                        }
-                        if !sshPrivateKeyPath.isEmpty {
-                            LabeledContent("私钥口令") {
-                                RevealablePasswordField(placeholder: "无口令或已加入 SSH Agent 可留空", text: $sshPassphrase)
+                            TextField("SSH 用户名", text: $sshUsername)
+                            LabeledContent("SSH 密码") {
+                                RevealablePasswordField(placeholder: "可选（使用私钥或 SSH Agent 时留空）", text: $sshPassword)
                             }
+                            HStack {
+                                TextField("私钥文件路径", text: $sshPrivateKeyPath, prompt: Text("例如：~/.ssh/id_ed25519"))
+                                Button("选择…") {
+                                    pickPrivateKeyFile()
+                                }
+                            }
+                            if !sshPrivateKeyPath.isEmpty {
+                                LabeledContent("私钥口令") {
+                                    RevealablePasswordField(placeholder: "无口令或已加入 SSH Agent 可留空", text: $sshPassphrase)
+                                }
+                            }
+                            TextField("ProxyJump 多跳链", text: $sshProxyJump, prompt: Text("可选，例如：ops@jump1:22,jump2"))
+                            Text("提示：支持 ~/.ssh/config 自动解析多跳 ProxyJump、SSH Agent 免密与 PAM keyboard-interactive。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        TextField("ProxyJump 多跳链", text: $sshProxyJump, prompt: Text("可选，例如：ops@jump1:22,jump2"))
-                        Text("提示：支持 ~/.ssh/config 自动解析多跳 ProxyJump、SSH Agent 免密与 PAM keyboard-interactive。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                     }
 
                     Section("HTTP 隧道") {
@@ -430,6 +471,13 @@ struct ConnectionEditorSheet: View {
                                     RevealablePasswordField(placeholder: "可选（存入钥匙串）", text: $httpTunnelToken)
                                 }
                             }
+                        }
+                    }
+                } else if activeTab == .advanced {
+                    if engine == .redis {
+                        Section("Redis 显示偏好") {
+                            TextField("Key 树分隔符", text: $redisKeySeparator, prompt: Text(":"))
+                            TextField("库别名（如 0=缓存,1=会话）", text: $redisDBAliasesText, prompt: Text("0=Cache,1=Session"))
                         }
                     }
 
@@ -518,7 +566,7 @@ struct ConnectionEditorSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 560, height: (sshEnabled || httpTunnelEnabled || useTLS) ? 700 : 600)
+        .frame(width: 580, height: 560)
         .onAppear {
             sshConfigHosts = SSHConfigParser.loadDefaultHosts()
             if let existing = appState.editingProfile {

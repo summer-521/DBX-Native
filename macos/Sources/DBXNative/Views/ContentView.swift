@@ -3,9 +3,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
+    @Environment(\.openSettings) private var openSettings
     @Bindable var appState: AppState
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var showExportPopover: Bool = false
     @State private var editorController = SQLEditorController()
     @State private var resultDisplayBridge = ResultDisplayBridge()
     @State private var isSQLiteFileDropTargeted: Bool = false
@@ -33,6 +33,79 @@ struct ContentView: View {
     }
 
     var body: some View {
+        mainSplitWithToolbar
+            .sheet(isPresented: $appState.showConnectionSheet) {
+                ConnectionEditorSheet(appState: appState)
+            }
+            .sheet(isPresented: $appState.showInsertRowSheet) {
+                InsertRowSheet(appState: appState)
+            }
+            .sheet(item: $appState.createDatabaseTarget) { conn in
+                CreateDatabaseSheet(appState: appState, connection: conn)
+            }
+            .sheet(item: $appState.editDatabaseTarget) { target in
+                EditDatabaseSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.visibleDatabasesTarget) { conn in
+                VisibleDatabasesSheet(appState: appState, connection: conn)
+            }
+            .sheet(item: $appState.importTarget) { target in
+                ImportDataSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.runSQLFileTarget) { target in
+                RunSQLFileSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.databaseDocTarget) { target in
+                DatabaseDocExportSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.erDiagramTarget) { target in
+                ERDiagramSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.databaseBackupTarget) { target in
+                DatabaseBackupSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.dataTransferTarget) { target in
+                DataTransferSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.mockDataTarget) { target in
+                MockDataGeneratorSheet(appState: appState, target: target)
+            }
+            .sheet(item: $appState.pendingSQLParameterRequest) { req in
+                SQLParameterPromptSheet(
+                    request: req,
+                    initialValues: appState.lastSQLParameterValues
+                ) { entries, substitutedSQL in
+                    for entry in entries {
+                        appState.lastSQLParameterValues[entry.name] = entry.value
+                    }
+                    Task {
+                        await appState.runCurrentSQL(
+                            overrideSQL: substitutedSQL,
+                            bypassParameterPrompt: true,
+                            targetTabID: req.targetTabID
+                        )
+                    }
+                }
+            }
+            .sheet(isPresented: $appState.showQuickSwitcher) {
+                QuickSwitcherSheet(appState: appState) {
+                    if let active = appState.activeProfile {
+                        DispatchQueue.main.async {
+                            appState.processMonitorConnection = active
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $appState.showShortcutCheatSheet) {
+                ShortcutCheatSheetView()
+            }
+            .sheet(item: $appState.processMonitorConnection) { conn in
+                ProcessMonitorSheet(appState: appState, connection: conn)
+            }
+            .modifier(ContentViewAlertsModifier(appState: appState))
+    }
+
+    private var mainSplitWithToolbar: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarPanelView(appState: appState)
                 .navigationSplitViewColumnWidth(min: 230, ideal: 270, max: 360)
@@ -69,6 +142,16 @@ struct ContentView: View {
                 .allowsHitTesting(false)
             }
         }
+        .overlay(alignment: .bottom) {
+            if let toast = appState.activeToast {
+                GlobalToastBanner(toast: toast) {
+                    appState.dismissToast()
+                }
+                .padding(.bottom, 42)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.activeToast?.id)
         .onDrop(of: [.fileURL], isTargeted: $isSQLiteFileDropTargeted) { providers in
             handleDroppedSQLiteFiles(providers)
         }
@@ -84,84 +167,13 @@ struct ContentView: View {
 
             ToolbarItemGroup(placement: .primaryAction) {
                 if appState.activeProfile?.engine.isSQL == true {
-                    SQLRunToolbarButton(appState: appState, editorController: editorController)
-
                     Button {
-                        showExportPopover.toggle()
+                        showNativeExportMenu()
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
                     }
                     .disabled(appState.queryResult == nil)
                     .help("导出当前查询结果")
-                    .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button {
-                                showExportPopover = false
-                                appState.exportOptionsTriggerToken += 1
-                            } label: {
-                                Label("高级导出选项…", systemImage: "slider.horizontal.3")
-                                    .fontWeight(.medium)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Divider()
-                                .padding(.vertical, 2)
-
-                            Button {
-                                showExportPopover = false
-                                appState.exportCurrentResult(format: .csv)
-                            } label: {
-                                Label("快捷导出 CSV…", systemImage: "tablecells")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                showExportPopover = false
-                                appState.exportCurrentResult(format: .xlsx)
-                            } label: {
-                                Label("快捷导出 Excel (.xlsx)…", systemImage: "tablecells.badge.ellipsis")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                showExportPopover = false
-                                appState.exportCurrentResult(format: .json)
-                            } label: {
-                                Label("快捷导出 JSON…", systemImage: "curlybraces")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                showExportPopover = false
-                                appState.exportCurrentResult(format: .sqlInsert)
-                            } label: {
-                                Label("快捷导出 SQL INSERT…", systemImage: "doc.plaintext")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(8)
-                        .frame(width: 220)
-                    }
                 }
 
                 Button {
@@ -178,6 +190,7 @@ struct ContentView: View {
                     }
                 }
                 .help("后台任务中心（查看进度、取消任务与日志回看）")
+                .accessibilityLabel("后台任务中心")
                 .popover(isPresented: $appState.showBackgroundTasksPopover, arrowEdge: .bottom) {
                     BackgroundTaskCenterPopover(appState: appState)
                 }
@@ -205,181 +218,6 @@ struct ContentView: View {
                 }
                 .help("显示或隐藏右侧表结构与行详情")
             }
-        }
-        .sheet(isPresented: $appState.showConnectionSheet) {
-            ConnectionEditorSheet(appState: appState)
-        }
-        .sheet(isPresented: $appState.showInsertRowSheet) {
-            InsertRowSheet(appState: appState)
-        }
-        .sheet(item: $appState.createDatabaseTarget) { conn in
-            CreateDatabaseSheet(appState: appState, connection: conn)
-        }
-        .sheet(item: $appState.editDatabaseTarget) { target in
-            EditDatabaseSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.visibleDatabasesTarget) { conn in
-            VisibleDatabasesSheet(appState: appState, connection: conn)
-        }
-        .sheet(item: $appState.importTarget) { target in
-            ImportDataSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.runSQLFileTarget) { target in
-            RunSQLFileSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.databaseDocTarget) { target in
-            DatabaseDocExportSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.erDiagramTarget) { target in
-            ERDiagramSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.databaseBackupTarget) { target in
-            DatabaseBackupSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.dataTransferTarget) { target in
-            DataTransferSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.mockDataTarget) { target in
-            MockDataGeneratorSheet(appState: appState, target: target)
-        }
-        .sheet(item: $appState.pendingSQLParameterRequest) { req in
-            SQLParameterPromptSheet(
-                request: req,
-                initialValues: appState.lastSQLParameterValues
-            ) { entries, substitutedSQL in
-                for entry in entries {
-                    appState.lastSQLParameterValues[entry.name] = entry.value
-                }
-                Task {
-                    await appState.runCurrentSQL(
-                        overrideSQL: substitutedSQL,
-                        bypassParameterPrompt: true,
-                        targetTabID: req.targetTabID
-                    )
-                }
-            }
-        }
-        .sheet(isPresented: $appState.showQuickSwitcher) {
-            QuickSwitcherSheet(appState: appState) {
-                if let active = appState.activeProfile {
-                    DispatchQueue.main.async {
-                        appState.processMonitorConnection = active
-                    }
-                }
-            }
-        }
-        .sheet(item: $appState.processMonitorConnection) { conn in
-            ProcessMonitorSheet(appState: appState, connection: conn)
-        }
-        .alert(
-            "高危 SQL 操作确认",
-            isPresented: Binding(
-                get: { appState.pendingDangerousSQL != nil },
-                set: { if !$0 { appState.cancelDangerousSQL() } }
-            ),
-            presenting: appState.currentDangerousSQLSnapshot
-        ) { snapshot in
-            Button("取消", role: .cancel) {
-                appState.cancelDangerousSQL()
-            }
-            if snapshot.supportsDMLDryRun {
-                Button("预览变更 (Dry-Run)") {
-                    let sqlToPreview = snapshot.sql
-                    appState.cancelDangerousSQL()
-                    Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview) }
-                }
-            }
-            Button("确认执行", role: .destructive) {
-                Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
-            }
-        } message: { snapshot in
-            Text(snapshot.reason)
-        }
-        .alert(
-            appState.pendingSSHHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
-            isPresented: Binding(
-                get: { appState.pendingSSHHostKeyPrompt != nil },
-                set: { if !$0 { appState.cancelPendingSSHHostKey() } }
-            ),
-            presenting: appState.currentSSHHostKeyAlertPayload
-        ) { payload in
-            Button("取消", role: .cancel) {
-                appState.cancelPendingSSHHostKey()
-            }
-            Button(
-                payload.prompt.isChanged ? "更新指纹并继续" : "信任并继续",
-                role: payload.prompt.isChanged ? .destructive : nil
-            ) {
-                Task { await appState.confirmPendingSSHHostKey(payload: payload) }
-            }
-        } message: { payload in
-            if let prev = payload.prompt.previousFingerprint {
-                Text("警告：服务器 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(payload.prompt.fingerprint)")
-            } else {
-                Text("首次连接 SSH 主机 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）。\nSHA-256 指纹：\(payload.prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
-            }
-        }
-        .alert(
-            "存在未保存的表格修改",
-            isPresented: Binding(
-                get: { appState.pendingGridDiscardPrompt != nil },
-                set: { if !$0 { appState.pendingGridDiscardPrompt = nil } }
-            ),
-            presenting: appState.pendingGridDiscardPrompt
-        ) { prompt in
-            Button("取消", role: .cancel) {
-                appState.pendingGridDiscardPrompt = nil
-            }
-            Button("放弃修改并\(prompt.actionName)", role: .destructive) {
-                let action = prompt.onDiscard
-                appState.pendingGridDiscardPrompt = nil
-                Task { await action() }
-            }
-        } message: { prompt in
-            Text(prompt.message)
-        }
-        .alert(
-            appState.pendingTransactionPrompt?.title ?? "存在未提交的手动事务",
-            isPresented: Binding(
-                get: { appState.pendingTransactionPrompt != nil },
-                set: { if !$0 { appState.pendingTransactionPrompt = nil } }
-            ),
-            presenting: appState.pendingTransactionPrompt
-        ) { prompt in
-            Button("提交事务并\(prompt.actionName)") {
-                let action = prompt.onCommitAndProceed
-                appState.pendingTransactionPrompt = nil
-                Task { await action() }
-            }
-            Button("回滚事务并\(prompt.actionName)", role: .destructive) {
-                let action = prompt.onRollbackAndProceed
-                appState.pendingTransactionPrompt = nil
-                Task { await action() }
-            }
-            Button("取消", role: .cancel) {
-                appState.pendingTransactionPrompt = nil
-            }
-        } message: { prompt in
-            Text(prompt.message)
-        }
-        .alert(
-            appState.pendingRowDeletePrompt?.title ?? "确认删除数据行？",
-            isPresented: Binding(
-                get: { appState.pendingRowDeletePrompt != nil },
-                set: { if !$0 { appState.pendingRowDeletePrompt = nil } }
-            ),
-            presenting: appState.pendingRowDeletePrompt
-        ) { prompt in
-            Button("取消", role: .cancel) {
-                appState.pendingRowDeletePrompt = nil
-            }
-            Button("确认删除", role: .destructive) {
-                let action = prompt.onConfirm
-                appState.pendingRowDeletePrompt = nil
-                Task { await action() }
-            }
-        } message: { prompt in
-            Text(prompt.message)
         }
     }
 
@@ -447,44 +285,91 @@ struct ContentView: View {
                 .font(.largeTitle.weight(.semibold))
             Text("原生 macOS 数据库客户端，支持 MySQL、MariaDB、PostgreSQL、SQLite 与 Redis")
                 .foregroundStyle(.secondary)
-            Text("可将 .db / .sqlite / .sqlite3 文件直接拖入窗口快速打开")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            if #available(macOS 26, *) {
-                GlassEffectContainer(spacing: 12) {
-                    HStack(spacing: 12) {
-                        Button {
-                            appState.beginCreateConnection()
-                        } label: {
-                            Label("新建连接", systemImage: "plus")
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                    }
+
+            HStack(spacing: 10) {
+                Button {
+                    appState.beginCreateConnection()
+                } label: {
+                    Label("新建连接", systemImage: "plus")
                 }
-                .padding(.top, 4)
-            } else {
-                HStack(spacing: 12) {
-                    Button {
-                        appState.beginCreateConnection()
-                    } label: {
-                        Label("新建连接", systemImage: "plus")
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(.regularMaterial, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button {
+                    appState.selectedSettingsTab = .backup
+                    openSettings()
+                } label: {
+                    Label("导入 Navicat / TablePlus / DBeaver…", systemImage: "square.and.arrow.down")
                 }
-                .padding(.top, 4)
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+
+                Button {
+                    openLocalSQLitePanel()
+                } label: {
+                    Label("打开 SQLite 文件…", systemImage: "internaldrive")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
             }
+            .padding(.top, 4)
+
+            HStack(spacing: 14) {
+                Label("支持拖入 .db / .sqlite / .sqlite3 文件", systemImage: "arrow.down.doc")
+                Text("·")
+                Label("快速跳转 ⌘K", systemImage: "command")
+                Text("·")
+                Label("快捷键速查 ⌘/", systemImage: "keyboard")
+            }
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func showNativeExportMenu() {
+        let menu = NSMenu(title: "导出")
+        let addItem = { (title: String, symbol: String, action: @escaping @MainActor () -> Void) in
+            let item = BlockMenuItem(title: title, actionBlock: action)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            menu.addItem(item)
+        }
+        addItem("高级导出选项…", "slider.horizontal.3") { [appState] in
+            appState.exportOptionsTriggerToken += 1
+        }
+        menu.addItem(.separator())
+        addItem("快捷导出 CSV…", "tablecells") { [appState] in
+            appState.exportCurrentResult(format: .csv)
+        }
+        addItem("快捷导出 Excel (.xlsx)…", "tablecells.badge.ellipsis") { [appState] in
+            appState.exportCurrentResult(format: .xlsx)
+        }
+        addItem("快捷导出 JSON…", "curlybraces") { [appState] in
+            appState.exportCurrentResult(format: .json)
+        }
+        addItem("快捷导出 SQL INSERT…", "doc.plaintext") { [appState] in
+            appState.exportCurrentResult(format: .sqlInsert)
+        }
+        if let window = NSApp.keyWindow, let contentView = window.contentView {
+            let screenPt = NSEvent.mouseLocation
+            let windowPt = window.convertPoint(fromScreen: screenPt)
+            let viewPt = contentView.convert(windowPt, from: nil)
+            menu.popUp(positioning: nil, at: NSPoint(x: viewPt.x - 8, y: viewPt.y - 12), in: contentView)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+
+    private func openLocalSQLitePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "打开 SQLite"
+        panel.allowedContentTypes = Self.sqliteFileExtensions.compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await appState.openSQLiteFile(url: url) }
     }
 
     private func handleDroppedSQLiteFiles(_ providers: [NSItemProvider]) -> Bool {
@@ -516,20 +401,324 @@ struct ContentView: View {
     }
 }
 
-private struct SQLRunToolbarButton: View {
-    let appState: AppState
-    let editorController: SQLEditorController
+@MainActor
+private final class BlockMenuItem: NSMenuItem {
+    private let actionBlock: @MainActor () -> Void
+
+    init(title: String, actionBlock: @escaping @MainActor () -> Void) {
+        self.actionBlock = actionBlock
+        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+        self.target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() {
+        actionBlock()
+    }
+}
+
+private struct GlobalToastBanner: View {
+    let toast: ToastItem
+    let onDismiss: () -> Void
+    @State private var isHoveringUndo = false
+    @State private var isHoveringClose = false
 
     var body: some View {
-        let isSelectionRun = appState.activeTab?.tableName == nil && editorController.hasSelection
-        Button {
-            let override = isSelectionRun ? editorController.selectedText : nil
-            Task { await appState.runCurrentSQL(overrideSQL: override) }
-        } label: {
-            Label(isSelectionRun ? "执行选中" : "执行", systemImage: "play.fill")
+        HStack(spacing: 10) {
+            Image(systemName: toast.systemImage)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(toast.isWarning ? Color.orange : Color.accentColor)
+
+            Text(toast.message)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if let undoTitle = toast.undoTitle, let onUndo = toast.onUndo {
+                Button {
+                    onDismiss()
+                    onUndo()
+                } label: {
+                    Text(undoTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            isHoveringUndo ? Color.accentColor.opacity(0.14) : Color.accentColor.opacity(0.08),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringUndo = $0 }
+            }
+
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(isHoveringClose ? .primary : .secondary)
+                    .frame(width: 18, height: 18)
+                    .background(isHoveringClose ? Color.primary.opacity(0.08) : Color.clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringClose = $0 }
+            .accessibilityLabel("关闭提示")
         }
-        .keyboardShortcut(.return, modifiers: .command)
-        .disabled(appState.isQueryRunning || appState.activeTab == nil || appState.activeTab?.tableName != nil)
-        .help(isSelectionRun ? "执行当前选中的 SQL (⌘↩)" : "执行当前 SQL (⌘↩)")
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 7)
+        .background {
+            if #available(macOS 26, *) {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .glassEffect(.regular, in: .capsule)
+            } else {
+                Capsule()
+                    .fill(.thickMaterial)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                toast.isWarning ? Color.orange.opacity(0.35) : Color.primary.opacity(0.08),
+                                lineWidth: 0.5
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            }
+        }
+    }
+}
+
+private struct ShortcutCheatSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private struct ShortcutRow: Identifiable {
+        let id = UUID()
+        let keys: String
+        let title: String
+    }
+
+    private struct ShortcutGroup: Identifiable {
+        let id = UUID()
+        let title: String
+        let icon: String
+        let items: [ShortcutRow]
+    }
+
+    private let groups: [ShortcutGroup] = [
+        ShortcutGroup(title: "导航与窗口", icon: "macwindow", items: [
+            ShortcutRow(keys: "⌘K", title: "全局快速跳转（表、库、查询与命令）"),
+            ShortcutRow(keys: "⌘0", title: "聚焦侧边栏搜索框（↓ 进入树导航）"),
+            ShortcutRow(keys: "⌥⌘I", title: "显示 / 隐藏右侧检查器"),
+            ShortcutRow(keys: "⌘/", title: "打开 / 关闭快捷键速查表"),
+            ShortcutRow(keys: "⌘,", title: "打开偏好设置"),
+        ]),
+        ShortcutGroup(title: "连接与标签页", icon: "square.stack", items: [
+            ShortcutRow(keys: "⌘N", title: "新建数据库连接"),
+            ShortcutRow(keys: "⌘T", title: "新建 SQL 查询标签页"),
+            ShortcutRow(keys: "⌘W", title: "关闭当前标签页"),
+            ShortcutRow(keys: "⇧⌘T", title: "重新打开刚关闭的标签页"),
+            ShortcutRow(keys: "⇧⌘[ / ⇧⌘]", title: "切换到上一个 / 下一个标签页"),
+            ShortcutRow(keys: "⌘1 – ⌘9", title: "直达第 1 至第 9 个标签页"),
+        ]),
+        ShortcutGroup(title: "SQL 编辑与执行", icon: "terminal", items: [
+            ShortcutRow(keys: "⌘↩", title: "执行选中 SQL（无选中时执行全部）"),
+            ShortcutRow(keys: "⌥⌘↩", title: "执行当前光标所在语句"),
+            ShortcutRow(keys: "⇧⌘↩", title: "执行编辑器中的全部 SQL"),
+            ShortcutRow(keys: "⌘.", title: "中止当前正在执行的查询"),
+            ShortcutRow(keys: "⌘E", title: "查看 EXPLAIN 执行计划"),
+            ShortcutRow(keys: "⇧⌥F", title: "格式化选中或全部 SQL"),
+            ShortcutRow(keys: "⌘L", title: "跳转到指定行与列"),
+            ShortcutRow(keys: "⌘F / ⌥⌘F", title: "在编辑器中查找 / 查找并替换"),
+        ]),
+        ShortcutGroup(title: "数据结果与编辑", icon: "tablecells", items: [
+            ShortcutRow(keys: "⇧⌘F", title: "在查询结果集中搜索 / 过滤"),
+            ShortcutRow(keys: "⌘S", title: "提交表格修改 / 保存表设计 / 保存 SQL"),
+            ShortcutRow(keys: "⌘Z / ⇧⌘Z", title: "撤销 / 重做表格单元格编辑"),
+            ShortcutRow(keys: "⌘R", title: "刷新当前表数据或侧边栏目录"),
+            ShortcutRow(keys: "⌘ + 点击", title: "外键单元格跳转到关联目标表"),
+        ]),
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("快捷键速查表", systemImage: "keyboard")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button("完成") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], alignment: .leading, spacing: 16) {
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(group.title, systemImage: group.icon)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            VStack(spacing: 6) {
+                                ForEach(group.items) { item in
+                                    HStack(spacing: 8) {
+                                        Text(item.title)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 6)
+                                        Text(item.keys)
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(.quaternary.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.6)
+                            )
+                        }
+                    }
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 720, height: 500)
+    }
+}
+
+private struct ContentViewAlertsModifier: ViewModifier {
+    @Bindable var appState: AppState
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "高危 SQL 操作确认",
+                isPresented: Binding(
+                    get: { appState.pendingDangerousSQL != nil },
+                    set: { if !$0 { appState.cancelDangerousSQL() } }
+                ),
+                presenting: appState.currentDangerousSQLSnapshot
+            ) { snapshot in
+                Button("取消", role: .cancel) {
+                    appState.cancelDangerousSQL()
+                }
+                if snapshot.supportsDMLDryRun {
+                    Button("预览变更 (Dry-Run)") {
+                        let sqlToPreview = snapshot.sql
+                        appState.cancelDangerousSQL()
+                        Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview) }
+                    }
+                }
+                Button("确认执行", role: .destructive) {
+                    Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
+                }
+            } message: { snapshot in
+                Text(snapshot.reason)
+            }
+            .alert(
+                appState.pendingSSHHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",
+                isPresented: Binding(
+                    get: { appState.pendingSSHHostKeyPrompt != nil },
+                    set: { if !$0 { appState.cancelPendingSSHHostKey() } }
+                ),
+                presenting: appState.currentSSHHostKeyAlertPayload
+            ) { payload in
+                Button("取消", role: .cancel) {
+                    appState.cancelPendingSSHHostKey()
+                }
+                Button(
+                    payload.prompt.isChanged ? "更新指纹并继续" : "信任并继续",
+                    role: payload.prompt.isChanged ? .destructive : nil
+                ) {
+                    Task { await appState.confirmPendingSSHHostKey(payload: payload) }
+                }
+            } message: { payload in
+                if let prev = payload.prompt.previousFingerprint {
+                    Text("警告：服务器 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）的主机指纹已发生变化，可能存在中间人攻击。\n原指纹：\(prev)\n新指纹：\(payload.prompt.fingerprint)")
+                } else {
+                    Text("首次连接 SSH 主机 \(payload.prompt.host):\(payload.prompt.port)（\(payload.prompt.algorithm)）。\nSHA-256 指纹：\(payload.prompt.fingerprint)\n确认信任并保存该指纹后继续连接吗？")
+                }
+            }
+            .alert(
+                "存在未保存的表格修改",
+                isPresented: Binding(
+                    get: { appState.pendingGridDiscardPrompt != nil },
+                    set: { if !$0 { appState.pendingGridDiscardPrompt = nil } }
+                ),
+                presenting: appState.pendingGridDiscardPrompt
+            ) { prompt in
+                Button("取消", role: .cancel) {
+                    appState.pendingGridDiscardPrompt = nil
+                }
+                Button("放弃修改并\(prompt.actionName)", role: .destructive) {
+                    let action = prompt.onDiscard
+                    appState.pendingGridDiscardPrompt = nil
+                    Task { await action() }
+                }
+            } message: { prompt in
+                Text(prompt.message)
+            }
+            .alert(
+                appState.pendingTransactionPrompt?.title ?? "存在未提交的手动事务",
+                isPresented: Binding(
+                    get: { appState.pendingTransactionPrompt != nil },
+                    set: { if !$0 { appState.pendingTransactionPrompt = nil } }
+                ),
+                presenting: appState.pendingTransactionPrompt
+            ) { prompt in
+                Button("提交事务并\(prompt.actionName)") {
+                    let action = prompt.onCommitAndProceed
+                    appState.pendingTransactionPrompt = nil
+                    Task { await action() }
+                }
+                Button("回滚事务并\(prompt.actionName)", role: .destructive) {
+                    let action = prompt.onRollbackAndProceed
+                    appState.pendingTransactionPrompt = nil
+                    Task { await action() }
+                }
+                Button("取消", role: .cancel) {
+                    appState.pendingTransactionPrompt = nil
+                }
+            } message: { prompt in
+                Text(prompt.message)
+            }
+            .alert(
+                appState.pendingRowDeletePrompt?.title ?? "确认删除数据行？",
+                isPresented: Binding(
+                    get: { appState.pendingRowDeletePrompt != nil },
+                    set: { if !$0 { appState.pendingRowDeletePrompt = nil } }
+                ),
+                presenting: appState.pendingRowDeletePrompt
+            ) { prompt in
+                Button("取消", role: .cancel) {
+                    appState.pendingRowDeletePrompt = nil
+                }
+                Button("确认删除", role: .destructive) {
+                    let action = prompt.onConfirm
+                    appState.pendingRowDeletePrompt = nil
+                    Task { await action() }
+                }
+            } message: { prompt in
+                Text(prompt.message)
+            }
     }
 }

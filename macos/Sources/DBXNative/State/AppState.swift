@@ -34,6 +34,23 @@ struct PendingRowDeletePrompt {
     let onConfirm: @MainActor () async -> Void
 }
 
+enum AppSettingsTab: String, Hashable {
+    case general
+    case snippets
+    case sshKnownHosts
+    case backup
+    case about
+}
+
+struct ToastItem: Identifiable {
+    let id = UUID()
+    let message: String
+    let systemImage: String
+    let isWarning: Bool
+    let undoTitle: String?
+    let onUndo: (@MainActor () -> Void)?
+}
+
 struct RunningTabQuery {
     let runID: UUID
     let queryID: String
@@ -108,12 +125,14 @@ final class AppState {
 
     // 多标签页 SQL 工作区 & 表设计器标签页
     var sqlTabs: [SQLWorkspaceTab] = []
+    var recentlyClosedTabs: [SQLWorkspaceTab] = []
     var activeTabID: UUID?
     var activeEditorSelectedSQL: String = ""
     var findBarTriggerToken: Int = 0
     var findBarShowReplace: Bool = false
     var resultFindTriggerToken: Int = 0
     var exportOptionsTriggerToken: Int = 0
+    var sidebarSearchFocusTriggerToken: Int = 0
     var designerTabs: [TableDesignerDraft] = []
     var activeDesignerID: UUID?
     var importTarget: ImportTarget?
@@ -173,8 +192,69 @@ final class AppState {
     var pendingGridDiscardPrompt: PendingGridDiscardPrompt?
     var pendingTransactionPrompt: PendingTransactionPrompt?
     var pendingRowDeletePrompt: PendingRowDeletePrompt?
-    var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建"
+    var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建" {
+        didSet {
+            guard statusMessage != oldValue else { return }
+            maybeAutoToast(for: statusMessage)
+        }
+    }
     var errorMessage: String?
+
+    var activeToast: ToastItem?
+    @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
+    var selectedSettingsTab: AppSettingsTab = .general
+    var showShortcutCheatSheet: Bool = false
+
+    func showToast(
+        _ message: String,
+        systemImage: String = "checkmark.circle.fill",
+        isWarning: Bool = false,
+        duration: Double = 2.4,
+        undoTitle: String? = nil,
+        onUndo: (@MainActor () -> Void)? = nil
+    ) {
+        toastDismissTask?.cancel()
+        let item = ToastItem(
+            message: message,
+            systemImage: systemImage,
+            isWarning: isWarning,
+            undoTitle: undoTitle,
+            onUndo: onUndo
+        )
+        activeToast = item
+        let itemID = item.id
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.8, duration) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if activeToast?.id == itemID {
+                activeToast = nil
+            }
+        }
+    }
+
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        activeToast = nil
+    }
+
+    private func maybeAutoToast(for message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let warningPrefixes = ["已拦截", "连接失败", "保存失败", "写入失败", "加载失败"]
+        if warningPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            showToast(trimmed, systemImage: "exclamationmark.triangle.fill", isWarning: true, duration: 3.0)
+            return
+        }
+        let infoPrefixes = [
+            "已复制", "已克隆", "已导入", "已导出", "已保存查询", "已更新保存",
+            "已收藏", "已取消收藏", "已新建分组", "分组已重命名", "已删除分组",
+            "已将", "已添加代码片段", "已更新代码片段", "已保存连接", "已恢复",
+        ]
+        if infoPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            let icon = trimmed.hasPrefix("已复制") ? "doc.on.doc.fill" : "checkmark.circle.fill"
+            showToast(trimmed, systemImage: icon, isWarning: false, duration: 2.2)
+        }
+    }
 
     var showInspector: Bool = false
     var showQuickSwitcher: Bool = false

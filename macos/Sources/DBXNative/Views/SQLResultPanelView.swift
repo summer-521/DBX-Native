@@ -749,6 +749,7 @@ struct SQLResultPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("复制错误信息")
+                    .accessibilityLabel("复制错误信息")
                     Button {
                         appState.errorMessage = nil
                     } label: {
@@ -758,6 +759,7 @@ struct SQLResultPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("关闭错误提示")
+                    .accessibilityLabel("关闭错误提示")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -797,6 +799,7 @@ struct SQLResultPanelView: View {
                         .buttonStyle(.plain)
                         .disabled(tab.gridUndoStack.isEmpty)
                         .help("撤销表格编辑 (⌘Z)")
+                        .accessibilityLabel("撤销表格编辑")
 
                         Button {
                             appState.redoGridEdit(tabID: tab.id)
@@ -807,6 +810,7 @@ struct SQLResultPanelView: View {
                         .buttonStyle(.plain)
                         .disabled(tab.gridRedoStack.isEmpty)
                         .help("重做表格编辑 (⇧⌘Z)")
+                        .accessibilityLabel("重做表格编辑")
                     }
                     .foregroundStyle(.secondary)
 
@@ -862,26 +866,6 @@ struct SQLResultPanelView: View {
                             .frame(height: 14)
                     }
                     tablePaginationBar(tab: tab)
-                }
-
-                if showExecuteButton {
-                    if tabHasPending {
-                        Divider()
-                            .frame(height: 14)
-                    }
-
-                    Button {
-                        let override = editorController.hasSelection ? editorController.selectedText : nil
-                        Task { await appState.runCurrentSQL(overrideSQL: override, targetTabID: tab.id) }
-                    } label: {
-                        Label(
-                            editorController.hasSelection ? "执行选中 (⌘↩)" : "执行 (⌘↩)",
-                            systemImage: "play.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(appState.runningQueriesByTab[tab.id] != nil)
                 }
             }
             .padding(.horizontal, 12)
