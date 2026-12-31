@@ -448,9 +448,13 @@ struct TableDesignerDraft: Identifiable {
                     rebuildStmts.append("DROP TABLE \(origTarget);")
                     rebuildStmts.append("ALTER TABLE \(tempTarget) RENAME TO \(q(tblName));")
                     for idx in indexes {
-                        let iName = idx.name.trimmingCharacters(in: .whitespaces)
-                        let cols = idx.columnsText.split(separator: ",").map { q($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty }
-                        guard !iName.isEmpty, !cols.isEmpty else { continue }
+                        let rawName = idx.name.trimmingCharacters(in: .whitespaces)
+                        let rawCols = idx.columnsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                        let cols = rawCols.map { q($0) }
+                        guard !rawName.isEmpty, !cols.isEmpty else { continue }
+                        let iName = rawName.lowercased().hasPrefix("sqlite_autoindex_")
+                            ? "uniq_\(tblName)_\(rawCols.joined(separator: "_"))"
+                            : rawName
                         let uniq = idx.indexKind == "UNIQUE" ? "UNIQUE " : ""
                         rebuildStmts.append("CREATE \(uniq)INDEX \(q(iName)) ON \(q(tblName)) (\(cols.joined(separator: ", ")));")
                     }

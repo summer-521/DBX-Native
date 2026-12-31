@@ -783,12 +783,77 @@ extension AppState {
         defer { endBusy(busyToken) }
 
         do {
-            _ = try await backend.executeSQLTransaction(
-                connectionId: draft.connectionID,
-                statements: statements,
-                database: draft.database,
-                schema: draft.schema
-            )
+            if draft.engine == .sqlite {
+                var toggleForeignKeys = false
+                let txStatements = statements.filter { raw in
+                    let normalized = raw
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ";"))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .uppercased()
+                    if normalized == "PRAGMA FOREIGN_KEYS = OFF" || normalized == "PRAGMA FOREIGN_KEYS=OFF" {
+                        toggleForeignKeys = true
+                        return false
+                    }
+                    if normalized == "PRAGMA FOREIGN_KEYS = ON" || normalized == "PRAGMA FOREIGN_KEYS=ON" {
+                        return false
+                    }
+                    if normalized == "BEGIN" || normalized == "BEGIN TRANSACTION" || normalized == "COMMIT" || normalized == "COMMIT TRANSACTION" {
+                        return false
+                    }
+                    return !normalized.isEmpty
+                }
+
+                if toggleForeignKeys {
+                    _ = try await backend.executeSQL(
+                        connectionId: draft.connectionID,
+                        sql: "PRAGMA foreign_keys = OFF;",
+                        database: draft.database,
+                        schema: draft.schema,
+                        queryId: nil,
+                        maxRows: nil
+                    )
+                }
+                do {
+                    if !txStatements.isEmpty {
+                        _ = try await backend.executeSQLTransaction(
+                            connectionId: draft.connectionID,
+                            statements: txStatements,
+                            database: draft.database,
+                            schema: draft.schema
+                        )
+                    }
+                } catch {
+                    if toggleForeignKeys {
+                        _ = try? await backend.executeSQL(
+                            connectionId: draft.connectionID,
+                            sql: "PRAGMA foreign_keys = ON;",
+                            database: draft.database,
+                            schema: draft.schema,
+                            queryId: nil,
+                            maxRows: nil
+                        )
+                    }
+                    throw error
+                }
+                if toggleForeignKeys {
+                    _ = try? await backend.executeSQL(
+                        connectionId: draft.connectionID,
+                        sql: "PRAGMA foreign_keys = ON;",
+                        database: draft.database,
+                        schema: draft.schema,
+                        queryId: nil,
+                        maxRows: nil
+                    )
+                }
+            } else {
+                _ = try await backend.executeSQLTransaction(
+                    connectionId: draft.connectionID,
+                    statements: statements,
+                    database: draft.database,
+                    schema: draft.schema
+                )
+            }
             if let origName = draft.originalTableName {
                 let oldKey = tableCacheKey(connectionID: draft.connectionID, database: draft.database, schema: draft.schema, table: origName)
                 columnsByTable.removeValue(forKey: oldKey)
