@@ -1522,7 +1522,7 @@ struct RedisElementDecoderSheet: View {
         if decoder == .none {
             if let data = request.valueText.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data),
-               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
                let str = String(data: pretty, encoding: .utf8)
             {
                 return str

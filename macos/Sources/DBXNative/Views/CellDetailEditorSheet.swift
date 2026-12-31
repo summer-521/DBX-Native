@@ -736,7 +736,7 @@ struct CellDetailEditorSheet: View {
                 || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
               let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
-              let formatted = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let formatted = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: formatted, encoding: .utf8)
         else { return nil }
         return str
@@ -749,7 +749,7 @@ struct CellDetailEditorSheet: View {
             formatNotice = "不是有效的 JSON 格式"
             return
         }
-        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : []
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.withoutEscapingSlashes]
         if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: opts),
            let str = String(data: encoded, encoding: .utf8) {
             text = str

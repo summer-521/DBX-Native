@@ -2296,7 +2296,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return dict
             }
             let payload: Any = objects.count == 1 ? objects[0] : objects
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
                let str = String(data: data, encoding: .utf8) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(str, forType: .string)

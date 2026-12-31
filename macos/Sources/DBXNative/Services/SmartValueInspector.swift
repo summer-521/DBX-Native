@@ -378,7 +378,7 @@ enum SmartValueInspector {
     }
 
     private static func stringifyJSON(_ obj: Any) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8)
         else { return "" }
         return str

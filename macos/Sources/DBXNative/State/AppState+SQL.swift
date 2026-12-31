@@ -3344,7 +3344,7 @@ extension AppState {
                 }
                 return dict
             }
-            if let data = try? JSONSerialization.data(withJSONObject: objs, options: [.prettyPrinted, .sortedKeys]),
+            if let data = try? JSONSerialization.data(withJSONObject: objs, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
                let str = String(data: data, encoding: .utf8)
             {
                 return str
@@ -3359,7 +3359,7 @@ extension AppState {
                     let val = i < row.count ? row[i] : nil
                     dict[col] = val ?? NSNull()
                 }
-                if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+                if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes]),
                    let str = String(data: data, encoding: .utf8)
                 {
                     lines.append(str)
@@ -3609,7 +3609,7 @@ extension AppState {
                                     dict[col] = NSNull()
                                 }
                             }
-                            let itemData = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+                            let itemData = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes])
                             if let itemStr = String(data: itemData, encoding: .utf8) {
                                 buf.append("  ")
                                 buf.append(itemStr)
@@ -3688,7 +3688,7 @@ extension AppState {
                 }
                 return dict
             }
-            let data = try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             return String(data: data, encoding: .utf8) ?? "[]"
         case .sqlInsert:
             let colList = result.columns.map { staticQuoteIdent($0, isPG: isPG) }.joined(separator: ", ")

@@ -218,7 +218,7 @@ extension AppState {
     func formatRedisValueJSON() {
         guard let data = redisValueText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
-              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: pretty, encoding: .utf8)
         else {
             errorMessage = "当前内容不是合法的 JSON 格式"
@@ -1419,7 +1419,7 @@ extension AppState {
                 }
             }
 
-            let data = try JSONSerialization.data(withJSONObject: exported, options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: exported, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             try data.write(to: url, options: .atomic)
             var warnings: [String] = []
             if truncatedCount > 0 { warnings.append("\(truncatedCount) 个已截断") }

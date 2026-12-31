@@ -205,7 +205,7 @@ enum RedisValueDecoder: String, CaseIterable, Identifiable {
         let sanitized = sanitizeForJSON(object)
         if let b = sanitized as? Bool { return b ? "true" : "false" }
         if JSONSerialization.isValidJSONObject(sanitized) {
-            let data = try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             if let str = String(data: data, encoding: .utf8) {
                 return str
             }

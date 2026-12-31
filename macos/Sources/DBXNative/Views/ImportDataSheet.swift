@@ -1155,7 +1155,7 @@ struct ImportDataSheet: View {
                                     return s
                                 }
                                 if JSONSerialization.isValidJSONObject(v),
-                                   let nestedData = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
+                                   let nestedData = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys, .withoutEscapingSlashes]),
                                    let nestedStr = String(data: nestedData, encoding: .utf8) {
                                     return nestedStr
                                 }
