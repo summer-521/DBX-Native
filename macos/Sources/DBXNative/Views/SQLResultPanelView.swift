@@ -524,6 +524,7 @@ struct SQLResultPanelView: View {
                             tab.columns.map { ($0.name.lowercased(), $0.dataType) },
                             uniquingKeysWith: { first, _ in first }
                         )
+                        let colCommentMap = appState.resolvedColumnComments(for: tab)
                         let fkMap: [String: ForeignKeyJumpTarget] = {
                             var map: [String: ForeignKeyJumpTarget] = [:]
                             for fk in tab.foreignKeys {
@@ -573,6 +574,7 @@ struct SQLResultPanelView: View {
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
                             columnTypeOverrides: colTypeMap,
+                            columnComments: colCommentMap,
                             foreignKeyTargets: fkMap,
                             tableName: tab.tableName,
                             sortColumn: tab.sortColumn,
@@ -653,6 +655,12 @@ struct SQLResultPanelView: View {
                             onSortColumn: { col in
                                 Task { await appState.toggleSort(column: col) }
                             },
+                            onSetSortColumn: { col, asc in
+                                Task { await appState.setSort(column: col, ascending: asc) }
+                            },
+                            onFilterByColumn: tab.tableName != nil ? { col in
+                                appState.openVisualFilterForColumn(col, tabID: tab.id)
+                            } : nil,
                             onInspectCell: { row, col, colName, colType, value in
                                 let mappedRow = row >= displayResult.rows.count ? row : sourceRowIndex(forDisplayRow: row)
                                 let colIsEditable = editableColSet?.contains(colName.lowercased()) ?? true
@@ -677,6 +685,10 @@ struct SQLResultPanelView: View {
                             },
                             onHideColumn: { colName in
                                 appState.toggleColumnVisibility(colName)
+                                refreshFilteredGridCache()
+                            },
+                            onShowAllColumns: {
+                                appState.showAllHiddenColumns()
                                 refreshFilteredGridCache()
                             },
                             onDuplicateRowsAsDraft: { rows in

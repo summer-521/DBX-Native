@@ -3,6 +3,18 @@ import DBXFFI
 import Foundation
 import Observation
 
+struct RedisCommandLogEntry: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let connectionID: String
+    let connectionName: String
+    let dbIndex: UInt32
+    let command: String
+    let outputPreview: String
+    let succeeded: Bool
+    let durationMs: Int
+    let executedAt: Date
+}
+
 struct RedisDBSnapshot {
     var keys: [RedisKeyItem]
     var nextCursor: UInt64
@@ -165,6 +177,7 @@ final class AppState {
     var redisCLIOutput: String = ""
     var redisKeyListRevision: UInt64 = 0
     var redisCLIHistory: [String] = []
+    var redisCommandLogs: [RedisCommandLogEntry] = []
     var showNewRedisKeySheet: Bool = false
     var openedRedisDatabases: [String: [String]] = [:]
     var redisDBSnapshots: [String: RedisDBSnapshot] = [:]
@@ -571,10 +584,107 @@ final class AppState {
         }
     }
 
+    func showAllHiddenColumns() {
+        guard let idx = activeTabIndex else { return }
+        sqlTabs[idx].hiddenColumns.removeAll()
+    }
+
     func resetColumnLayout() {
         guard let idx = activeTabIndex else { return }
         sqlTabs[idx].hiddenColumns.removeAll()
         sqlTabs[idx].pinnedColumns.removeAll()
+    }
+
+    func openVisualFilterForColumn(_ columnName: String, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID), sqlTabs[idx].tableName != nil else { return }
+        sqlTabs[idx].viewMode = .data
+        sqlTabs[idx].showVisualFilterBar = true
+        let alreadyHasEmptyRule = sqlTabs[idx].filterRules.contains {
+            $0.column.caseInsensitiveCompare(columnName) == .orderedSame
+                && $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !alreadyHasEmptyRule {
+            sqlTabs[idx].filterRules.append(
+                TableFilterRule(column: columnName, op: .equals, value: "")
+            )
+        }
+    }
+
+    /// Resolves column comments (lowercased column name -> comment) for both table tabs
+    /// and arbitrary SQL query tabs (by matching tables referenced in FROM/JOIN against cached metadata).
+    func resolvedColumnComments(for tab: SQLWorkspaceTab) -> [String: String] {
+        var map: [String: String] = [:]
+        for col in tab.columns {
+            if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+                let key = col.name.lowercased()
+                if map[key] == nil {
+                    map[key] = comment
+                }
+            }
+        }
+
+        // For custom SQL queries (e.g. JOINs or aliases where tab.columns may be empty),
+        // look up cached column metadata for tables referenced in FROM / JOIN clauses.
+        guard let db = tab.database ?? selectedDatabase, !db.isEmpty else { return map }
+        let referencedTables = Self.extractSQLReferencedTables(from: tab.sqlText)
+        guard !referencedTables.isEmpty else { return map }
+
+        for ref in referencedTables {
+            let schemaCandidate = ref.schema ?? tab.schema ?? selectedSchema
+            let cacheKey = tableCacheKey(
+                connectionID: tab.connectionID,
+                database: db,
+                schema: schemaCandidate,
+                table: ref.table
+            )
+            let cols = columnsByTable[cacheKey] ?? {
+                let suffix = "::\(ref.table)"
+                let prefix = "\(tab.connectionID)::\(db)::"
+                return columnsByTable.first {
+                    $0.key.hasPrefix(prefix) && $0.key.lowercased().hasSuffix(suffix.lowercased())
+                }?.value ?? []
+            }()
+            for col in cols {
+                if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+                    let key = col.name.lowercased()
+                    if map[key] == nil {
+                        map[key] = comment
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private static let sqlFromJoinTableRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:FROM|JOIN)\s+(?:(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)\.)?(`[^`]+`|"[^"]+"|[A-Za-z0-9_]+)"#
+    )
+
+    private static func extractSQLReferencedTables(from sql: String) -> [(schema: String?, table: String)] {
+        guard let regex = sqlFromJoinTableRegex, !sql.isEmpty else { return [] }
+        let ns = sql as NSString
+        let matches = regex.matches(in: sql, range: NSRange(location: 0, length: ns.length))
+        var results: [(schema: String?, table: String)] = []
+        var seen = Set<String>()
+        func unquote(_ raw: String) -> String {
+            if (raw.hasPrefix("`") && raw.hasSuffix("`")) || (raw.hasPrefix("\"") && raw.hasSuffix("\"")) {
+                return String(raw.dropFirst().dropLast())
+            }
+            return raw
+        }
+        for match in matches {
+            let schema: String? = (match.range(at: 1).location != NSNotFound)
+                ? unquote(ns.substring(with: match.range(at: 1)))
+                : nil
+            guard match.range(at: 2).location != NSNotFound else { continue }
+            let table = unquote(ns.substring(with: match.range(at: 2)))
+            let dedupKey = "\(schema?.lowercased() ?? "").\(table.lowercased())"
+            if !table.isEmpty && seen.insert(dedupKey).inserted {
+                results.append((schema: schema, table: table))
+            }
+        }
+        return results
     }
 
     func isReadOnlyConnection(_ connectionID: String) -> Bool {

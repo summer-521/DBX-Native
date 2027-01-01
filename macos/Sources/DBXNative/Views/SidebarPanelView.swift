@@ -1169,8 +1169,7 @@ struct SidebarPanelView: View {
 
                 if isPinnedExpanded {
                     ForEach(pinnedList) { entry in
-                        let isSelected = !appState.showingObjectBrowser
-                            && appState.selectedProfileID == profile.id
+                        let isSelected = appState.selectedProfileID == profile.id
                             && appState.selectedDatabase == db.name
                             && appState.selectedSchema == schema
                             && appState.selectedTable == entry.tableName
@@ -1180,6 +1179,13 @@ struct SidebarPanelView: View {
                             hasChevron: false,
                             isSelected: isSelected,
                             onSingleClick: {
+                                appState.selectedProfileID = profile.id
+                                appState.selectedDatabase = db.name
+                                appState.selectedSchema = schema
+                                appState.selectedTable = entry.tableName
+                                appState.selectedObjectID = "\(entry.kind.rawValue):\(entry.tableName)"
+                            },
+                            onDoubleClick: {
                                 Task {
                                     await appState.selectTable(
                                         connectionID: profile.id,
@@ -1463,6 +1469,7 @@ struct SidebarPanelView: View {
     ) -> some View {
         let isExpanded = appState.expandedCategoryKeys.contains(key)
         let isSelected = appState.showingObjectBrowser
+            && appState.selectedObjectID == nil
             && appState.selectedProfileID == connectionID
             && appState.selectedDatabase == database
             && appState.selectedSchema == schema
@@ -1486,6 +1493,8 @@ struct SidebarPanelView: View {
                 onToggleExpand: toggleExpand,
                 onSingleClick: {
                     if let filter {
+                        appState.selectedObjectID = nil
+                        appState.selectedTable = nil
                         Task {
                             await appState.showObjectBrowser(
                                 connectionID: connectionID,
@@ -1565,11 +1574,10 @@ struct SidebarPanelView: View {
     }
 
     private func objectLeafNode(profile: ConnectionProfile, db: DatabaseNode, schema: String?, item: DatabaseObjectItem, depth: Int) -> some View {
-        let isSelected = !appState.showingObjectBrowser
-            && appState.selectedProfileID == profile.id
+        let isSelected = appState.selectedProfileID == profile.id
             && appState.selectedDatabase == db.name
             && appState.selectedSchema == schema
-            && appState.selectedTable == item.name
+            && (appState.selectedObjectID == item.id || (!appState.showingObjectBrowser && appState.selectedTable == item.name))
         let canPin = item.kind == .table || item.kind == .view
         let isPinned = canPin && appState.isTablePinned(
             connectionID: profile.id,
@@ -1583,6 +1591,13 @@ struct SidebarPanelView: View {
             hasChevron: false,
             isSelected: isSelected,
             onSingleClick: {
+                appState.selectedProfileID = profile.id
+                appState.selectedDatabase = db.name
+                appState.selectedSchema = schema
+                appState.selectedTable = item.name
+                appState.selectedObjectID = item.id
+            },
+            onDoubleClick: {
                 Task {
                     if item.kind == .table || item.kind == .view {
                         await appState.selectTable(

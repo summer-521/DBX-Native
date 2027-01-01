@@ -1325,6 +1325,8 @@ extension AppState {
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
+        let startTime = Date()
+        let connName = profile(for: id)?.name ?? id
 
         do {
             let output = try await backend.executeRedisCommand(
@@ -1332,15 +1334,66 @@ extension AppState {
                 dbIndex: dbIndex,
                 command: cmd
             )
+            let elapsedMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
+            recordRedisCommandLog(
+                connectionID: id,
+                connectionName: connName,
+                dbIndex: dbIndex,
+                command: cmd,
+                output: output,
+                succeeded: true,
+                durationMs: elapsedMs
+            )
             guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             appendRedisCLIEntry("redis> \(cmd)\n\(output)")
             redisCLIInput = ""
             statusMessage = "Redis 命令已执行"
         } catch {
-            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            let elapsedMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
             let errText = formatError(error)
+            recordRedisCommandLog(
+                connectionID: id,
+                connectionName: connName,
+                dbIndex: dbIndex,
+                command: cmd,
+                output: errText,
+                succeeded: false,
+                durationMs: elapsedMs
+            )
+            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
             appendRedisCLIEntry("redis> \(cmd)\n(error) \(errText)")
             errorMessage = errText
+        }
+    }
+
+    private func recordRedisCommandLog(
+        connectionID: String,
+        connectionName: String,
+        dbIndex: UInt32,
+        command: String,
+        output: String,
+        succeeded: Bool,
+        durationMs: Int
+    ) {
+        let trimmedOut = output
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = trimmedOut.count > 160 ? String(trimmedOut.prefix(160)) + "…" : trimmedOut
+        let entry = RedisCommandLogEntry(
+            id: UUID(),
+            connectionID: connectionID,
+            connectionName: connectionName,
+            dbIndex: dbIndex,
+            command: command,
+            outputPreview: preview,
+            succeeded: succeeded,
+            durationMs: durationMs,
+            executedAt: Date()
+        )
+        redisCommandLogs.insert(entry, at: 0)
+        if redisCommandLogs.count > 100 {
+            redisCommandLogs.removeLast(redisCommandLogs.count - 100)
         }
     }
 

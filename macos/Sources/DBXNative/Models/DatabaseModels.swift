@@ -494,6 +494,8 @@ struct ColumnMetadata: Identifiable, Hashable, Sendable {
     let columnDefault: String?
     let comment: String?
     let extra: String?
+    var characterSet: String? = nil
+    var collation: String? = nil
 
     var isAutoIncrement: Bool {
         if let extra {

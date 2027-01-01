@@ -34,41 +34,44 @@ struct DesignerForeignKeyRow: Identifiable, Hashable {
     }
 }
 
-/// 字段类型与长度/小数点/无符号/自增的联动规则（对齐 DBX / Navicat）
+/// 字段类型与长度/小数点/无符号/自增/字符集的联动规则（对齐 DBX / Navicat）
 struct SQLTypeSpec {
     let supportsLength: Bool
     let supportsDecimals: Bool
     let supportsUnsigned: Bool
     let supportsAutoIncrement: Bool
+    let supportsCharset: Bool
     let defaultLength: String
     let defaultDecimals: String
 
     static func spec(for rawType: String) -> SQLTypeSpec {
         switch rawType.lowercased() {
         case "varchar", "character varying":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "255", defaultDecimals: "")
-        case "char":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "36", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: true, defaultLength: "255", defaultDecimals: "")
+        case "char", "character":
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: true, defaultLength: "36", defaultDecimals: "")
         case "decimal", "numeric":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "10", defaultDecimals: "2")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "10", defaultDecimals: "2")
         case "double", "float":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: true, supportsUnsigned: true, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "", defaultDecimals: "")
         case "double precision", "real":
-            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "", defaultDecimals: "")
         case "bigint", "int", "integer", "smallint", "int4", "int8", "int2":
-            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, supportsCharset: false, defaultLength: "", defaultDecimals: "")
         case "tinyint":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, defaultLength: "1", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: true, supportsAutoIncrement: true, supportsCharset: false, defaultLength: "1", defaultDecimals: "")
         case "datetime", "timestamp", "timestamptz", "time", "timetz":
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
-        case "text", "longtext", "mediumtext", "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial", "enum", "set":
-            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "", defaultDecimals: "")
+        case "text", "tinytext", "longtext", "mediumtext", "enum", "set":
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: true, defaultLength: "", defaultDecimals: "")
+        case "json", "jsonb", "date", "boolean", "bool", "blob", "bytea", "uuid", "serial", "bigserial":
+            return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "", defaultDecimals: "")
         default:
             let lower = rawType.lowercased()
             if lower.hasPrefix("enum(") || lower.hasPrefix("set(") {
-                return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+                return SQLTypeSpec(supportsLength: false, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: true, defaultLength: "", defaultDecimals: "")
             }
-            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, defaultLength: "", defaultDecimals: "")
+            return SQLTypeSpec(supportsLength: true, supportsDecimals: false, supportsUnsigned: false, supportsAutoIncrement: false, supportsCharset: false, defaultLength: "", defaultDecimals: "")
         }
     }
 }
@@ -82,6 +85,8 @@ struct DesignerFieldRow: Identifiable, Hashable {
     var originalSQLType: String = ""
     var originalNotNull: Bool = false
     var originalAutoIncrement: Bool = false
+    var originalCharset: String = ""
+    var originalCollation: String = ""
     var name: String
     var baseType: String
     var length: String
@@ -92,6 +97,8 @@ struct DesignerFieldRow: Identifiable, Hashable {
     var unsigned: Bool
     var defaultValue: String
     var comment: String
+    var charset: String = ""
+    var collation: String = ""
     var checkExpression: String = ""
     var generatedExpression: String = ""
     var pgUsingExpression: String = ""
@@ -135,10 +142,14 @@ struct DesignerFieldRow: Identifiable, Hashable {
         if !spec.supportsAutoIncrement {
             autoIncrement = false
         }
+        if !spec.supportsCharset {
+            charset = ""
+            collation = ""
+        }
     }
 
     var snapshotKey: String {
-        "\(name)|\(fullSQLType.lowercased())|\(notNull)|\(isPrimaryKey)|\(autoIncrement)|\(defaultValue)|\(comment)|\(checkExpression)|\(generatedExpression)|\(pgUsingExpression)"
+        "\(name)|\(fullSQLType.lowercased())|\(notNull)|\(isPrimaryKey)|\(autoIncrement)|\(defaultValue)|\(comment)|\(charset)|\(collation)|\(checkExpression)|\(generatedExpression)|\(pgUsingExpression)"
     }
 
     var isModified: Bool {
@@ -195,12 +206,22 @@ struct DesignerFieldRow: Identifiable, Hashable {
         let isAuto = col.isAutoIncrement
         let effectiveDefault = isAuto ? "" : defStr
         let comStr = col.comment ?? ""
+        let collStr = col.collation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var csStr = col.characterSet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if csStr.isEmpty && !collStr.isEmpty && collStr.contains("_") {
+            let prefix = String(collStr.split(separator: "_").first ?? "")
+            if TableDesignerDraft.collationsByCharset.keys.contains(prefix) {
+                csStr = prefix
+            }
+        }
 
         var row = DesignerFieldRow(
             originalName: col.name,
             originalSnapshot: nil,
             originalDefaultValue: effectiveDefault,
             originalComment: comStr,
+            originalCharset: csStr,
+            originalCollation: collStr,
             name: col.name,
             baseType: base.isEmpty ? "varchar" : base,
             length: len,
@@ -210,7 +231,9 @@ struct DesignerFieldRow: Identifiable, Hashable {
             autoIncrement: isAuto,
             unsigned: isUnsigned,
             defaultValue: effectiveDefault,
-            comment: comStr
+            comment: comStr,
+            charset: csStr,
+            collation: collStr
         )
         row.originalSQLType = row.fullSQLType
         row.originalNotNull = row.notNull
@@ -256,10 +279,23 @@ struct TableDesignerDraft: Identifiable {
     var originalTableComment: String = ""
     var tableComment: String = ""
     static let collationsByCharset: [String: [String]] = [
-        "utf8mb4": ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin"],
+        "utf8mb4": ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8mb4_0900_as_cs"],
         "utf8mb3": ["utf8mb3_general_ci", "utf8mb3_unicode_ci", "utf8mb3_bin"],
+        "utf8": ["utf8_general_ci", "utf8_unicode_ci", "utf8_bin"],
         "latin1": ["latin1_swedish_ci", "latin1_general_ci", "latin1_bin"],
         "gbk": ["gbk_chinese_ci", "gbk_bin"],
+        "gb2312": ["gb2312_chinese_ci", "gb2312_bin"],
+        "gb18030": ["gb18030_chinese_ci", "gb18030_bin"],
+        "ascii": ["ascii_general_ci", "ascii_bin"],
+        "binary": ["binary"],
+    ]
+
+    static let orderedCharsets: [String] = [
+        "utf8mb4", "utf8mb3", "utf8", "latin1", "gbk", "gb2312", "gb18030", "ascii", "binary"
+    ]
+
+    static let pgCommonCollations: [String] = [
+        "default", "C", "POSIX", "ucs_basic", "en_US.utf8", "zh_CN.utf8"
     ]
 
     var originalStorageEngine: String = "InnoDB"
@@ -502,10 +538,17 @@ struct TableDesignerDraft: Identifiable {
                             if orig != colName {
                                 stmts.append("ALTER TABLE \(origTarget) RENAME COLUMN \(q(orig)) TO \(q(colName));")
                             }
-                            if f.originalSQLType.isEmpty || f.fullSQLType.caseInsensitiveCompare(f.originalSQLType) != .orderedSame {
+                            if f.originalSQLType.isEmpty
+                                || f.fullSQLType.caseInsensitiveCompare(f.originalSQLType) != .orderedSame
+                                || f.collation != f.originalCollation
+                            {
+                                let collTrim = f.collation.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let collateClause = (SQLTypeSpec.spec(for: f.baseType).supportsCharset && !collTrim.isEmpty)
+                                    ? " COLLATE \(q(collTrim))"
+                                    : ""
                                 let usingTrim = f.pgUsingExpression.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let usingClause = usingTrim.isEmpty ? "" : " USING \(usingTrim)"
-                                stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType)\(usingClause);")
+                                stmts.append("ALTER TABLE \(origTarget) ALTER COLUMN \(q(colName)) TYPE \(f.fullSQLType)\(collateClause)\(usingClause);")
                             }
                             if f.originalSQLType.isEmpty || f.notNull != f.originalNotNull {
                                 stmts.append(f.notNull
@@ -799,6 +842,22 @@ struct TableDesignerDraft: Identifiable {
             }
         } else {
             line += f.fullSQLType
+            if SQLTypeSpec.spec(for: f.baseType).supportsCharset {
+                let csTrim = f.charset.trimmingCharacters(in: .whitespacesAndNewlines)
+                let collTrim = f.collation.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isPG {
+                    if !collTrim.isEmpty {
+                        line += " COLLATE \(q(collTrim))"
+                    }
+                } else if !isSQLite {
+                    if !csTrim.isEmpty {
+                        line += " CHARACTER SET \(safeSQLIdentifierToken(csTrim, fallback: "utf8mb4"))"
+                    }
+                    if !collTrim.isEmpty {
+                        line += " COLLATE \(safeSQLIdentifierToken(collTrim, fallback: "utf8mb4_unicode_ci"))"
+                    }
+                }
+            }
         }
         if f.notNull || f.isPrimaryKey {
             line += " NOT NULL"
@@ -1283,6 +1342,135 @@ struct TableDesignerView: View {
                     }
                     .padding(.horizontal, 14)
 
+                    if draft.engine != .sqlite {
+                        HStack(spacing: 16) {
+                            if draft.engine == .postgresql {
+                                let pgCollBinding = Binding<String>(
+                                    get: { draft.fields.first(where: { $0.id == fieldID })?.collation ?? "" },
+                                    set: { newValue in
+                                        if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                            draft.fields[idx].collation = newValue
+                                        }
+                                    }
+                                )
+                                HStack(spacing: 6) {
+                                    Text("排序规则 (COLLATE)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: pgCollBinding) {
+                                        Text("（默认）").tag("")
+                                        ForEach(TableDesignerDraft.pgCommonCollations, id: \.self) { coll in
+                                            Text(coll).tag(coll)
+                                        }
+                                        if !field.collation.isEmpty && !TableDesignerDraft.pgCommonCollations.contains(field.collation) {
+                                            Text(field.collation).tag(field.collation)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .frame(width: 170)
+                                    .disabled(!spec.supportsCharset)
+
+                                    TextField("自定义 COLLATE", text: pgCollBinding)
+                                        .textFieldStyle(.roundedBorder)
+                                        .controlSize(.small)
+                                        .font(.caption.monospaced())
+                                        .frame(width: 140)
+                                        .disabled(!spec.supportsCharset)
+                                }
+                            } else {
+                                let charsetBinding = Binding<String>(
+                                    get: { draft.fields.first(where: { $0.id == fieldID })?.charset ?? "" },
+                                    set: { newCS in
+                                        if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                            draft.fields[idx].charset = newCS
+                                            if newCS.isEmpty {
+                                                draft.fields[idx].collation = ""
+                                            } else {
+                                                let allowed = TableDesignerDraft.collationsByCharset[newCS] ?? []
+                                                if !allowed.isEmpty && !allowed.contains(draft.fields[idx].collation) {
+                                                    draft.fields[idx].collation = allowed[0]
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                                let collationBinding = Binding<String>(
+                                    get: { draft.fields.first(where: { $0.id == fieldID })?.collation ?? "" },
+                                    set: { newColl in
+                                        if let idx = draft.fields.firstIndex(where: { $0.id == fieldID }) {
+                                            draft.fields[idx].collation = newColl
+                                            if !newColl.isEmpty && draft.fields[idx].charset.isEmpty {
+                                                if let inferred = newColl.split(separator: "_").first.map(String.init),
+                                                   TableDesignerDraft.collationsByCharset.keys.contains(inferred)
+                                                {
+                                                    draft.fields[idx].charset = inferred
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                                let effectiveCS = field.charset.isEmpty ? draft.charset : field.charset
+                                let collationChoices: [String] = {
+                                    var list = TableDesignerDraft.collationsByCharset[effectiveCS]
+                                        ?? TableDesignerDraft.collationsByCharset["utf8mb4"]
+                                        ?? []
+                                    if !field.collation.isEmpty && !list.contains(field.collation) {
+                                        list.insert(field.collation, at: 0)
+                                    }
+                                    return list
+                                }()
+                                let charsetChoices: [String] = {
+                                    var list = TableDesignerDraft.orderedCharsets
+                                    if !field.charset.isEmpty && !list.contains(field.charset) {
+                                        list.insert(field.charset, at: 0)
+                                    }
+                                    return list
+                                }()
+
+                                HStack(spacing: 6) {
+                                    Text("字符集")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: charsetBinding) {
+                                        Text("（跟随表默认）").tag("")
+                                        ForEach(charsetChoices, id: \.self) { cs in
+                                            Text(cs).tag(cs)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .frame(width: 145)
+                                    .disabled(!spec.supportsCharset)
+                                }
+
+                                HStack(spacing: 6) {
+                                    Text("排序规则")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: collationBinding) {
+                                        Text("（默认）").tag("")
+                                        ForEach(collationChoices, id: \.self) { coll in
+                                            Text(coll).tag(coll)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .frame(width: 205)
+                                    .disabled(!spec.supportsCharset)
+                                }
+                            }
+                            if !spec.supportsCharset {
+                                Text("仅字符/文本类型支持字符集与排序规则")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                    }
+
                     HStack(spacing: 12) {
                         HStack(spacing: 5) {
                             Text("自定义类型")
@@ -1361,7 +1549,7 @@ struct TableDesignerView: View {
                     Spacer()
                 } else {
                     HStack {
-                        Text("点击上方任意字段行以配置默认值、自增与无符号属性")
+                        Text("点击上方任意字段行以配置默认值、字符集、排序规则、自增与无符号属性")
                             .font(.callout)
                             .foregroundStyle(.tertiary)
                         Spacer()
@@ -1370,7 +1558,7 @@ struct TableDesignerView: View {
                     Spacer()
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 96, idealHeight: 118)
+            .frame(maxWidth: .infinity, minHeight: 128, idealHeight: 148)
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

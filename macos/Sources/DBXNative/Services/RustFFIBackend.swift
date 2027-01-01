@@ -72,7 +72,9 @@ final class RustFFIBackend: DBXBackend, @unchecked Sendable {
                 isPrimaryKey: $0.isPrimaryKey,
                 columnDefault: $0.columnDefault,
                 comment: $0.comment,
-                extra: $0.extra
+                extra: $0.extra,
+                characterSet: $0.characterSet,
+                collation: $0.collation
             )
         }
     }

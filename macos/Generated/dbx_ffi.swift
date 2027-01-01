@@ -2020,10 +2020,12 @@ public struct NativeColumnInfo {
     public var columnDefault: String?
     public var comment: String?
     public var extra: String?
+    public var characterSet: String?
+    public var collation: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(name: String, dataType: String, isNullable: Bool, isPrimaryKey: Bool, columnDefault: String?, comment: String?, extra: String?) {
+    public init(name: String, dataType: String, isNullable: Bool, isPrimaryKey: Bool, columnDefault: String?, comment: String?, extra: String?, characterSet: String?, collation: String?) {
         self.name = name
         self.dataType = dataType
         self.isNullable = isNullable
@@ -2031,6 +2033,8 @@ public struct NativeColumnInfo {
         self.columnDefault = columnDefault
         self.comment = comment
         self.extra = extra
+        self.characterSet = characterSet
+        self.collation = collation
     }
 }
 
@@ -2062,6 +2066,12 @@ extension NativeColumnInfo: Equatable, Hashable {
         if lhs.extra != rhs.extra {
             return false
         }
+        if lhs.characterSet != rhs.characterSet {
+            return false
+        }
+        if lhs.collation != rhs.collation {
+            return false
+        }
         return true
     }
 
@@ -2073,6 +2083,8 @@ extension NativeColumnInfo: Equatable, Hashable {
         hasher.combine(columnDefault)
         hasher.combine(comment)
         hasher.combine(extra)
+        hasher.combine(characterSet)
+        hasher.combine(collation)
     }
 }
 
@@ -2091,7 +2103,9 @@ public struct FfiConverterTypeNativeColumnInfo: FfiConverterRustBuffer {
                 isPrimaryKey: FfiConverterBool.read(from: &buf), 
                 columnDefault: FfiConverterOptionString.read(from: &buf), 
                 comment: FfiConverterOptionString.read(from: &buf), 
-                extra: FfiConverterOptionString.read(from: &buf)
+                extra: FfiConverterOptionString.read(from: &buf), 
+                characterSet: FfiConverterOptionString.read(from: &buf), 
+                collation: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2103,6 +2117,8 @@ public struct FfiConverterTypeNativeColumnInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.columnDefault, into: &buf)
         FfiConverterOptionString.write(value.comment, into: &buf)
         FfiConverterOptionString.write(value.extra, into: &buf)
+        FfiConverterOptionString.write(value.characterSet, into: &buf)
+        FfiConverterOptionString.write(value.collation, into: &buf)
     }
 }
 

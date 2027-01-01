@@ -643,19 +643,51 @@ extension AppState {
         await rebuildTableSQLAndRun()
     }
 
+    /// Explicitly sets sort column & direction (or clears sort when `column == nil`).
+    func setSort(column: String?, ascending: Bool) async {
+        guard let idx = activeTabIndex else { return }
+        if sqlTabs[idx].tableName == nil {
+            if let col = column {
+                applyClientSort(column: col, ascending: ascending, tabID: sqlTabs[idx].id)
+            } else {
+                sqlTabs[idx].sortColumn = nil
+                sqlTabs[idx].sortAscending = true
+                statusMessage = "已清除排序标记"
+            }
+            return
+        }
+        if sqlTabs[idx].hasAnyPendingGridChanges {
+            let targetID = sqlTabs[idx].id
+            guardPendingGridChanges(tabID: targetID, actionName: "切换排序") { [weak self] in
+                await self?.setSort(column: column, ascending: ascending)
+            }
+            return
+        }
+        sqlTabs[idx].sortColumn = column
+        sqlTabs[idx].sortAscending = ascending
+        sqlTabs[idx].pageIndex = 0
+        await rebuildTableSQLAndRun()
+    }
+
     /// Client-side instant sort for custom SQL query result sets (M3-04).
     func toggleClientSort(column: String, tabID: UUID? = nil) {
         let resolvedID = tabID ?? activeTabID
-        guard let idx = tabIndex(for: resolvedID),
-              let result = sqlTabs[idx].result,
-              let colIdx = result.columns.firstIndex(of: column)
-        else { return }
+        guard let idx = tabIndex(for: resolvedID) else { return }
         let ascending: Bool
         if sqlTabs[idx].sortColumn == column {
             ascending = !sqlTabs[idx].sortAscending
         } else {
             ascending = true
         }
+        applyClientSort(column: column, ascending: ascending, tabID: resolvedID)
+    }
+
+    func applyClientSort(column: String, ascending: Bool, tabID: UUID? = nil) {
+        let resolvedID = tabID ?? activeTabID
+        guard let idx = tabIndex(for: resolvedID),
+              let result = sqlTabs[idx].result,
+              let colIdx = result.columns.firstIndex(of: column)
+        else { return }
         sqlTabs[idx].sortColumn = column
         sqlTabs[idx].sortAscending = ascending
 

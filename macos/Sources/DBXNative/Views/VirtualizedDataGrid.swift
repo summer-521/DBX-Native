@@ -21,6 +21,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var singleClickToEdit: Bool = true
     var isPostgreSQL: Bool = false
     var columnTypeOverrides: [String: String] = [:]
+    var columnComments: [String: String] = [:]
     var foreignKeyTargets: [String: ForeignKeyJumpTarget] = [:]
     let tableName: String?
     let sortColumn: String?
@@ -45,11 +46,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
     var onQuickFilter: ((String, TableFilterOperator, String) -> Void)? = nil
     var onGenerateSQL: (GeneratedSQLKind, [Int]) -> Void
     var onSortColumn: ((String) -> Void)?
+    var onSetSortColumn: ((String?, Bool) -> Void)? = nil
     var onShiftSortColumn: ((String, Bool) -> Void)? = nil
+    var onFilterByColumn: ((String) -> Void)? = nil
     var onInspectCell: ((Int, Int, String, String, String?) -> Void)? = nil
     var onSelectionChanged: (([Int], Int?) -> Void)? = nil
     var onTogglePinColumn: ((String) -> Void)? = nil
     var onHideColumn: ((String) -> Void)? = nil
+    var onShowAllColumns: (() -> Void)? = nil
     var onDuplicateRowsAsDraft: (([Int]) -> Void)? = nil
     var onRemoveDraftRows: (([Int]) -> Void)? = nil
     var onForeignKeyJump: ((ForeignKeyJumpTarget, String) -> Void)? = nil
@@ -103,6 +107,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             let menu = NSMenu()
             menu.delegate = context.coordinator
             tv.menu = menu
+            let headerMenu = NSMenu()
+            headerMenu.delegate = context.coordinator
+            tv.headerView?.menu = headerMenu
             return tv
         }
 
@@ -166,6 +173,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         if resultChanged || columnLayoutChanged {
             if resultChanged {
                 coordinator.lastReportedSelectedRow = nil
+                coordinator.selectedDataColumnIndex = nil
             }
             coordinator.clearCellUndoHistory(in: container.window)
             if coordinator.lastColumns != result.columns
@@ -265,6 +273,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         coordinator.syncSortIndicatorsIfNeeded()
+        coordinator.syncColumnHeaderToolTipsIfNeeded()
 
         if let row = selectedRowIndex, row >= 0, row < totalRows {
             let externalChange = (coordinator.lastReportedSelectedRow != row)
@@ -453,6 +462,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
                 if flags == [.shift, .command] && chars == "z" {
                     onRedo?()
+                    return true
+                }
+                if flags == .command && chars == "c" {
+                    onCopySelection?()
                     return true
                 }
                 if flags == .command && chars == "v" {
@@ -840,6 +853,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         private static let expressionBgColor = NSColor.systemPurple.withAlphaComponent(0.14)
         private static let searchMatchBgColor = NSColor.systemYellow.withAlphaComponent(0.24)
         private static let activeSearchMatchBgColor = NSColor.systemOrange.withAlphaComponent(0.42)
+        private static let selectedColumnBgColor = NSColor.controlAccentColor.withAlphaComponent(0.14)
         private static let internalCTIDColumn = "__dbx_ctid"
         private static let internalRowIDColumn = "__dbx_rowid"
         private static func isInternalRowColumn(_ name: String) -> Bool {
@@ -856,7 +870,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastColumnTypes: [String] = []
         var lastHiddenColumns: Set<String> = []
         var lastPinnedColumns: [String] = []
+        var lastColumnComments: [String: String] = [:]
+        var lastColumnTypeOverrides: [String: String] = [:]
         var lastForeignKeyTargets: [String: ForeignKeyJumpTarget] = [:]
+        var selectedDataColumnIndex: Int? = nil
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
         var lastPendingInserts: [[String?]] = []
@@ -1015,6 +1032,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 let typeLabel = idx < result.columnTypes.count ? " (\(result.columnTypes[idx]))" : ""
                 let pinPrefix = isPinned ? "📌 " : ""
                 col.title = pinPrefix + name + typeLabel
+                col.headerToolTip = self.headerToolTipText(forDataCol: idx)
                 col.width = preservedWidths[name] ?? max(120, min(260, CGFloat(name.count * 10 + 70)))
                 col.minWidth = 70
                 col.resizingMask = [.userResizingMask]
@@ -1045,7 +1063,41 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             lastColumnTypes = result.columnTypes
             lastHiddenColumns = parent.hiddenColumns
             lastPinnedColumns = parent.pinnedColumns
+            lastColumnComments = parent.columnComments
+            lastColumnTypeOverrides = parent.columnTypeOverrides
             lastSortColumn = nil
+        }
+
+        private func headerToolTipText(forDataCol idx: Int) -> String? {
+            guard idx >= 0, idx < parent.result.columns.count else { return nil }
+            let name = parent.result.columns[idx]
+            let key = name.lowercased()
+            let resolvedType = parent.columnTypeOverrides[key]
+                ?? (idx < parent.result.columnTypes.count ? parent.result.columnTypes[idx] : "")
+            let headerLine = resolvedType.isEmpty ? name : "\(name) (\(resolvedType))"
+            if let comment = parent.columnComments[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !comment.isEmpty
+            {
+                return "\(headerLine)\n\(comment)"
+            }
+            return headerLine
+        }
+
+        func syncColumnHeaderToolTipsIfNeeded() {
+            if lastColumnComments == parent.columnComments
+                && lastColumnTypeOverrides == parent.columnTypeOverrides
+            {
+                return
+            }
+            lastColumnComments = parent.columnComments
+            lastColumnTypeOverrides = parent.columnTypeOverrides
+            for tv in activeTableViews {
+                for tableColumn in tv.tableColumns {
+                    if let idx = dataColIndex(for: tableColumn) {
+                        tableColumn.headerToolTip = headerToolTipText(forDataCol: idx)
+                    }
+                }
+            }
         }
 
         func syncSortIndicatorsIfNeeded() {
@@ -1074,11 +1126,65 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
-            guard let onSort = parent.onSortColumn,
-                  let idx = dataColIndex(for: tableColumn),
+            guard let idx = dataColIndex(for: tableColumn),
                   idx < parent.result.columns.count
             else { return }
+            if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+                let next: Int? = (selectedDataColumnIndex == idx) ? nil : idx
+                selectDataColumn(next)
+                return
+            }
+            guard let onSort = parent.onSortColumn else { return }
             onSort(parent.result.columns[idx])
+        }
+
+        func selectDataColumn(_ dataCol: Int?) {
+            let prev = selectedDataColumnIndex
+            selectedDataColumnIndex = dataCol
+            var colsToReload = Set<Int>()
+            if let prev { colsToReload.insert(prev) }
+            if let dataCol { colsToReload.insert(dataCol) }
+
+            if let dataCol, dataCol >= 0, dataCol < parent.result.columns.count {
+                isSyncingSelection = true
+                for tv in activeTableViews {
+                    tv.deselectAll(nil)
+                }
+                isSyncingSelection = false
+                if let focusTV = activeTableViews.first(where: { tableColumnIndex(forDataCol: dataCol, in: $0) != nil }) {
+                    focusTV.window?.makeFirstResponder(focusTV)
+                }
+                lastReportedSelectedRow = nil
+                if parent.selectedRowIndex != nil {
+                    parent.selectedRowIndex = nil
+                }
+                let allRows = Array(0..<parent.result.rows.count)
+                parent.onSelectionChanged?(allRows, dataCol)
+            } else if prev != nil {
+                parent.onSelectionChanged?([], nil)
+            }
+
+            if !colsToReload.isEmpty, totalRowCount > 0 {
+                let allRowIndexes = IndexSet(integersIn: 0..<totalRowCount)
+                for tv in activeTableViews {
+                    let visualCols = IndexSet(colsToReload.compactMap { tableColumnIndex(forDataCol: $0, in: tv) })
+                    if !visualCols.isEmpty {
+                        tv.reloadData(forRowIndexes: allRowIndexes, columnIndexes: visualCols)
+                    }
+                }
+            }
+        }
+
+        private func clearSelectedColumnIfNeeded() {
+            guard let prev = selectedDataColumnIndex else { return }
+            selectedDataColumnIndex = nil
+            guard totalRowCount > 0 else { return }
+            let allRowIndexes = IndexSet(integersIn: 0..<totalRowCount)
+            for tv in activeTableViews {
+                if let visualCol = tableColumnIndex(forDataCol: prev, in: tv) {
+                    tv.reloadData(forRowIndexes: allRowIndexes, columnIndexes: IndexSet(integer: visualCol))
+                }
+            }
         }
 
         private var totalRowCount: Int {
@@ -1234,6 +1340,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 cell.normalBackgroundColor = Self.dirtyBgColor
             } else if isSearchMatch {
                 cell.normalBackgroundColor = Self.searchMatchBgColor
+            } else if selectedDataColumnIndex == coord.col {
+                cell.normalBackgroundColor = Self.selectedColumnBgColor
             } else {
                 cell.normalBackgroundColor = nil
             }
@@ -1529,6 +1637,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func handleDirectSingleClick(in sourceTable: NSTableView, row: Int, visualCol: Int) {
+            clearSelectedColumnIfNeeded()
             guard parent.isEditable,
                   parent.singleClickToEdit,
                   row >= 0, row < totalRowCount,
@@ -1764,6 +1873,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             guard !isSyncingSelection,
                   let sourceTable = notification.object as? NSTableView
             else { return }
+            clearSelectedColumnIfNeeded()
             let indexes = sourceTable.selectedRowIndexes
             isSyncingSelection = true
             for tv in activeTableViews where tv !== sourceTable {
@@ -1793,6 +1903,14 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
+            if let pinnedHeader = pinnedTableView?.headerView, menu === pinnedHeader.menu {
+                populateHeaderMenu(menu, for: pinnedHeader)
+                return
+            }
+            if let mainHeader = tableView?.headerView, menu === mainHeader.menu {
+                populateHeaderMenu(menu, for: mainHeader)
+                return
+            }
             let sourceTable: NSTableView? = (menu === pinnedTableView?.menu) ? pinnedTableView : tableView
             guard let tableView = sourceTable else { return }
             let clickedRow = tableView.clickedRow
@@ -2352,6 +2470,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         }
 
         func copyCurrentSelectionAsTSV(in sourceTable: NSTableView) {
+            if let selCol = selectedDataColumnIndex,
+               selCol >= 0, selCol < parent.result.columns.count
+            {
+                let lines = (0..<parent.result.rows.count).map { rowIdx in
+                    effectiveValue(row: rowIdx, col: selCol) ?? "NULL"
+                }
+                guard !lines.isEmpty else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+                return
+            }
             let selected = sourceTable.selectedRowIndexes
             let rowIndices = Array(selected).filter { $0 >= 0 && $0 < parent.result.rows.count }
             guard !rowIndices.isEmpty else { return }
@@ -2363,6 +2492,280 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
+        // MARK: - 表头右键菜单（排序、选列、复制列值、筛选、自适应列宽、固定/隐藏）
+
+        private func populateHeaderMenu(_ menu: NSMenu, for headerView: NSTableHeaderView) {
+            guard let tv = headerView.tableView else { return }
+            let screenPoint = NSEvent.mouseLocation
+            let windowPoint = headerView.window?.convertPoint(fromScreen: screenPoint) ?? .zero
+            let localPoint = headerView.convert(windowPoint, from: nil)
+            let visualCol = headerView.column(at: localPoint)
+
+            if visualCol < 0 || visualCol >= tv.tableColumns.count
+                || tv.tableColumns[visualCol].identifier == Self.rowNumberColumnID
+            {
+                let fitAll = NSMenuItem(title: "自动调整所有列宽", action: #selector(headerAutoFitAllColumns(_:)), keyEquivalent: "")
+                fitAll.target = self
+                menu.addItem(fitAll)
+                if !parent.hiddenColumns.isEmpty, parent.onShowAllColumns != nil {
+                    let showAll = NSMenuItem(title: "显示全部隐藏列 (\(parent.hiddenColumns.count))", action: #selector(headerShowAllColumns(_:)), keyEquivalent: "")
+                    showAll.target = self
+                    menu.addItem(showAll)
+                }
+                return
+            }
+
+            let tableColumn = tv.tableColumns[visualCol]
+            guard let dataCol = dataColIndex(for: tableColumn),
+                  dataCol < parent.result.columns.count
+            else { return }
+            let colName = parent.result.columns[dataCol]
+            let isCurrentSortCol = (parent.sortColumn == colName)
+
+            // 1. 排序
+            let ascItem = NSMenuItem(title: "升序排列", action: #selector(headerSortAscending(_:)), keyEquivalent: "")
+            ascItem.target = self
+            ascItem.representedObject = colName
+            ascItem.state = (isCurrentSortCol && parent.sortAscending) ? .on : .off
+            menu.addItem(ascItem)
+
+            let descItem = NSMenuItem(title: "降序排列", action: #selector(headerSortDescending(_:)), keyEquivalent: "")
+            descItem.target = self
+            descItem.representedObject = colName
+            descItem.state = (isCurrentSortCol && !parent.sortAscending) ? .on : .off
+            menu.addItem(descItem)
+
+            let clearSortItem = NSMenuItem(title: "不排序", action: #selector(headerClearSort(_:)), keyEquivalent: "")
+            clearSortItem.target = self
+            clearSortItem.isEnabled = (parent.sortColumn != nil)
+            menu.addItem(clearSortItem)
+
+            menu.addItem(.separator())
+
+            // 2. 选择列与复制
+            let isSelectedCol = (selectedDataColumnIndex == dataCol)
+            let selectColTitle = isSelectedCol ? "取消选择此列" : "选择此列 (⌥+点击表头)"
+            let selectColItem = NSMenuItem(title: selectColTitle, action: #selector(headerToggleSelectColumn(_:)), keyEquivalent: "")
+            selectColItem.target = self
+            selectColItem.representedObject = dataCol
+            selectColItem.state = isSelectedCol ? .on : .off
+            menu.addItem(selectColItem)
+
+            let copyColNameItem = NSMenuItem(title: "复制列名", action: #selector(copyClickedColumnName(_:)), keyEquivalent: "")
+            copyColNameItem.target = self
+            copyColNameItem.representedObject = dataCol
+            menu.addItem(copyColNameItem)
+
+            let copyColValuesItem = NSMenuItem(title: "复制列值", action: #selector(headerCopyColumnValues(_:)), keyEquivalent: "")
+            copyColValuesItem.target = self
+            copyColValuesItem.representedObject = dataCol
+            copyColValuesItem.isEnabled = !parent.result.rows.isEmpty
+            menu.addItem(copyColValuesItem)
+
+            let copyDistinctItem = NSMenuItem(title: "复制列值（去重）", action: #selector(headerCopyDistinctColumnValues(_:)), keyEquivalent: "")
+            copyDistinctItem.target = self
+            copyDistinctItem.representedObject = dataCol
+            copyDistinctItem.isEnabled = !parent.result.rows.isEmpty
+            menu.addItem(copyDistinctItem)
+
+            let copySQLInItem = NSMenuItem(title: "复制为 SQL IN 列表", action: #selector(headerCopyColumnValuesSQLIn(_:)), keyEquivalent: "")
+            copySQLInItem.target = self
+            copySQLInItem.representedObject = dataCol
+            copySQLInItem.isEnabled = !parent.result.rows.isEmpty
+            menu.addItem(copySQLInItem)
+
+            // 3. 按列筛选
+            if parent.onFilterByColumn != nil {
+                menu.addItem(.separator())
+                let filterItem = NSMenuItem(title: "按此列筛选…", action: #selector(headerFilterByColumn(_:)), keyEquivalent: "")
+                filterItem.target = self
+                filterItem.representedObject = colName
+                menu.addItem(filterItem)
+            }
+
+            // 4. 列宽、固定、隐藏
+            menu.addItem(.separator())
+
+            let fitOne = NSMenuItem(title: "自适应当前列宽", action: #selector(headerAutoFitColumn(_:)), keyEquivalent: "")
+            fitOne.target = self
+            fitOne.representedObject = dataCol
+            menu.addItem(fitOne)
+
+            let fitAll = NSMenuItem(title: "自适应所有列宽", action: #selector(headerAutoFitAllColumns(_:)), keyEquivalent: "")
+            fitAll.target = self
+            menu.addItem(fitAll)
+
+            if parent.onTogglePinColumn != nil {
+                let isPinned = parent.pinnedColumns.contains(colName)
+                let pinItem = NSMenuItem(
+                    title: isPinned ? "取消固定此列" : "固定（冻结）此列",
+                    action: #selector(headerTogglePinColumn(_:)),
+                    keyEquivalent: ""
+                )
+                pinItem.target = self
+                pinItem.representedObject = colName
+                menu.addItem(pinItem)
+            }
+
+            if parent.onHideColumn != nil {
+                let hideItem = NSMenuItem(title: "隐藏此列", action: #selector(headerHideColumn(_:)), keyEquivalent: "")
+                hideItem.target = self
+                hideItem.representedObject = colName
+                menu.addItem(hideItem)
+            }
+
+            if !parent.hiddenColumns.isEmpty, parent.onShowAllColumns != nil {
+                let showAll = NSMenuItem(title: "显示全部隐藏列 (\(parent.hiddenColumns.count))", action: #selector(headerShowAllColumns(_:)), keyEquivalent: "")
+                showAll.target = self
+                menu.addItem(showAll)
+            }
+        }
+
+        @objc private func headerSortAscending(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            if let setSort = parent.onSetSortColumn {
+                setSort(colName, true)
+            } else {
+                parent.onSortColumn?(colName)
+            }
+        }
+
+        @objc private func headerSortDescending(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            if let setSort = parent.onSetSortColumn {
+                setSort(colName, false)
+            } else {
+                parent.onSortColumn?(colName)
+            }
+        }
+
+        @objc private func headerClearSort(_ sender: NSMenuItem) {
+            parent.onSetSortColumn?(nil, true)
+        }
+
+        @objc private func headerToggleSelectColumn(_ sender: NSMenuItem) {
+            guard let dataCol = sender.representedObject as? Int else { return }
+            let next: Int? = (selectedDataColumnIndex == dataCol) ? nil : dataCol
+            selectDataColumn(next)
+        }
+
+        @objc private func headerCopyColumnValues(_ sender: NSMenuItem) {
+            guard let dataCol = sender.representedObject as? Int,
+                  dataCol >= 0, dataCol < parent.result.columns.count
+            else { return }
+            let lines = (0..<parent.result.rows.count).map { rowIdx in
+                effectiveValue(row: rowIdx, col: dataCol) ?? "NULL"
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+
+        @objc private func headerCopyDistinctColumnValues(_ sender: NSMenuItem) {
+            guard let dataCol = sender.representedObject as? Int,
+                  dataCol >= 0, dataCol < parent.result.columns.count
+            else { return }
+            var seen = Set<String>()
+            var uniqueLines: [String] = []
+            for rowIdx in 0..<parent.result.rows.count {
+                let val = effectiveValue(row: rowIdx, col: dataCol) ?? "NULL"
+                if seen.insert(val).inserted {
+                    uniqueLines.append(val)
+                }
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(uniqueLines.joined(separator: "\n"), forType: .string)
+        }
+
+        @objc private func headerCopyColumnValuesSQLIn(_ sender: NSMenuItem) {
+            guard let dataCol = sender.representedObject as? Int,
+                  dataCol >= 0, dataCol < parent.result.columns.count
+            else { return }
+            let colType = effectiveColumnType(forDataCol: dataCol).lowercased()
+            let isNumericType = colType.contains("int") || colType.contains("decimal")
+                || colType.contains("numeric") || colType.contains("float")
+                || colType.contains("double") || colType.contains("real")
+            var seen = Set<String>()
+            var items: [String] = []
+            for rowIdx in 0..<parent.result.rows.count {
+                guard let val = effectiveValue(row: rowIdx, col: dataCol) else { continue }
+                guard seen.insert(val).inserted else { continue }
+                if isNumericType && Decimal(string: val) != nil {
+                    items.append(val)
+                } else {
+                    let escaped = val.replacingOccurrences(of: "'", with: "''")
+                    items.append("'\(escaped)'")
+                }
+            }
+            guard !items.isEmpty else { return }
+            let sqlIn = "(\(items.joined(separator: ", ")))"
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(sqlIn, forType: .string)
+        }
+
+        @objc private func headerFilterByColumn(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            parent.onFilterByColumn?(colName)
+        }
+
+        private func autoFitWidth(for tableColumn: NSTableColumn, dataCol: Int) {
+            let headerFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+            let headerWidth = (tableColumn.title as NSString).size(withAttributes: [.font: headerFont]).width + 36
+            var maxWidth = headerWidth
+            let sampleLimit = min(parent.result.rows.count, 200)
+            let cellAttrs: [NSAttributedString.Key: Any] = [.font: Self.regularFont]
+            for rowIdx in 0..<sampleLimit {
+                let raw = effectiveValue(row: rowIdx, col: dataCol) ?? "NULL"
+                let snippet = raw.count > 120 ? String(raw.prefix(120)) + "…" : raw
+                let singleLine = snippet.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: "")
+                let w = (singleLine as NSString).size(withAttributes: cellAttrs).width + 24
+                if w > maxWidth {
+                    maxWidth = w
+                }
+            }
+            tableColumn.width = min(480, max(70, ceil(maxWidth)))
+        }
+
+        @objc private func headerAutoFitColumn(_ sender: NSMenuItem) {
+            guard let dataCol = sender.representedObject as? Int else { return }
+            for tv in activeTableViews {
+                if let visualCol = tableColumnIndex(forDataCol: dataCol, in: tv),
+                   visualCol < tv.tableColumns.count
+                {
+                    autoFitWidth(for: tv.tableColumns[visualCol], dataCol: dataCol)
+                }
+            }
+        }
+
+        @objc private func headerAutoFitAllColumns(_ sender: NSMenuItem) {
+            for tv in activeTableViews {
+                for tableColumn in tv.tableColumns {
+                    if let dataCol = dataColIndex(for: tableColumn) {
+                        autoFitWidth(for: tableColumn, dataCol: dataCol)
+                    }
+                }
+            }
+        }
+
+        @objc private func headerTogglePinColumn(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            parent.onTogglePinColumn?(colName)
+        }
+
+        @objc private func headerHideColumn(_ sender: NSMenuItem) {
+            guard let colName = sender.representedObject as? String else { return }
+            if let selCol = selectedDataColumnIndex,
+               selCol < parent.result.columns.count,
+               parent.result.columns[selCol] == colName
+            {
+                selectedDataColumnIndex = nil
+            }
+            parent.onHideColumn?(colName)
+        }
+
+        @objc private func headerShowAllColumns(_ sender: NSMenuItem) {
+            parent.onShowAllColumns?()
         }
 
         func pasteFromPasteboard(in sourceTable: NSTableView) {

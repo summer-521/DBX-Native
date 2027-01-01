@@ -340,6 +340,8 @@ pub async fn get_columns(
                 column_default: dflt_value,
                 comment: None,
                 extra,
+                character_set: None,
+                collation: None,
             });
         }
         Ok(out)

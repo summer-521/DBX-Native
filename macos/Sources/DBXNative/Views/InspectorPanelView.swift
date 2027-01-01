@@ -10,11 +10,21 @@ private enum InspectorTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum RedisInspectorTab: String, CaseIterable, Identifiable {
+    case overview = "概览"
+    case commandHistory = "命令历史"
+
+    var id: String { rawValue }
+}
+
 /// 右侧检查器（行详情 / 表结构 / DDL / 查询历史；独立 View 结构体隔离重绘）
 struct InspectorPanelView: View {
     @Bindable var appState: AppState
     let resultDisplayBridge: ResultDisplayBridge
     @State private var inspectorTab: InspectorTab = .rowDetail
+    @State private var redisInspectorTab: RedisInspectorTab = .overview
+    @State private var redisHistorySearch: String = ""
+    @State private var redisHistoryCurrentConnOnly: Bool = true
     @State private var expandedJSONKeys: Set<String> = []
     @State private var expandedHexKeys: Set<String> = []
     @State private var historySearch: String = ""
@@ -23,18 +33,447 @@ struct InspectorPanelView: View {
     @State private var fieldSearchText: String = ""
     @State private var isEditingInspectorRow: Bool = false
 
+    // 对象浏览器选中对象（表/视图/存储过程/函数/触发器/序列）时的右侧预览状态
+    @State private var previewLoadedKey: String = ""
+    @State private var previewColumns: [ColumnMetadata] = []
+    @State private var previewIndexes: [IndexMetadata] = []
+    @State private var previewForeignKeys: [ForeignKeyMetadata] = []
+    @State private var previewDDL: String = ""
+    @State private var isLoadingPreview: Bool = false
+    @State private var previewError: String? = nil
+
+    private struct InspectedObjectTarget: Equatable {
+        let connectionID: String
+        let database: String
+        let schema: String?
+        let name: String
+        let kind: DatabaseObjectKind
+
+        var cacheKey: String {
+            "\(connectionID)::\(database)::\(schema ?? "")::\(kind.rawValue)::\(name)"
+        }
+    }
+
+    private var inspectedObjectTarget: InspectedObjectTarget? {
+        guard appState.activeProfile?.engine.isSQL == true,
+              let connID = appState.selectedProfileID,
+              let db = appState.selectedDatabase, !db.isEmpty
+        else { return nil }
+
+        if appState.showingObjectBrowser || appState.activeTab == nil {
+            if let objID = appState.selectedObjectID,
+               let obj = appState.currentBrowserObjects.first(where: { $0.id == objID })
+            {
+                return InspectedObjectTarget(
+                    connectionID: connID,
+                    database: db,
+                    schema: appState.selectedSchema,
+                    name: obj.name,
+                    kind: obj.kind
+                )
+            }
+            if let table = appState.selectedTable, !table.isEmpty {
+                let kind = appState.currentBrowserObjects.first(where: { $0.name == table })?.kind ?? .table
+                return InspectedObjectTarget(
+                    connectionID: connID,
+                    database: db,
+                    schema: appState.selectedSchema,
+                    name: table,
+                    kind: kind
+                )
+            }
+        }
+        return nil
+    }
+
+    private var previewTaskID: String {
+        guard inspectorTab == .structure || inspectorTab == .ddl,
+              let target = inspectedObjectTarget
+        else { return "" }
+        return target.cacheKey
+    }
+
     var body: some View {
-        inspectorView
+        if appState.activeProfile?.engine == .redis {
+            redisInspectorView
+        } else {
+            inspectorView
+        }
+    }
+
+    // MARK: - Redis 专属右侧检查器（概览 / 命令历史）
+
+    private var redisInspectorView: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Picker("", selection: $redisInspectorTab) {
+                    ForEach(RedisInspectorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .background(.bar)
+
+            Divider()
+
+            switch redisInspectorTab {
+            case .overview:
+                redisOverviewInspectorView
+            case .commandHistory:
+                redisCommandHistoryInspectorView
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func parsedRedisInfoMap() -> [String: String] {
+        var map: [String: String] = [:]
+        for line in appState.redisServerInfoRaw.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            guard let colon = trimmed.firstIndex(of: ":") else { continue }
+            let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                map[key] = val
+            }
+        }
+        return map
+    }
+
+    private func parsedRedisKeyspace(_ info: [String: String]) -> [(dbName: String, keys: Int, expires: Int)] {
+        var rows: [(dbIndex: Int, dbName: String, keys: Int, expires: Int)] = []
+        for (k, v) in info where k.hasPrefix("db") {
+            guard let dbNum = Int(k.dropFirst(2)) else { continue }
+            var keysCount = 0
+            var expiresCount = 0
+            for part in v.split(separator: ",") {
+                let kv = part.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2 else { continue }
+                if kv[0] == "keys", let n = Int(kv[1]) { keysCount = n }
+                if kv[0] == "expires", let n = Int(kv[1]) { expiresCount = n }
+            }
+            rows.append((dbNum, k, keysCount, expiresCount))
+        }
+        return rows.sorted { $0.dbIndex < $1.dbIndex }.map { ($0.dbName, $0.keys, $0.expires) }
+    }
+
+    private func formatRedisUptime(_ secondsStr: String?) -> String {
+        guard let secondsStr, let total = Int(secondsStr) else { return "—" }
+        let days = total / 86_400
+        let hours = (total % 86_400) / 3_600
+        let mins = (total % 3_600) / 60
+        if days > 0 { return "\(days) 天 \(hours) 小时" }
+        if hours > 0 { return "\(hours) 小时 \(mins) 分钟" }
+        return "\(max(1, mins)) 分钟"
+    }
+
+    @ViewBuilder
+    private var redisOverviewInspectorView: some View {
+        let info = parsedRedisInfoMap()
+        let keyspace = parsedRedisKeyspace(info)
+        let connID = appState.selectedProfileID
+        let isConnected = connID.map { appState.connectedIDs.contains($0) } ?? false
+
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(appState.activeProfile?.name ?? "Redis")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    Task { await appState.loadRedisServerInfo() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!isConnected || appState.isBusy)
+                .help("刷新 Redis 服务器概览 (INFO)")
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(.bar)
+
+            Divider()
+
+            if !isConnected {
+                ContentUnavailableView(
+                    "尚未连接 Redis",
+                    systemImage: "bolt.horizontal.circle",
+                    description: Text("连接 Redis 实例后，可在此查看实例运行概览与库分布。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if info.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取 Redis 实例概览…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let hits = Double(info["keyspace_hits"] ?? "") ?? 0
+                let misses = Double(info["keyspace_misses"] ?? "") ?? 0
+                let hitRateText: String = (hits + misses) > 0
+                    ? String(format: "%.1f%%", (hits / (hits + misses)) * 100)
+                    : "—"
+
+                List {
+                    Section("实例信息") {
+                        LabeledContent("版本") {
+                            Text(info["redis_version"] ?? "—")
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("模式 / 角色") {
+                            Text("\(info["redis_mode"] ?? "standalone") · \(info["role"] ?? "master")")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("运行时长") {
+                            Text(formatRedisUptime(info["uptime_in_seconds"]))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Section("性能与内存") {
+                        LabeledContent("已用内存") {
+                            Text(info["used_memory_human"] ?? "—")
+                                .font(.caption.monospaced().weight(.medium))
+                        }
+                        LabeledContent("峰值内存") {
+                            Text(info["used_memory_peak_human"] ?? "—")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("内存碎片率") {
+                            Text(info["mem_fragmentation_ratio"] ?? "—")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("连接客户端") {
+                            Text(info["connected_clients"] ?? "—")
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("实时 QPS") {
+                            Text(info["instantaneous_ops_per_sec"].map { "\($0) ops/s" } ?? "—")
+                                .font(.caption.monospaced())
+                        }
+                        LabeledContent("缓存命中率") {
+                            Text(hitRateText)
+                                .font(.caption.monospaced())
+                        }
+                    }
+
+                    Section("数据库分布（\(keyspace.count) 个非空库）") {
+                        if keyspace.isEmpty {
+                            Text("当前实例所有库均为空")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            ForEach(keyspace, id: \.dbName) { item in
+                                let isCurrentDB = (appState.selectedDatabase == item.dbName)
+                                Button {
+                                    if let connID {
+                                        Task { await appState.openRedisDatabase(connectionID: connID, database: item.dbName) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isCurrentDB ? "cylinder.split.1x2.fill" : "cylinder.split.1x2")
+                                            .font(.caption)
+                                            .foregroundStyle(isCurrentDB ? Color.accentColor : .secondary)
+                                        Text(item.dbName)
+                                            .font(.caption.monospaced().weight(isCurrentDB ? .semibold : .regular))
+                                        Spacer()
+                                        Text("\(item.keys) 键")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        if item.expires > 0 {
+                                            Text("(\(item.expires) 设TTL)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .task(id: "\(connID ?? "")::\(isConnected)") {
+            if isConnected && appState.redisServerInfoRaw.isEmpty {
+                await appState.loadRedisServerInfo()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var redisCommandHistoryInspectorView: some View {
+        let kw = redisHistorySearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = appState.redisCommandLogs.filter { entry in
+            if redisHistoryCurrentConnOnly, let cid = appState.selectedProfileID, entry.connectionID != cid {
+                return false
+            }
+            if !kw.isEmpty {
+                return entry.command.lowercased().contains(kw)
+                    || entry.outputPreview.lowercased().contains(kw)
+            }
+            return true
+        }
+
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("搜索命令或返回内容…", text: $redisHistorySearch)
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                        if !redisHistorySearch.isEmpty {
+                            Button {
+                                redisHistorySearch = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+
+                    Button {
+                        appState.redisCommandLogs.removeAll()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.redisCommandLogs.isEmpty)
+                    .help("清空 Redis 命令历史")
+                }
+
+                HStack {
+                    Toggle("仅当前连接", isOn: $redisHistoryCurrentConnOnly)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption2)
+                    Spacer()
+                    Text("\(filtered.count) 条")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(8)
+            .background(.bar)
+
+            Divider()
+
+            if filtered.isEmpty {
+                ContentUnavailableView(
+                    appState.redisCommandLogs.isEmpty ? "暂无命令历史" : "无匹配命令",
+                    systemImage: "terminal",
+                    description: Text(appState.redisCommandLogs.isEmpty ? "在 Redis 命令行中执行命令后，将自动记录在此。" : "请尝试其他搜索关键词。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filtered) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(entry.succeeded ? Color.green : Color.red)
+                                .frame(width: 6, height: 6)
+                            Text("db\(entry.dbIndex)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+                            Text(Self.historyTimeFormatter.string(from: entry.executedAt))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Text("\(entry.durationMs) ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        Text(entry.command)
+                            .font(.caption.monospaced())
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+
+                        if !entry.outputPreview.isEmpty {
+                            Text(entry.outputPreview)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(entry.succeeded ? Color.secondary : Color.red)
+                                .lineLimit(2)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("复制") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(entry.command, forType: .string)
+                                appState.statusMessage = "已复制 Redis 命令"
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+
+                            Button("填入命令行") {
+                                appState.redisCLIInput = entry.command
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+
+                            Button("重新执行") {
+                                appState.redisCLIInput = entry.command
+                                Task { await appState.runRedisCLI() }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                            .disabled(appState.selectedProfileID != entry.connectionID)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(.vertical, 3)
+                }
+                .listStyle(.inset)
+            }
+        }
     }
 
     // MARK: - 右侧检查器
 
+    private var hasQueryResult: Bool {
+        !appState.showingObjectBrowser
+            && appState.activeDesignerID == nil
+            && appState.queryResult != nil
+    }
+
     private var availableInspectorTabs: [InspectorTab] {
         // 表浏览模式的主区域已内置「数据 / 结构 / DDL」切换，右侧检查器自动隐藏重复项
-        if appState.activeTab?.tableName != nil {
-            return [.rowDetail, .history]
+        if !appState.showingObjectBrowser,
+           appState.activeDesignerID == nil,
+           appState.activeTab?.tableName != nil
+        {
+            return hasQueryResult ? [.rowDetail, .history] : [.history]
         }
-        return InspectorTab.allCases
+        return hasQueryResult ? [.rowDetail, .structure, .ddl, .history] : [.structure, .ddl, .history]
     }
 
     private var inspectorView: some View {
@@ -67,10 +506,80 @@ struct InspectorPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: appState.activeTabID) { _, _ in
-            if !availableInspectorTabs.contains(inspectorTab) {
-                inspectorTab = .rowDetail
+        .onAppear {
+            if !availableInspectorTabs.contains(inspectorTab), let first = availableInspectorTabs.first {
+                inspectorTab = first
             }
+        }
+        .onChange(of: availableInspectorTabs) { _, newTabs in
+            if !newTabs.contains(inspectorTab), let first = newTabs.first {
+                inspectorTab = first
+            }
+        }
+        .task(id: previewTaskID) {
+            await loadPreviewForInspectedObject()
+        }
+    }
+
+    private func loadPreviewForInspectedObject(force: Bool = false) async {
+        guard let target = inspectedObjectTarget else { return }
+        if !force && previewLoadedKey == target.cacheKey && (!previewColumns.isEmpty || !previewDDL.isEmpty) {
+            return
+        }
+        isLoadingPreview = true
+        previewError = nil
+        previewLoadedKey = target.cacheKey
+        previewColumns = []
+        previewIndexes = []
+        previewForeignKeys = []
+        previewDDL = ""
+
+        let backend = appState.backend
+        let connID = target.connectionID
+        let db = target.database
+        let schema = target.schema
+        let name = target.name
+        let kind = target.kind
+
+        do {
+            if kind == .table || kind == .view {
+                async let colsTask = backend.getColumns(connectionId: connID, database: db, schema: schema, table: name)
+                async let idxsTask: [IndexMetadata] = kind == .table
+                    ? ((try? await backend.listTableIndexes(connectionId: connID, database: db, schema: schema, table: name)) ?? [])
+                    : []
+                async let fksTask: [ForeignKeyMetadata] = kind == .table
+                    ? ((try? await backend.listTableForeignKeys(connectionId: connID, database: db, schema: schema, table: name)) ?? [])
+                    : []
+                async let ddlTask: String = {
+                    if kind == .table {
+                        return (try? await backend.getTableDDL(connectionId: connID, database: db, schema: schema, table: name)) ?? ""
+                    } else {
+                        return (try? await backend.getObjectDDL(connectionId: connID, database: db, schema: schema, objectName: name, objectType: kind.rawValue)) ?? ""
+                    }
+                }()
+                let (cols, idxs, fks, ddl) = try await (colsTask, idxsTask, fksTask, ddlTask)
+                guard !Task.isCancelled, inspectedObjectTarget?.cacheKey == target.cacheKey else { return }
+                previewColumns = cols
+                previewIndexes = idxs
+                previewForeignKeys = fks
+                previewDDL = ddl
+            } else {
+                let ddl = try await backend.getObjectDDL(
+                    connectionId: connID,
+                    database: db,
+                    schema: schema,
+                    objectName: name,
+                    objectType: kind.rawValue
+                )
+                guard !Task.isCancelled, inspectedObjectTarget?.cacheKey == target.cacheKey else { return }
+                previewDDL = ddl
+            }
+        } catch {
+            guard !Task.isCancelled, inspectedObjectTarget?.cacheKey == target.cacheKey else { return }
+            previewError = error.localizedDescription
+        }
+        if inspectedObjectTarget?.cacheKey == target.cacheKey {
+            isLoadingPreview = false
         }
     }
 
@@ -371,12 +880,32 @@ struct InspectorPanelView: View {
 
     @ViewBuilder
     private var inspectorStructureView: some View {
-        let visibleColumns = appState.columns.filter { $0.name != "__dbx_ctid" && $0.name != "__dbx_rowid" }
-        let indexes = appState.activeTab?.indexes ?? []
-        let foreignKeys = appState.activeTab?.foreignKeys ?? []
-        if !visibleColumns.isEmpty && appState.activeProfile?.engine.isSQL == true {
+        let target = inspectedObjectTarget
+        let usingPreview = target != nil
+        let rawColumns = usingPreview ? previewColumns : appState.columns
+        let visibleColumns = rawColumns.filter { $0.name != "__dbx_ctid" && $0.name != "__dbx_rowid" }
+        let indexes = usingPreview ? previewIndexes : (appState.activeTab?.indexes ?? [])
+        let foreignKeys = usingPreview ? previewForeignKeys : (appState.activeTab?.foreignKeys ?? [])
+        let displayTableName = target?.name ?? appState.selectedTable ?? ""
+
+        if usingPreview && isLoadingPreview && visibleColumns.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载 \(displayTableName) 表结构…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if usingPreview, let target, target.kind != .table && target.kind != .view {
+            ContentUnavailableView(
+                "\(target.kind.displayName)无字段结构",
+                systemImage: target.kind.systemImage,
+                description: Text("请切换到「DDL」标签查看「\(target.name)」的定义语句。")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !visibleColumns.isEmpty && appState.activeProfile?.engine.isSQL == true {
             List {
-                Section("字段（\(appState.selectedTable ?? "") · \(visibleColumns.count) 列）") {
+                Section("字段（\(displayTableName) · \(visibleColumns.count) 列）") {
                     ForEach(visibleColumns) { col in
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 4) {
@@ -459,7 +988,7 @@ struct InspectorPanelView: View {
             ContentUnavailableView(
                 "暂无表结构",
                 systemImage: "tablecells",
-                description: Text("打开任意数据表后，可在此快速查看字段、索引与外键。")
+                description: Text("在对象列表中单击或打开任意数据表后，可在此快速查看字段、索引与外键。")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -467,7 +996,68 @@ struct InspectorPanelView: View {
 
     @ViewBuilder
     private var inspectorDDLView: some View {
-        if let tab = appState.activeTab, let table = tab.tableName {
+        if let target = inspectedObjectTarget {
+            VStack(spacing: 0) {
+                HStack {
+                    Text(target.name)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        Task { await loadPreviewForInspectedObject(force: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isLoadingPreview)
+                    .help("刷新 DDL")
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(previewDDL, forType: .string)
+                        appState.statusMessage = "已复制 \(target.name) 的 DDL 定义"
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(previewDDL.isEmpty)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(.bar)
+
+                Divider()
+
+                if isLoadingPreview && previewDDL.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在加载 \(target.name) 的 DDL…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let err = previewError, previewDDL.isEmpty {
+                    ContentUnavailableView(
+                        "加载 DDL 失败",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(err)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        Text(previewDDL.isEmpty ? "（未返回 DDL 定义）" : previewDDL)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                }
+            }
+        } else if let tab = appState.activeTab, let table = tab.tableName {
             VStack(spacing: 0) {
                 HStack {
                     Text(table)
@@ -510,7 +1100,7 @@ struct InspectorPanelView: View {
             ContentUnavailableView(
                 "暂无 DDL",
                 systemImage: "doc.plaintext",
-                description: Text("打开任意数据表后，可在此查看完整建表语句。")
+                description: Text("在对象列表中单击或打开任意对象后，可在此查看完整 DDL 定义。")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

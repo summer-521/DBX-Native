@@ -161,6 +161,8 @@ pub struct NativeColumnInfo {
     pub column_default: Option<String>,
     pub comment: Option<String>,
     pub extra: Option<String>,
+    pub character_set: Option<String>,
+    pub collation: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -2852,6 +2854,8 @@ impl DbxNativeEngine {
                 column_default: c.column_default,
                 comment: c.comment,
                 extra: c.extra,
+                character_set: c.character_set,
+                collation: c.collation,
             })
             .collect())
     }
