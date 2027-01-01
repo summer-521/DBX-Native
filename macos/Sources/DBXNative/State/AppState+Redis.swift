@@ -632,23 +632,28 @@ extension AppState {
     }
 
     func loadRedisServerInfo() async {
-        guard let id = selectedProfileID, let targetDB = selectedDatabase else { return }
+        guard let id = selectedProfileID, connectedIDs.contains(id) else { return }
         let dbIndex = currentRedisDBIndex
         let busyToken = beginBusy()
         errorMessage = nil
         defer { endBusy(busyToken) }
 
         do {
-            let output = try await backend.executeRedisCommand(
+            async let infoTask = backend.executeRedisCommand(
                 connectionId: id,
                 dbIndex: dbIndex,
                 command: "INFO"
             )
-            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            async let dbsTask = try? backend.listDatabases(connectionId: id)
+            let (output, refreshedDBs) = try await (infoTask, dbsTask)
+            guard selectedProfileID == id else { return }
             redisServerInfoRaw = output
+            if let refreshedDBs, !refreshedDBs.isEmpty {
+                databasesByConnection[id] = refreshedDBs
+            }
             statusMessage = "已刷新 Redis 服务器信息"
         } catch {
-            guard selectedProfileID == id, selectedDatabase == targetDB else { return }
+            guard selectedProfileID == id else { return }
             errorMessage = formatError(error)
             redisServerInfoRaw = "获取 INFO 失败：\(formatError(error))"
         }
@@ -1348,6 +1353,9 @@ extension AppState {
             appendRedisCLIEntry("redis> \(cmd)\n\(output)")
             redisCLIInput = ""
             statusMessage = "Redis 命令已执行"
+            if showInspector {
+                Task { await self.loadRedisServerInfo() }
+            }
         } catch {
             let elapsedMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
             let errText = formatError(error)

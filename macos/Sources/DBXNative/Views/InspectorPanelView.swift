@@ -25,6 +25,7 @@ struct InspectorPanelView: View {
     @State private var redisInspectorTab: RedisInspectorTab = .overview
     @State private var redisHistorySearch: String = ""
     @State private var redisHistoryCurrentConnOnly: Bool = true
+    @State private var redisInfoLoadingConnID: String? = nil
     @State private var expandedJSONKeys: Set<String> = []
     @State private var expandedHexKeys: Set<String> = []
     @State private var historySearch: String = ""
@@ -116,7 +117,7 @@ struct InspectorPanelView: View {
                 .controlSize(.small)
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
             .background(.bar)
 
             Divider()
@@ -146,21 +147,37 @@ struct InspectorPanelView: View {
         return map
     }
 
-    private func parsedRedisKeyspace(_ info: [String: String]) -> [(dbName: String, keys: Int, expires: Int)] {
-        var rows: [(dbIndex: Int, dbName: String, keys: Int, expires: Int)] = []
-        for (k, v) in info where k.hasPrefix("db") {
-            guard let dbNum = Int(k.dropFirst(2)) else { continue }
+    private func parsedRedisKeyspace(_ info: [String: String], connID: String?) -> [(dbName: String, keys: Int, expires: Int)] {
+        var byIndex: [Int: (dbName: String, keys: Int, expires: Int)] = [:]
+        for (rawK, v) in info {
+            let k = rawK.lowercased()
+            guard k.hasPrefix("db"), let dbNum = Int(k.dropFirst(2)) else { continue }
             var keysCount = 0
             var expiresCount = 0
             for part in v.split(separator: ",") {
                 let kv = part.split(separator: "=", maxSplits: 1)
                 guard kv.count == 2 else { continue }
-                if kv[0] == "keys", let n = Int(kv[1]) { keysCount = n }
-                if kv[0] == "expires", let n = Int(kv[1]) { expiresCount = n }
+                let field = kv[0].trimmingCharacters(in: .whitespaces)
+                let valStr = kv[1].trimmingCharacters(in: .whitespaces)
+                if field == "keys", let n = Int(valStr) { keysCount = n }
+                if field == "expires", let n = Int(valStr) { expiresCount = n }
             }
-            rows.append((dbNum, k, keysCount, expiresCount))
+            if keysCount > 0 {
+                byIndex[dbNum] = ("db\(dbNum)", keysCount, expiresCount)
+            }
         }
-        return rows.sorted { $0.dbIndex < $1.dbIndex }.map { ($0.dbName, $0.keys, $0.expires) }
+        // 同步合并侧边栏 listDatabases (INFO keyspace) 的非空库计数，防止部分代理/环境 INFO 省略 keyspace
+        if let connID, let dbs = appState.databasesByConnection[connID] {
+            for db in dbs {
+                guard let count = db.sizeBytes, count > 0 else { continue }
+                let lower = db.name.lowercased()
+                guard lower.hasPrefix("db"), let dbNum = Int(lower.dropFirst(2)) else { continue }
+                if byIndex[dbNum] == nil {
+                    byIndex[dbNum] = (db.name, Int(count), 0)
+                }
+            }
+        }
+        return byIndex.keys.sorted().compactMap { byIndex[$0] }
     }
 
     private func formatRedisUptime(_ secondsStr: String?) -> String {
@@ -176,9 +193,10 @@ struct InspectorPanelView: View {
     @ViewBuilder
     private var redisOverviewInspectorView: some View {
         let info = parsedRedisInfoMap()
-        let keyspace = parsedRedisKeyspace(info)
         let connID = appState.selectedProfileID
+        let keyspace = parsedRedisKeyspace(info, connID: connID)
         let isConnected = connID.map { appState.connectedIDs.contains($0) } ?? false
+        let isLoadingInfo = (redisInfoLoadingConnID != nil && redisInfoLoadingConnID == connID)
 
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -188,13 +206,22 @@ struct InspectorPanelView: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
-                    Task { await appState.loadRedisServerInfo() }
+                    Task {
+                        redisInfoLoadingConnID = connID
+                        await appState.loadRedisServerInfo()
+                        redisInfoLoadingConnID = nil
+                    }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if isLoadingInfo {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!isConnected || appState.isBusy)
+                .disabled(!isConnected || isLoadingInfo)
                 .help("刷新 Redis 服务器概览 (INFO)")
             }
             .padding(.horizontal, 10)
@@ -210,13 +237,20 @@ struct InspectorPanelView: View {
                     description: Text("连接 Redis 实例后，可在此查看实例运行概览与库分布。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if info.isEmpty {
+            } else if info.isEmpty && isLoadingInfo {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("正在读取 Redis 实例概览…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if info.isEmpty {
+                ContentUnavailableView(
+                    "暂无服务器概览",
+                    systemImage: "gauge.with.dots.needle.67percent",
+                    description: Text(appState.redisServerInfoRaw.isEmpty ? "点击右上角刷新按钮加载 Redis 实例信息。" : appState.redisServerInfoRaw)
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 let hits = Double(info["keyspace_hits"] ?? "") ?? 0
@@ -312,8 +346,11 @@ struct InspectorPanelView: View {
             }
         }
         .task(id: "\(connID ?? "")::\(isConnected)") {
-            if isConnected && appState.redisServerInfoRaw.isEmpty {
-                await appState.loadRedisServerInfo()
+            guard isConnected, let connID else { return }
+            redisInfoLoadingConnID = connID
+            await appState.loadRedisServerInfo()
+            if redisInfoLoadingConnID == connID {
+                redisInfoLoadingConnID = nil
             }
         }
     }
