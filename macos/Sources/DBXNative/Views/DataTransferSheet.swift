@@ -79,6 +79,16 @@ struct DataTransferSheet: View {
         !targetConnectionID.isEmpty && appState.connectedIDs.contains(targetConnectionID)
     }
 
+    private var isSameSourceAndTarget: Bool {
+        let trimmedTargetTable = targetTableName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selectedSourceTable.isEmpty, !trimmedTargetTable.isEmpty else { return false }
+        let sameConn = targetConnectionID == target.sourceConnectionID
+        let sameDB = targetDatabase == target.sourceDatabase
+        let sameSchema = (targetSchema ?? "") == (target.sourceSchema ?? "")
+        let sameTable = trimmedTargetTable.caseInsensitiveCompare(selectedSourceTable) == .orderedSame
+        return sameConn && sameDB && sameSchema && sameTable
+    }
+
     private var canStartTransfer: Bool {
         !isRunning
             && !selectedSourceTable.isEmpty
@@ -87,7 +97,10 @@ struct DataTransferSheet: View {
             && targetIsConnected
             && !targetDatabase.isEmpty
             && !targetTableName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isSameSourceAndTarget
     }
+
+    @State private var showRunningCloseConfirm: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -291,8 +304,11 @@ struct DataTransferSheet: View {
                 }
                 Spacer()
                 Button("关闭") {
-                    transferTask?.cancel()
-                    dismiss()
+                    if isRunning {
+                        showRunningCloseConfirm = true
+                    } else {
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -309,8 +325,34 @@ struct DataTransferSheet: View {
                 .disabled(!canStartTransfer)
             }
             .padding(14)
+            if isSameSourceAndTarget {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text("源表与目标表不能为同一连接、同一库下的同一张表，请修改目标表名或目标库。")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
         }
         .frame(width: 600, height: 610)
+        .interactiveDismissDisabled(isRunning)
+        .alert("数据传输正在进行中", isPresented: $showRunningCloseConfirm) {
+            Button("继续等待", role: .cancel) {}
+            Button("转入后台继续") {
+                runInBackgroundOnDismiss = true
+                dismiss()
+            }
+            Button("中止并关闭", role: .destructive) {
+                transferTask?.cancel()
+                dismiss()
+            }
+        } message: {
+            Text("当前正在向目标表传输数据。你可以转入后台继续执行，或中止本次传输。")
+        }
         .alert("确认清空目标表并覆盖？", isPresented: $showTruncateConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认清空并开始传输", role: .destructive) {

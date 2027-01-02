@@ -126,9 +126,9 @@ struct ContentView: View {
                         Image(systemName: "internaldrive.fill")
                             .font(.system(size: 36))
                             .foregroundStyle(Color.accentColor)
-                        Text("松开以打开 SQLite 数据库文件")
+                        Text("松开以打开 SQLite 或 SQL 文件")
                             .font(.headline)
-                        Text("支持 .db / .sqlite / .sqlite3")
+                        Text("支持 .db / .sqlite / .sqlite3 / .sql")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -179,6 +179,7 @@ struct ContentView: View {
                 Button {
                     appState.showBackgroundTasksPopover.toggle()
                 } label: {
+                    let hasFailedTask = appState.backgroundTasks.contains { $0.status == .failed }
                     HStack(spacing: 4) {
                         if appState.activeBackgroundTaskCount > 0 {
                             ProgressView().controlSize(.mini)
@@ -186,6 +187,14 @@ struct ContentView: View {
                                 .font(.caption.monospacedDigit().weight(.semibold))
                         } else {
                             Image(systemName: "tray.and.arrow.down")
+                                .overlay(alignment: .topTrailing) {
+                                    if hasFailedTask {
+                                        Circle()
+                                            .fill(.red)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: 2, y: -2)
+                                    }
+                                }
                         }
                     }
                 }
@@ -279,11 +288,11 @@ struct ContentView: View {
             .padding(.top, 4)
 
             HStack(spacing: 14) {
-                Label("支持拖入 .db / .sqlite / .sqlite3 文件", systemImage: "arrow.down.doc")
+                Label("支持拖入 .db / .sqlite / .sqlite3 / .sql 文件", systemImage: "arrow.down.doc")
                 Text("·")
                 Label("快速跳转 ⌘K", systemImage: "command")
                 Text("·")
-                Label("快捷键速查 ⌘/", systemImage: "keyboard")
+                Label("快捷键速查 ⌥⌘/", systemImage: "keyboard")
             }
             .font(.caption)
             .foregroundStyle(.tertiary)
@@ -535,13 +544,14 @@ private struct ShortcutCheatSheetView: View {
             ShortcutRow(keys: "⌘K", title: "全局快速跳转（表、库、查询与命令）"),
             ShortcutRow(keys: "⌘0", title: "聚焦侧边栏搜索框（↓ 进入树导航）"),
             ShortcutRow(keys: "⌥⌘I", title: "显示 / 隐藏右侧检查器"),
-            ShortcutRow(keys: "⌘/", title: "打开 / 关闭快捷键速查表"),
+            ShortcutRow(keys: "⌥⌘/", title: "打开 / 关闭快捷键速查表"),
             ShortcutRow(keys: "⌘,", title: "打开偏好设置"),
         ]),
         ShortcutGroup(title: "连接与标签页", icon: "square.stack", items: [
             ShortcutRow(keys: "⌘N", title: "新建数据库连接"),
             ShortcutRow(keys: "⌘T", title: "新建 SQL 查询标签页"),
-            ShortcutRow(keys: "⌘W", title: "关闭当前标签页"),
+            ShortcutRow(keys: "⌘W", title: "关闭当前标签页或窗口"),
+            ShortcutRow(keys: "⇧⌘W", title: "关闭当前窗口"),
             ShortcutRow(keys: "⇧⌘T", title: "重新打开刚关闭的标签页"),
             ShortcutRow(keys: "⇧⌘[ / ⇧⌘]", title: "切换到上一个 / 下一个标签页"),
             ShortcutRow(keys: "⌘1 – ⌘9", title: "直达第 1 至第 9 个标签页"),
@@ -552,6 +562,7 @@ private struct ShortcutCheatSheetView: View {
             ShortcutRow(keys: "⇧⌘↩", title: "执行编辑器中的全部 SQL"),
             ShortcutRow(keys: "⌘.", title: "中止当前正在执行的查询"),
             ShortcutRow(keys: "⌘E", title: "查看 EXPLAIN 执行计划"),
+            ShortcutRow(keys: "⌘/", title: "注释 / 取消注释当前行或选中 SQL"),
             ShortcutRow(keys: "⇧⌥F", title: "格式化选中或全部 SQL"),
             ShortcutRow(keys: "⌘L", title: "跳转到指定行与列"),
             ShortcutRow(keys: "⌘F / ⌥⌘F", title: "在编辑器中查找 / 查找并替换"),
@@ -629,7 +640,7 @@ private struct ContentViewAlertsModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .alert(
-                "高危 SQL 操作确认",
+                appState.activeProfile?.environment == .prod ? "[PROD] 高危 SQL 操作确认" : "高危 SQL 操作确认",
                 isPresented: Binding(
                     get: { appState.pendingDangerousSQL != nil },
                     set: { if !$0 { appState.cancelDangerousSQL() } }
@@ -650,7 +661,11 @@ private struct ContentViewAlertsModifier: ViewModifier {
                     Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
                 }
             } message: { snapshot in
-                Text(snapshot.reason)
+                if appState.activeProfile?.environment == .prod {
+                    Text("⚠️ 当前连接为生产环境 (PROD)，请务必核对后再执行！\n\n\(snapshot.reason)")
+                } else {
+                    Text(snapshot.reason)
+                }
             }
             .alert(
                 appState.pendingSSHHostKeyPrompt?.isChanged == true ? "SSH 主机指纹已变更" : "确认 SSH 主机指纹",

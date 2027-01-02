@@ -991,6 +991,47 @@ struct TableDesignerView: View {
                 selectedFieldID = draft.fields.first?.id
             }
         }
+        .onChange(of: focusedFieldID) { _, newID in
+            if let newID, selectedFieldID != newID {
+                selectedFieldID = newID
+            }
+        }
+    }
+
+    private func validateDraftBeforeSave() -> String? {
+        if draft.isNewTable && draft.tableName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请输入新表名称。"
+        }
+        var seenNames: Set<String> = []
+        for (idx, field) in draft.fields.enumerated() {
+            let trimmed = field.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                subTab = .fields
+                selectedFieldID = field.id
+                focusedFieldID = field.id
+                return "第 \(idx + 1) 行字段名称不能为空，请填写或删除该空行。"
+            }
+            let lower = trimmed.lowercased()
+            if !seenNames.insert(lower).inserted {
+                subTab = .fields
+                selectedFieldID = field.id
+                focusedFieldID = field.id
+                return "字段名「\(trimmed)」重复，请修改后再保存。"
+            }
+        }
+        for (idx, index) in draft.indexes.enumerated() {
+            let trimmedName = index.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cols = index.columnsText
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if trimmedName.isEmpty || cols.isEmpty {
+                subTab = .indexes
+                selectedIndexID = index.id
+                return "第 \(idx + 1) 条索引缺少名称或索引列，请补全或删除该索引。"
+            }
+        }
+        return nil
     }
 
     // MARK: - 顶部工具栏
@@ -998,6 +1039,10 @@ struct TableDesignerView: View {
     private var topToolbar: some View {
         HStack(spacing: 8) {
             Button {
+                if let validationError = validateDraftBeforeSave() {
+                    appState.errorMessage = validationError
+                    return
+                }
                 Task { await appState.saveTableDesigner(draft) }
             } label: {
                 Label("保存", systemImage: "square.and.arrow.down")
@@ -1005,7 +1050,12 @@ struct TableDesignerView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .keyboardShortcut("s", modifiers: .command)
-            .disabled(appState.isBusy || (draft.isNewTable && draft.tableName.trimmingCharacters(in: .whitespaces).isEmpty))
+            .disabled(
+                appState.isBusy
+                    || appState.isReadOnlyConnection(draft.connectionID)
+                    || (draft.isNewTable && draft.tableName.trimmingCharacters(in: .whitespaces).isEmpty)
+            )
+            .help(appState.isReadOnlyConnection(draft.connectionID) ? "只读连接已禁用保存表结构" : "保存表结构变更 (⌘S)")
 
             if subTab == .fields {
                 Button {
@@ -1995,6 +2045,27 @@ struct TableDesignerView: View {
 
             Divider()
 
+            let upperDDL = text.uppercased()
+            let hasDestructiveDDL = upperDDL.contains("DROP COLUMN")
+                || upperDDL.contains("DROP TABLE")
+                || upperDDL.contains("DROP INDEX")
+                || upperDDL.contains("DROP CONSTRAINT")
+                || upperDDL.contains("__DBX_REBUILD_")
+            if hasDestructiveDDL {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text("包含破坏性 DDL（如删除列/约束/索引或重建表），保存前请务必仔细核对以下语句。")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.red.opacity(0.08))
+                Divider()
+            }
+
             ScrollView {
                 Text(text)
                     .font(.body.monospaced())
@@ -2158,6 +2229,7 @@ private struct DesignerFieldRowItemView: View {
                         TextField("-", text: $field.length)
                             .textFieldStyle(.plain)
                             .font(.callout.monospacedDigit())
+                            .focused(focusedFieldID, equals: field.id)
                     } else {
                         Text("—")
                             .font(.callout)
@@ -2174,6 +2246,7 @@ private struct DesignerFieldRowItemView: View {
                         TextField("-", text: $field.decimals)
                             .textFieldStyle(.plain)
                             .font(.callout.monospacedDigit())
+                            .focused(focusedFieldID, equals: field.id)
                     } else {
                         Text("—")
                             .font(.callout)
@@ -2209,6 +2282,7 @@ private struct DesignerFieldRowItemView: View {
                 TextField("添加注释…", text: $field.comment)
                     .textFieldStyle(.plain)
                     .font(.callout)
+                    .focused(focusedFieldID, equals: field.id)
                     .padding(.horizontal, 8)
                     .frame(width: colWComment, alignment: .leading)
             }

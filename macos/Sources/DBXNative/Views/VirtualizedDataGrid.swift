@@ -1347,60 +1347,70 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
 
             if let value = displayValue {
-                // 超长单元格仅渲染前 200 字符并折叠换行，避免 O(N) count 扫描和 CoreText 排版大段 JSON/文本拖慢滚动
-                let formattedStr: String
-                if let cutoff = value.index(value.startIndex, offsetBy: 200, limitedBy: value.endIndex), cutoff < value.endIndex {
-                    formattedStr = (String(value[..<cutoff]) + "…")
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .replacingOccurrences(of: "\r", with: "")
-                } else if value.utf8.contains(10) || value.utf8.contains(13) {
-                    formattedStr = value
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .replacingOccurrences(of: "\r", with: "")
+                if value.isEmpty && !isExpr {
+                    textField.stringValue = "EMPTY"
+                    textField.font = Self.nullFont
+                    cell.normalTextColor = isStagedDelete
+                        ? .systemRed.withAlphaComponent(0.7)
+                        : (isDirty ? .systemOrange.withAlphaComponent(0.85) : .quaternaryLabelColor)
+                    cell.isPlaceholderText = true
+                    cell.toolTip = isStagedDelete ? "已标记待删除（空字符串 \"\"）" : "空字符串 \"\""
                 } else {
-                    formattedStr = value
-                }
-                let fkTarget = (!draft && !isStagedDelete) ? parent.foreignKeyTargets[colName.lowercased()] : nil
-                var rendered = isExpr ? "ƒ \(formattedStr)" : formattedStr
-                if fkTarget != nil {
-                    rendered += " ↗"
-                }
+                    // 超长单元格仅渲染前 200 字符并折叠换行，避免 O(N) count 扫描和 CoreText 排版大段 JSON/文本拖慢滚动
+                    let formattedStr: String
+                    if let cutoff = value.index(value.startIndex, offsetBy: 200, limitedBy: value.endIndex), cutoff < value.endIndex {
+                        formattedStr = (String(value[..<cutoff]) + "…")
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .replacingOccurrences(of: "\r", with: "")
+                    } else if value.utf8.contains(10) || value.utf8.contains(13) {
+                        formattedStr = value
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .replacingOccurrences(of: "\r", with: "")
+                    } else {
+                        formattedStr = value
+                    }
+                    let fkTarget = (!draft && !isStagedDelete) ? parent.foreignKeyTargets[colName.lowercased()] : nil
+                    var rendered = isExpr ? "ƒ \(formattedStr)" : formattedStr
+                    if fkTarget != nil {
+                        rendered += " ↗"
+                    }
 
-                let cellFont = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
-                textField.font = cellFont
-                let baseColor: NSColor = isStagedDelete
-                    ? .systemRed
-                    : (isExpr ? .systemPurple : (isDirty ? .systemOrange : (draft ? .systemGreen : (fkTarget != nil ? .linkColor : .labelColor))))
-                cell.normalTextColor = baseColor
-                cell.isPlaceholderText = false
+                    let cellFont = (isDirty || draft) ? Self.semiboldFont : Self.regularFont
+                    textField.font = cellFont
+                    let baseColor: NSColor = isStagedDelete
+                        ? .systemRed
+                        : (isExpr ? .systemPurple : (isDirty ? .systemOrange : (draft ? .systemGreen : (fkTarget != nil ? .linkColor : .labelColor))))
+                    cell.normalTextColor = baseColor
+                    cell.isPlaceholderText = false
 
-                if isStagedDelete {
-                    textField.attributedStringValue = NSAttributedString(
-                        string: rendered,
-                        attributes: [
-                            .font: cellFont,
-                            .foregroundColor: baseColor,
-                            .strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                        ]
-                    )
-                } else {
-                    textField.stringValue = rendered
-                }
+                    if isStagedDelete {
+                        textField.attributedStringValue = NSAttributedString(
+                            string: rendered,
+                            attributes: [
+                                .font: cellFont,
+                                .foregroundColor: baseColor,
+                                .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                            ]
+                        )
+                    } else {
+                        textField.stringValue = rendered
+                    }
 
-                var tipParts: [String] = []
-                if isStagedDelete {
-                    tipParts.append("已标记待删除（点击底部「提交修改」时统一执行 DELETE）")
+                    var tipParts: [String] = []
+                    if isStagedDelete {
+                        tipParts.append("已标记待删除（点击底部「提交修改」时统一执行 DELETE）")
+                    }
+                    if isExpr {
+                        tipParts.append("SQL 表达式模式（提交时将原样写入 SQL，不加引号）")
+                    }
+                    if let fk = fkTarget {
+                        tipParts.append("外键关联 → \(fk.referencedTable).\(fk.referencedColumn)\n按住 ⌘+点击 立即跳转筛选")
+                    }
+                    if let tsInfo = SmartValueInspector.detectUnixTimestamp(value, columnType: colType, columnName: colName) {
+                        tipParts.append(tsInfo.tooltipText)
+                    }
+                    cell.toolTip = tipParts.isEmpty ? nil : tipParts.joined(separator: "\n\n")
                 }
-                if isExpr {
-                    tipParts.append("SQL 表达式模式（提交时将原样写入 SQL，不加引号）")
-                }
-                if let fk = fkTarget {
-                    tipParts.append("外键关联 → \(fk.referencedTable).\(fk.referencedColumn)\n按住 ⌘+点击 立即跳转筛选")
-                }
-                if let tsInfo = SmartValueInspector.detectUnixTimestamp(value, columnType: colType, columnName: colName) {
-                    tipParts.append(tsInfo.tooltipText)
-                }
-                cell.toolTip = tipParts.isEmpty ? nil : tipParts.joined(separator: "\n\n")
             } else {
                 textField.stringValue = draft ? "DEFAULT / NULL" : "NULL"
                 textField.font = Self.nullFont

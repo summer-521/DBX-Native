@@ -27,6 +27,7 @@ struct RunSQLFileSheet: View {
     @State private var wrapInTransaction: Bool = false
 
     @State private var isRunning: Bool = false
+    @State private var showRunningCloseConfirm: Bool = false
     @State private var isFinished: Bool = false
     @State private var wasCancelled: Bool = false
     @State private var bytesRead: Int64 = 0
@@ -220,9 +221,10 @@ struct RunSQLFileSheet: View {
 
                 Button("关闭") {
                     if isRunning {
-                        cancelExecution()
+                        showRunningCloseConfirm = true
+                    } else {
+                        dismiss()
                     }
-                    dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -239,6 +241,16 @@ struct RunSQLFileSheet: View {
             .background(.bar)
         }
         .frame(width: 640, height: 480)
+        .interactiveDismissDisabled(isRunning)
+        .alert("SQL 文件正在执行中", isPresented: $showRunningCloseConfirm) {
+            Button("继续执行", role: .cancel) {}
+            Button("中止并关闭", role: .destructive) {
+                cancelExecution()
+                dismiss()
+            }
+        } message: {
+            Text("当前仍有 SQL 脚本正在执行。关闭窗口将中止后续语句的执行，确定要中止吗？")
+        }
         .onAppear {
             if selectedURL == nil {
                 pickSQLFile()

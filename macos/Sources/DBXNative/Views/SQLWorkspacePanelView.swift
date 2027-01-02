@@ -829,8 +829,9 @@ struct SQLWorkspacePanelView: View {
 
     private var sqlTabBar: some View {
         HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
+            ScrollViewReader { scrollProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
                 HStack(spacing: 6) {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 11.5))
@@ -893,6 +894,7 @@ struct SQLWorkspacePanelView: View {
                         appState.showingObjectBrowser = false
                         appState.activeDesignerID = draft.id
                     }
+                    .id(draft.id)
                 }
 
                 ForEach(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }) { tab in
@@ -927,9 +929,13 @@ struct SQLWorkspacePanelView: View {
                                 .background(Color.orange, in: Capsule())
                                 .help("存在未提交的手动事务，请注意及时提交或回滚")
                         }
-                        if !tab.pendingEdits.isEmpty || !tab.pendingInserts.isEmpty || tab.isModified {
+                        if tab.hasAnyPendingGridChanges || tab.isModified {
                             Circle()
-                                .fill(tab.isModified ? .orange : (tab.pendingEdits.isEmpty ? .green : .orange))
+                                .fill(
+                                    !tab.pendingDeletes.isEmpty
+                                        ? .red
+                                        : (tab.isModified || !tab.pendingEdits.isEmpty ? .orange : .green)
+                                )
                                 .frame(width: 6, height: 6)
                         }
                         if !tab.isPinned {
@@ -1037,24 +1043,44 @@ struct SQLWorkspacePanelView: View {
                         }
                         .disabled(!hasAnyUnpinned)
                     }
-                }
-
-                if let connID = appState.selectedProfileID {
-                    Button {
-                        appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(.plain)
-                    .help("新建查询标签页 (⌘T)")
-                    .accessibilityLabel("新建查询标签页")
+                    .id(tab.id)
                 }
             }
                 .padding(.horizontal, 8)
                 .frame(height: 36)
+                }
+                .onChange(of: appState.activeTabID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            scrollProxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+                .onChange(of: appState.activeDesignerID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            scrollProxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+            }
+
+            if let connID = appState.selectedProfileID {
+                Divider()
+                    .frame(height: 16)
+                    .padding(.horizontal, 2)
+                Button {
+                    appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 4)
+                .help("新建查询标签页 (⌘T)")
+                .accessibilityLabel("新建查询标签页")
             }
 
             if let profile = appState.activeProfile,

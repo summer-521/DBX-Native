@@ -40,6 +40,16 @@ struct CellDetailEditorSheet: View {
     @State private var cachedBinaryPayload: BinaryPayloadInfo? = nil
     @State private var stagedBinaryExpression: String? = nil
     @State private var inspectDebounceTask: Task<Void, Never>? = nil
+    @State private var showDiscardConfirm: Bool = false
+
+    private var hasUnsavedChanges: Bool {
+        guard request.isEditable else { return false }
+        if stagedBinaryExpression != nil { return true }
+        if request.initialValue == nil {
+            return !isNull
+        }
+        return isNull || text != request.initialValue
+    }
 
     private var looksLikeJSON: Bool {
         SmartValueInspector.looksLikeJSON(text)
@@ -444,12 +454,16 @@ struct CellDetailEditorSheet: View {
                 Spacer()
 
                 Button("关闭") {
-                    dismiss()
+                    if hasUnsavedChanges {
+                        showDiscardConfirm = true
+                    } else {
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
 
                 if request.isEditable {
-                    Button("应用修改") {
+                    Button("应用修改 (⌘↩)") {
                         if !isNull, let expr = stagedBinaryExpression, let onSaveExpression {
                             onSaveExpression(expr)
                         } else {
@@ -458,13 +472,22 @@ struct CellDetailEditorSheet: View {
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.return, modifiers: .command)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
         .frame(minWidth: 600, idealWidth: 700, minHeight: 420, idealHeight: 520)
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .alert("放弃未应用的修改？", isPresented: $showDiscardConfirm) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃并关闭", role: .destructive) {
+                dismiss()
+            }
+        } message: {
+            Text("当前单元格内容已修改但尚未应用到表格，关闭窗口将丢失本次编辑。")
+        }
         .onAppear {
             if let val = request.initialValue {
                 isNull = false

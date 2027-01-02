@@ -17,6 +17,7 @@ struct JumpToTableSheet: View {
     @State private var searchText: String = ""
     @State private var allTables: [TableNode] = []
     @State private var isLoadingTables: Bool = true
+    @State private var loadTablesError: String? = nil
     @State private var selectedTableName: String = ""
     @State private var targetColumns: [ColumnMetadata] = []
     @State private var isLoadingColumns: Bool = false
@@ -107,7 +108,11 @@ struct JumpToTableSheet: View {
                     .font(.callout)
                     .focused($isSearchFocused)
                     .onSubmit {
-                        if let first = filteredTables.first {
+                        if !selectedTableName.isEmpty,
+                           filteredTables.contains(where: { $0.name == selectedTableName })
+                        {
+                            performJump()
+                        } else if let first = filteredTables.first {
                             selectedTableName = first.name
                             performJump()
                         }
@@ -135,6 +140,25 @@ struct JumpToTableSheet: View {
                     Text("正在加载数据表列表…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let loadTablesError {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text("加载数据表失败")
+                        .font(.callout.weight(.medium))
+                    Text(loadTablesError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Button("重试") {
+                        Task { await loadTables() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredTables.isEmpty {
@@ -267,6 +291,7 @@ struct JumpToTableSheet: View {
 
     private func loadTables() async {
         isLoadingTables = true
+        loadTablesError = nil
         defer { isLoadingTables = false }
 
         let cachedObjects = appState.objects(
@@ -277,12 +302,18 @@ struct JumpToTableSheet: View {
         )
         if !cachedObjects.isEmpty {
             allTables = cachedObjects.map { TableNode(name: $0.name, tableType: "BASE TABLE", comment: $0.comment) }
-        } else if let loaded = try? await appState.backend.listTables(
-            connectionId: request.connectionID,
-            database: request.database,
-            schema: request.schema
-        ) {
-            allTables = loaded.filter { !$0.tableType.uppercased().contains("VIEW") }
+        } else {
+            do {
+                let loaded = try await appState.backend.listTables(
+                    connectionId: request.connectionID,
+                    database: request.database,
+                    schema: request.schema
+                )
+                allTables = loaded.filter { !$0.tableType.uppercased().contains("VIEW") }
+            } catch {
+                allTables = []
+                loadTablesError = error.localizedDescription
+            }
         }
 
         if let first = filteredTables.first {

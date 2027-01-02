@@ -1700,6 +1700,96 @@ final class AppState {
         persistConnectionGroups()
     }
 
+    func requestDisconnectAllConnections() {
+        let targets = profiles.filter { connectedIDs.contains($0.id) }
+        requestDisconnectMultiple(targets: targets, doneMessage: "已关闭所有连接")
+    }
+
+    func requestDisconnectGroup(id: String) {
+        let targets = profiles(inGroup: id).filter { connectedIDs.contains($0.id) }
+        let doneMsg: String
+        if let gName = connectionGroups.first(where: { $0.id == id })?.name {
+            doneMsg = "已关闭分组「\(gName)」内连接"
+        } else {
+            doneMsg = "已关闭组内连接"
+        }
+        requestDisconnectMultiple(targets: targets, doneMessage: doneMsg)
+    }
+
+    private func requestDisconnectMultiple(targets: [ConnectionProfile], doneMessage: String) {
+        guard !targets.isEmpty else { return }
+        let targetIDs = Set(targets.map(\.id))
+        let openTxTabs = sqlTabs.filter {
+            targetIDs.contains($0.connectionID) && $0.hasUncommittedManualTransaction
+        }
+        if !openTxTabs.isEmpty {
+            let names = openTxTabs.prefix(3).map(\.title).joined(separator: "、")
+            let suffix = openTxTabs.count > 3 ? " 等 \(openTxTabs.count) 个标签页" : ""
+            pendingTransactionPrompt = PendingTransactionPrompt(
+                title: "存在未提交的手动事务",
+                message: "待关闭的连接中（\(names)\(suffix)）仍有未提交的手动事务。断开连接前请选择提交或回滚这些事务：",
+                actionName: "批量断开连接",
+                onCommitAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        let ok = await self.commitTransaction(tabID: tab.id, reopen: false)
+                        if !ok { return }
+                    }
+                    for profile in targets {
+                        await self.disconnect(profile: profile)
+                    }
+                    self.statusMessage = doneMessage
+                },
+                onRollbackAndProceed: { [weak self] in
+                    guard let self else { return }
+                    for tab in openTxTabs {
+                        await self.rollbackTransaction(tabID: tab.id, reopen: false)
+                    }
+                    for profile in targets {
+                        await self.disconnect(profile: profile)
+                    }
+                    self.statusMessage = doneMessage
+                }
+            )
+            return
+        }
+
+        let dirtyGridTabs = sqlTabs.filter {
+            targetIDs.contains($0.connectionID) && $0.hasAnyPendingGridChanges
+        }
+        let dirtyDesigners = designerTabs.filter {
+            targetIDs.contains($0.connectionID) && $0.hasUnsavedChanges
+        }
+        let dirtySQLTabs = sqlTabs.filter {
+            targetIDs.contains($0.connectionID) && $0.isModified
+        }
+        if !dirtyGridTabs.isEmpty || !dirtyDesigners.isEmpty || !dirtySQLTabs.isEmpty {
+            var parts: [String] = []
+            if !dirtyGridTabs.isEmpty { parts.append("\(dirtyGridTabs.count) 个表格修改") }
+            if !dirtyDesigners.isEmpty { parts.append("\(dirtyDesigners.count) 个表设计器修改") }
+            if !dirtySQLTabs.isEmpty { parts.append("\(dirtySQLTabs.count) 个未保存的 SQL 文件/查询") }
+            pendingGridDiscardPrompt = PendingGridDiscardPrompt(
+                actionName: "批量断开连接",
+                message: "待关闭的连接下仍有 \(parts.joined(separator: "、"))。断开连接不会自动提交这些更改，确定继续吗？",
+                onDiscard: { [weak self] in
+                    guard let self else { return }
+                    for profile in targets {
+                        await self.disconnect(profile: profile)
+                    }
+                    self.statusMessage = doneMessage
+                }
+            )
+            return
+        }
+
+        Task {
+            for profile in targets {
+                await disconnect(profile: profile)
+            }
+            statusMessage = doneMessage
+        }
+    }
+
     func disconnectAllConnections() async {
         let targets = profiles.filter { connectedIDs.contains($0.id) }
         for profile in targets {

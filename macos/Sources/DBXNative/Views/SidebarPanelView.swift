@@ -424,7 +424,7 @@ struct SidebarPanelView: View {
                     appState.beginCreateConnection()
                 }
                 Button("关闭所有连接") {
-                    Task { await appState.disconnectAllConnections() }
+                    appState.requestDisconnectAllConnections()
                 }
                 .disabled(appState.connectedIDs.isEmpty)
 
@@ -512,7 +512,7 @@ struct SidebarPanelView: View {
                 }
                 if hasConnectedMember {
                     Button("关闭组内连接") {
-                        Task { await appState.disconnectGroup(id: group.id) }
+                        appState.requestDisconnectGroup(id: group.id)
                     }
                 }
                 Divider()
@@ -961,6 +961,7 @@ struct SidebarPanelView: View {
                         database: db.name
                     )
                 }
+                .disabled(profile.isReadOnly)
             }
         }
     }
@@ -1019,6 +1020,7 @@ struct SidebarPanelView: View {
                 Button("新建表") {
                     appState.openNewTableDesigner(connection: profile, database: db.name, schema: schema)
                 }
+                .disabled(profile.isReadOnly)
                 Menu("新建对象模板") {
                     Button("新建视图 (CREATE VIEW)") {
                         appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .view)
@@ -1033,6 +1035,7 @@ struct SidebarPanelView: View {
                         appState.openNewObjectTemplate(connectionID: profile.id, database: db.name, schema: schema, kind: .sequence)
                     }
                 }
+                .disabled(profile.isReadOnly)
                 Button("新建 SQL 查询") {
                     appState.openNewQuery(connectionID: profile.id, database: db.name, schema: schema)
                 }
@@ -1040,6 +1043,7 @@ struct SidebarPanelView: View {
                 Button("运行 SQL 文件…") {
                     Task { await appState.runSQLFile(connectionID: profile.id, database: db.name, schema: schema) }
                 }
+                .disabled(profile.isReadOnly)
                 Menu("转储 SQL 文件") {
                     Button("结构和数据…") {
                         Task { await appState.dumpSQLFile(connectionID: profile.id, database: db.name, schema: schema, tableName: nil, includeData: true) }
@@ -1219,6 +1223,7 @@ struct SidebarPanelView: View {
                                 Button("设计表（编辑表结构）") {
                                     Task { await appState.openEditTableDesigner(connection: profile, database: db.name, schema: schema, tableName: entry.tableName) }
                                 }
+                                .disabled(profile.isReadOnly)
                             }
                             Divider()
                             Button("取消收藏") {
@@ -1530,10 +1535,12 @@ struct SidebarPanelView: View {
                     Button("新建表") {
                         appState.openNewTableDesigner(connection: conn, database: database, schema: schema)
                     }
+                    .disabled(conn.isReadOnly)
                     Divider()
                     Button("运行 SQL 文件…") {
                         Task { await appState.runSQLFile(connectionID: connectionID, database: database, schema: schema) }
                     }
+                    .disabled(conn.isReadOnly)
                     Menu("转储 SQL 文件") {
                         Button("结构和数据…") {
                             Task { await appState.dumpSQLFile(connectionID: connectionID, database: database, schema: schema, tableName: nil, includeData: true) }
@@ -1808,7 +1815,7 @@ private struct SidebarRowView<Label: View>: View {
         .onTapGesture {
             let clickCount = NSApp.currentEvent?.clickCount ?? 1
             let now = Date()
-            let isDouble = clickCount >= 2 || (lastClickTime.map { now.timeIntervalSince($0) < 0.28 } ?? false)
+            let isDouble = clickCount >= 2 || (lastClickTime.map { now.timeIntervalSince($0) < NSEvent.doubleClickInterval } ?? false)
             lastClickTime = isDouble ? nil : now
             if isDouble, let onDoubleClick {
                 onDoubleClick()

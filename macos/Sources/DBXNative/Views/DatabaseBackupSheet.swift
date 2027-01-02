@@ -46,6 +46,7 @@ struct DatabaseBackupSheet: View {
     @State private var largeTableThreshold: Int64 = 100_000
 
     @State private var isRunning: Bool = false
+    @State private var showRunningCloseConfirm: Bool = false
     @State private var runInBackgroundOnDismiss: Bool = false
     @State private var backupTask: Task<Void, Never>? = nil
     @State private var completedTables: Int = 0
@@ -310,8 +311,11 @@ struct DatabaseBackupSheet: View {
                 }
                 Spacer()
                 Button("关闭") {
-                    cancelBackup()
-                    dismiss()
+                    if isRunning {
+                        showRunningCloseConfirm = true
+                    } else {
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -326,6 +330,20 @@ struct DatabaseBackupSheet: View {
             .padding(14)
         }
         .frame(minWidth: 780, minHeight: 560)
+        .interactiveDismissDisabled(isRunning)
+        .alert("数据库备份正在进行中", isPresented: $showRunningCloseConfirm) {
+            Button("继续等待", role: .cancel) {}
+            Button("转入后台继续") {
+                runInBackgroundOnDismiss = true
+                dismiss()
+            }
+            Button("中止并关闭", role: .destructive) {
+                cancelBackup()
+                dismiss()
+            }
+        } message: {
+            Text("当前正在导出数据库备份。你可以转入后台继续执行，或中止本次备份（未完成文件将以 .partial 后缀保留）。")
+        }
         .task(id: target.id) {
             await loadTablesAndEstimates()
         }
@@ -462,11 +480,19 @@ struct DatabaseBackupSheet: View {
             detail: "正在初始化备份文件…"
         )
 
+        let partialURL = url.appendingPathExtension("partial")
+
         let task = Task {
             do {
-                FileManager.default.createFile(atPath: url.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: url)
-                defer { try? handle.close() }
+                try? FileManager.default.removeItem(at: partialURL)
+                FileManager.default.createFile(atPath: partialURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: partialURL)
+                var handleClosed = false
+                defer {
+                    if !handleClosed {
+                        try? handle.close()
+                    }
+                }
 
                 @MainActor
                 func writeChunk(_ text: String) throws {
@@ -607,6 +633,13 @@ struct DatabaseBackupSheet: View {
                     }
                 }
 
+                try handle.close()
+                handleClosed = true
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+                try FileManager.default.moveItem(at: partialURL, to: url)
+
                 let doneMsg = "备份完成！共导出 \(completedTables) 张表、\(exportedRowCount) 行数据。"
                 isRunning = false
                 currentTableName = ""
@@ -615,12 +648,12 @@ struct DatabaseBackupSheet: View {
                 appState.finishBackgroundTask(bgTaskID, status: .completed, detail: "\(url.lastPathComponent) · \(doneMsg)")
             } catch is CancellationError {
                 isRunning = false
-                let cancelMsg = "备份已由用户中止（已完成 \(completedTables)/\(totalSelectedTables) 张表）。"
+                let cancelMsg = "备份已由用户中止（已完成 \(completedTables)/\(totalSelectedTables) 张表，未完成文件已保留为 \(partialURL.lastPathComponent)）。"
                 statusText = cancelMsg
                 appState.finishBackgroundTask(bgTaskID, status: .cancelled, detail: cancelMsg)
             } catch {
                 isRunning = false
-                let err = "备份失败：\(appState.formatError(error))"
+                let err = "备份失败：\(appState.formatError(error))（未完成文件：\(partialURL.lastPathComponent)）"
                 errorText = err
                 appState.finishBackgroundTask(bgTaskID, status: .failed, detail: err)
             }

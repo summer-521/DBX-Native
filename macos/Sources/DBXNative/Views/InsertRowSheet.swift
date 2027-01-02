@@ -197,6 +197,30 @@ struct InsertRowSheet: View {
                 }
             }
 
+            if let err = appState.errorMessage, !err.isEmpty {
+                Divider()
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        appState.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.08))
+            }
+
             Divider()
 
             HStack {
@@ -208,6 +232,7 @@ struct InsertRowSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("插入数据") {
                     Task {
+                        appState.errorMessage = nil
                         await appState.insertRow(
                             values: fieldValues,
                             nullColumns: nullColumns,

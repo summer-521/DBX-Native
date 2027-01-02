@@ -766,10 +766,17 @@ struct InspectorPanelView: View {
                                     .font(.callout.monospaced())
                                 } else if let val = rawVal {
                                     let colType = idx < result.columnTypes.count ? result.columnTypes[idx] : ""
-                                    Text(val)
-                                        .font(.callout.monospaced())
-                                        .lineLimit(6)
-                                        .textSelection(.enabled)
+                                    if val.isEmpty {
+                                        Text("EMPTY")
+                                            .font(.callout.italic().monospaced())
+                                            .foregroundStyle(.tertiary)
+                                            .help("空字符串 \"\"")
+                                    } else {
+                                        Text(val)
+                                            .font(.callout.monospaced())
+                                            .lineLimit(6)
+                                            .textSelection(.enabled)
+                                    }
 
                                     if let ts = SmartValueInspector.detectUnixTimestamp(val, columnType: colType, columnName: colName) {
                                         HStack(spacing: 5) {
@@ -1294,9 +1301,10 @@ struct InspectorPanelView: View {
                             }
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
-                            .onTapGesture {
+                            .onTapGesture(count: 2) {
                                 appState.loadHistoryIntoEditor(item)
                             }
+                            .help("双击回填到当前编辑器，或点击右侧按钮在新标签页打开")
                             .contextMenu {
                                 Button("回填到当前编辑器") {
                                     appState.loadHistoryIntoEditor(item)
@@ -1328,7 +1336,7 @@ struct InspectorPanelView: View {
                 ContentUnavailableView(
                     appState.queryHistory.isEmpty ? "暂无查询历史" : "无匹配的历史记录",
                     systemImage: "clock",
-                    description: Text(appState.queryHistory.isEmpty ? "执行 SQL 后会记录在这里，点击即可回填到编辑器。" : "尝试调整搜索关键词或筛选条件。")
+                    description: Text(appState.queryHistory.isEmpty ? "执行 SQL 后会记录在这里，双击或右键可回填到编辑器。" : "尝试调整搜索关键词或筛选条件。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

@@ -218,6 +218,7 @@ struct ObjectBrowserView: View {
                            let connID = appState.selectedProfileID,
                            let db = appState.selectedDatabase {
                             let schema = appState.selectedSchema
+                            let isReadOnly = appState.isReadOnlyConnection(connID)
                             Menu("复制表") {
                                 Button("仅结构") {
                                     Task { await appState.duplicateTable(connectionID: connID, database: db, schema: schema, tableName: item.name, includeData: false) }
@@ -226,15 +227,17 @@ struct ObjectBrowserView: View {
                                     Task { await appState.duplicateTable(connectionID: connID, database: db, schema: schema, tableName: item.name, includeData: true) }
                                 }
                             }
+                            .disabled(isReadOnly)
                             Divider()
                             Button("生成 Mock 测试数据…") {
                                 appState.mockDataTarget = MockDataTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
+                            .disabled(isReadOnly)
                             Button("导入向导 (CSV / Excel / JSON / TXT)…") {
                                 guard !appState.blockIfSQLReadOnly(connID, action: "导入数据") else { return }
                                 appState.importTarget = ImportTarget(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
-                            .disabled(appState.isReadOnlyConnection(connID))
+                            .disabled(isReadOnly)
                             Menu("导出向导") {
                                 Button("导出为 CSV…") {
                                     Task { await appState.exportTableData(connectionID: connID, database: db, schema: schema, tableName: item.name, format: .csv) }
@@ -279,35 +282,44 @@ struct ObjectBrowserView: View {
                                     }
                                 }
                             }
+                            .disabled(isReadOnly)
                             Divider()
                             Button("清空表 (DELETE)", role: .destructive) {
                                 appState.requestClearTable(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
+                            .disabled(isReadOnly)
                             Button("截断表 (TRUNCATE)", role: .destructive) {
                                 appState.requestTruncateTable(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
+                            .disabled(isReadOnly)
                             Button("删除表 (DROP)", role: .destructive) {
                                 appState.requestDropTable(connectionID: connID, database: db, schema: schema, tableName: item.name)
                             }
+                            .disabled(isReadOnly)
                         } else if let connID = appState.selectedProfileID, let db = appState.selectedDatabase {
+                            let isReadOnly = appState.isReadOnlyConnection(connID)
                             if item.kind == .view, item.engine?.uppercased().contains("MATERIALIZED") == true {
                                 Divider()
                                 Button("刷新物化视图 (REFRESH)") {
                                     Task { await appState.refreshMaterializedView(connectionID: connID, database: db, schema: appState.selectedSchema, viewName: item.name, concurrently: false) }
                                 }
+                                .disabled(isReadOnly)
                                 Button("并发刷新物化视图 (CONCURRENTLY)") {
                                     Task { await appState.refreshMaterializedView(connectionID: connID, database: db, schema: appState.selectedSchema, viewName: item.name, concurrently: true) }
                                 }
+                                .disabled(isReadOnly)
                             } else if item.kind == .sequence {
                                 Divider()
                                 Button("重置序列值为 1 (setval)") {
                                     Task { await appState.resetSequenceValue(connectionID: connID, database: db, schema: appState.selectedSchema, sequenceName: item.name, newValue: 1) }
                                 }
+                                .disabled(isReadOnly)
                             }
                             Divider()
                             Button("删除\(item.kind.displayName) (DROP)", role: .destructive) {
                                 appState.requestDropObject(connectionID: connID, database: db, schema: appState.selectedSchema, object: item)
                             }
+                            .disabled(isReadOnly)
                         }
                     }
                 } primaryAction: { ids in

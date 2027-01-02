@@ -112,7 +112,25 @@ struct BackgroundTaskCenterPopover: View {
             }
 
             if isExpanded && !task.logs.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        if task.logs.count > 20 {
+                            Text("仅显示最近 20 条（共 \(task.logs.count) 条）")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(task.logs.joined(separator: "\n"), forType: .string)
+                            appState.statusMessage = "已复制任务完整日志"
+                        } label: {
+                            Label("复制日志", systemImage: "doc.on.doc")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
                     ForEach(Array(task.logs.suffix(20).enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 10.5, design: .monospaced))

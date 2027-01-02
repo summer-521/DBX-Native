@@ -142,59 +142,7 @@ struct DBXNativeApp: App {
                         appState.flushPendingPersistence()
                     }
                     appDelegate.onShouldTerminate = { [appState] in
-                        let activeTxTabs = appState.sqlTabs.filter(\.hasUncommittedManualTransaction)
-                        if !activeTxTabs.isEmpty {
-                            let alert = NSAlert()
-                            alert.alertStyle = .warning
-                            alert.messageText = "存在 \(activeTxTabs.count) 个未提交的手动事务"
-                            alert.informativeText = "退出应用将关闭数据库连接，请先选择如何处理未提交的事务。"
-                            alert.addButton(withTitle: "提交并退出")
-                            alert.addButton(withTitle: "回滚并退出")
-                            alert.addButton(withTitle: "取消")
-                            let resp = alert.runModal()
-                            switch resp {
-                            case .alertFirstButtonReturn:
-                                Task { @MainActor in
-                                    for tab in activeTxTabs {
-                                        _ = await appState.commitTransaction(tabID: tab.id, reopen: false)
-                                    }
-                                    appState.flushPendingPersistence()
-                                    NSApp.reply(toApplicationShouldTerminate: true)
-                                }
-                                return .terminateLater
-                            case .alertSecondButtonReturn:
-                                Task { @MainActor in
-                                    for tab in activeTxTabs {
-                                        await appState.rollbackTransaction(tabID: tab.id, reopen: false)
-                                    }
-                                    appState.flushPendingPersistence()
-                                    NSApp.reply(toApplicationShouldTerminate: true)
-                                }
-                                return .terminateLater
-                            default:
-                                return .terminateCancel
-                            }
-                        }
-
-                        let dirtyGridCount = appState.sqlTabs.filter(\.hasAnyPendingGridChanges).count
-                        let dirtyDesignerCount = appState.designerTabs.filter(\.hasUnsavedChanges).count
-                        let dirtySQLCount = appState.sqlTabs.filter(\.isModified).count
-                        if dirtyGridCount > 0 || dirtyDesignerCount > 0 || dirtySQLCount > 0 {
-                            var parts: [String] = []
-                            if dirtyGridCount > 0 { parts.append("\(dirtyGridCount) 个数据表有未提交修改") }
-                            if dirtyDesignerCount > 0 { parts.append("\(dirtyDesignerCount) 个表设计器未保存") }
-                            if dirtySQLCount > 0 { parts.append("\(dirtySQLCount) 个 SQL 文件/查询未保存") }
-                            let alert = NSAlert()
-                            alert.alertStyle = .warning
-                            alert.messageText = "存在未保存的更改"
-                            alert.informativeText = parts.joined(separator: "、") + "。确定要放弃未保存更改并退出吗？"
-                            alert.addButton(withTitle: "仍然退出")
-                            alert.addButton(withTitle: "取消")
-                            if alert.runModal() != .alertFirstButtonReturn {
-                                return .terminateCancel
-                            }
-                        }
-                        return .terminateNow
+                        Self.handleShouldTerminate(appState: appState)
                     }
                     appState.applyAppearance()
                 }
@@ -235,15 +183,30 @@ struct DBXNativeApp: App {
 
                 Divider()
 
-                Button("关闭当前标签页") {
-                    if let designerID = appState.activeDesignerID {
-                        appState.closeDesignerTab(designerID)
-                    } else if let tabID = appState.activeTabID {
-                        appState.closeTab(tabID)
+                Button("关闭当前标签页或窗口") {
+                    let keyWindow = NSApp.keyWindow
+                    let isMainWorkspaceWindow = keyWindow != nil && keyWindow == NSApp.mainWindow
+                        && !(keyWindow?.identifier?.rawValue.contains("settings") == true)
+                        && !(keyWindow?.identifier?.rawValue.contains("erd-window") == true)
+                        && !(keyWindow?.identifier?.rawValue.contains("detached-sql-tab") == true)
+                    if isMainWorkspaceWindow {
+                        if let designerID = appState.activeDesignerID {
+                            appState.closeDesignerTab(designerID)
+                            return
+                        }
+                        if let tabID = appState.activeTabID {
+                            appState.closeTab(tabID)
+                            return
+                        }
                     }
+                    keyWindow?.performClose(nil)
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(appState.activeDesignerID == nil && appState.activeTabID == nil)
+
+                Button("关闭窗口") {
+                    NSApp.keyWindow?.performClose(nil)
+                }
+                .keyboardShortcut("w", modifiers: [.shift, .command])
 
                 Button("重新打开关闭的标签页") {
                     appState.reopenLastClosedTab()
@@ -409,7 +372,7 @@ struct DBXNativeApp: App {
                 Button("快捷键速查表…") {
                     appState.showShortcutCheatSheet.toggle()
                 }
-                .keyboardShortcut("/", modifiers: .command)
+                .keyboardShortcut("/", modifiers: [.option, .command])
 
                 Button("生成数据库文档 (Markdown / HTML)…") {
                     if let connID = appState.selectedProfileID,
@@ -469,7 +432,7 @@ struct DBXNativeApp: App {
                         appState.processMonitorConnection = active
                     }
                 }
-                .disabled(appState.activeProfile == nil)
+                .disabled(appState.activeProfile == nil || appState.activeProfile?.engine == .sqlite)
             }
         }
 
@@ -499,62 +462,70 @@ struct DBXNativeApp: App {
                         appState.flushPendingPersistence()
                     }
                     appDelegate.onShouldTerminate = { [appState] in
-                        let activeTxTabs = appState.sqlTabs.filter(\.hasUncommittedManualTransaction)
-                        if !activeTxTabs.isEmpty {
-                            let alert = NSAlert()
-                            alert.alertStyle = .warning
-                            alert.messageText = "存在 \(activeTxTabs.count) 个未提交的手动事务"
-                            alert.informativeText = "退出应用将关闭数据库连接，请先选择如何处理未提交的事务。"
-                            alert.addButton(withTitle: "提交并退出")
-                            alert.addButton(withTitle: "回滚并退出")
-                            alert.addButton(withTitle: "取消")
-                            let resp = alert.runModal()
-                            switch resp {
-                            case .alertFirstButtonReturn:
-                                Task { @MainActor in
-                                    for tab in activeTxTabs {
-                                        _ = await appState.commitTransaction(tabID: tab.id, reopen: false)
-                                    }
-                                    appState.flushPendingPersistence()
-                                    NSApp.reply(toApplicationShouldTerminate: true)
-                                }
-                                return .terminateLater
-                            case .alertSecondButtonReturn:
-                                Task { @MainActor in
-                                    for tab in activeTxTabs {
-                                        await appState.rollbackTransaction(tabID: tab.id, reopen: false)
-                                    }
-                                    appState.flushPendingPersistence()
-                                    NSApp.reply(toApplicationShouldTerminate: true)
-                                }
-                                return .terminateLater
-                            default:
-                                return .terminateCancel
-                            }
-                        }
-
-                        let dirtyGridCount = appState.sqlTabs.filter(\.hasAnyPendingGridChanges).count
-                        let dirtyDesignerCount = appState.designerTabs.filter(\.hasUnsavedChanges).count
-                        let dirtySQLCount = appState.sqlTabs.filter(\.isModified).count
-                        if dirtyGridCount > 0 || dirtyDesignerCount > 0 || dirtySQLCount > 0 {
-                            var parts: [String] = []
-                            if dirtyGridCount > 0 { parts.append("\(dirtyGridCount) 个数据表有未提交修改") }
-                            if dirtyDesignerCount > 0 { parts.append("\(dirtyDesignerCount) 个表设计器未保存") }
-                            if dirtySQLCount > 0 { parts.append("\(dirtySQLCount) 个 SQL 文件/查询未保存") }
-                            let alert = NSAlert()
-                            alert.alertStyle = .warning
-                            alert.messageText = "存在未保存的更改"
-                            alert.informativeText = parts.joined(separator: "、") + "。确定要放弃未保存更改并退出吗？"
-                            alert.addButton(withTitle: "仍然退出")
-                            alert.addButton(withTitle: "取消")
-                            if alert.runModal() != .alertFirstButtonReturn {
-                                return .terminateCancel
-                            }
-                        }
-                        return .terminateNow
+                        Self.handleShouldTerminate(appState: appState)
                     }
                     appState.applyAppearance()
                 }
         }
+    }
+
+    @MainActor
+    private static func handleShouldTerminate(appState: AppState) -> NSApplication.TerminateReply {
+        let activeTxTabs = appState.sqlTabs.filter(\.hasUncommittedManualTransaction)
+        if !activeTxTabs.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "存在 \(activeTxTabs.count) 个未提交的手动事务"
+            alert.informativeText = "退出应用将关闭数据库连接，请先选择如何处理未提交的事务。"
+            alert.addButton(withTitle: "取消")
+            let rollbackBtn = alert.addButton(withTitle: "回滚并退出")
+            rollbackBtn.hasDestructiveAction = true
+            let commitBtn = alert.addButton(withTitle: "提交并退出")
+            commitBtn.hasDestructiveAction = true
+            let resp = alert.runModal()
+            switch resp {
+            case .alertSecondButtonReturn:
+                Task { @MainActor in
+                    for tab in activeTxTabs {
+                        await appState.rollbackTransaction(tabID: tab.id, reopen: false)
+                    }
+                    appState.flushPendingPersistence()
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
+            case .alertThirdButtonReturn:
+                Task { @MainActor in
+                    for tab in activeTxTabs {
+                        _ = await appState.commitTransaction(tabID: tab.id, reopen: false)
+                    }
+                    appState.flushPendingPersistence()
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
+            default:
+                return .terminateCancel
+            }
+        }
+
+        let dirtyGridCount = appState.sqlTabs.filter(\.hasAnyPendingGridChanges).count
+        let dirtyDesignerCount = appState.designerTabs.filter(\.hasUnsavedChanges).count
+        let dirtySQLCount = appState.sqlTabs.filter(\.isModified).count
+        if dirtyGridCount > 0 || dirtyDesignerCount > 0 || dirtySQLCount > 0 {
+            var parts: [String] = []
+            if dirtyGridCount > 0 { parts.append("\(dirtyGridCount) 个数据表有未提交修改") }
+            if dirtyDesignerCount > 0 { parts.append("\(dirtyDesignerCount) 个表设计器未保存") }
+            if dirtySQLCount > 0 { parts.append("\(dirtySQLCount) 个 SQL 文件/查询未保存") }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "存在未保存的更改"
+            alert.informativeText = parts.joined(separator: "、") + "。确定要放弃未保存更改并退出吗？"
+            alert.addButton(withTitle: "取消")
+            let quitBtn = alert.addButton(withTitle: "仍然退出")
+            quitBtn.hasDestructiveAction = true
+            if alert.runModal() != .alertSecondButtonReturn {
+                return .terminateCancel
+            }
+        }
+        return .terminateNow
     }
 }

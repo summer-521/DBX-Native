@@ -236,6 +236,51 @@ struct RedisWorkspaceView: View {
     @State private var editingZSetNewMember: String = ""
     @State private var editingZSetNewScore: String = ""
     @State private var hllAddInput: String = ""
+    @State private var pendingDangerousCLICommand: String? = nil
+    @State private var pendingKeySwitchTarget: RedisKeyItem? = nil
+
+    private func requestSelectRedisKey(_ item: RedisKeyItem) {
+        if hasUnsavedStringChanges, appState.selectedRedisKey?.id != item.id {
+            pendingKeySwitchTarget = item
+            return
+        }
+        Task { await appState.selectRedisKey(item) }
+    }
+
+    private var isReadOnlyRedis: Bool {
+        appState.selectedProfile?.isReadOnly == true
+    }
+
+    private func isDangerousRedisCLICommand(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map { $0.uppercased() }
+        guard let cmd = parts.first else { return false }
+        if ["FLUSHDB", "FLUSHALL", "SHUTDOWN", "DEBUG", "SLAVEOF", "REPLICAOF", "FAILOVER"].contains(cmd) {
+            return true
+        }
+        if cmd == "KEYS", parts.count >= 2, parts[1] == "*" || parts[1] == "\"*\"" || parts[1] == "'*'" {
+            return true
+        }
+        if cmd == "CONFIG", parts.count >= 2, parts[1] == "RESETSTAT" || parts[1] == "SET" {
+            return true
+        }
+        if appState.selectedProfile?.environment == .prod, ["DEL", "UNLINK"].contains(cmd) {
+            return true
+        }
+        return false
+    }
+
+    private func submitRedisCLI() {
+        let cmd = appState.redisCLIInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        if isDangerousRedisCLICommand(cmd) {
+            pendingDangerousCLICommand = cmd
+            return
+        }
+        cliHistoryCursor = nil
+        Task { await appState.runRedisCLI() }
+    }
 
     private static let jsonBoolRegex = try? NSRegularExpression(pattern: #":\s*(\btrue\b|\bfalse\b|\bnull\b)"#)
     private static let jsonNumberRegex = try? NSRegularExpression(pattern: #":\s*(-?\d+(\.\d+)?)"#)
@@ -502,6 +547,49 @@ struct RedisWorkspaceView: View {
             .frame(width: 430, height: 245)
         }
         .alert(
+            "当前键存在未保存的修改",
+            isPresented: Binding(
+                get: { pendingKeySwitchTarget != nil },
+                set: { if !$0 { pendingKeySwitchTarget = nil } }
+            ),
+            presenting: pendingKeySwitchTarget
+        ) { targetItem in
+            Button("取消", role: .cancel) { pendingKeySwitchTarget = nil }
+            Button("放弃修改并切换", role: .destructive) {
+                pendingKeySwitchTarget = nil
+                Task { await appState.selectRedisKey(targetItem) }
+            }
+            if !isReadOnlyRedis {
+                Button("保存并切换") {
+                    pendingKeySwitchTarget = nil
+                    Task {
+                        await appState.saveCurrentRedisString()
+                        await appState.selectRedisKey(targetItem)
+                    }
+                }
+            }
+        } message: { targetItem in
+            Text("键「\(appState.selectedRedisKey?.key ?? "")」的内容尚未保存，切换到「\(targetItem.key)」将丢失未保存的编辑。")
+        }
+        .alert(
+            appState.selectedProfile?.environment == .prod ? "[PROD] 高危 Redis 命令确认" : "高危 Redis 命令确认",
+            isPresented: Binding(
+                get: { pendingDangerousCLICommand != nil },
+                set: { if !$0 { pendingDangerousCLICommand = nil } }
+            ),
+            presenting: pendingDangerousCLICommand
+        ) { cmd in
+            Button("取消", role: .cancel) { pendingDangerousCLICommand = nil }
+            Button("确认执行", role: .destructive) {
+                pendingDangerousCLICommand = nil
+                cliHistoryCursor = nil
+                Task { await appState.runRedisCLI() }
+            }
+        } message: { cmd in
+            let prefix = appState.selectedProfile?.environment == .prod ? "⚠️ 当前连接为生产环境 (PROD)！\n" : ""
+            Text("\(prefix)即将执行高危命令：\(cmd)\n该操作可能导致数据丢失或阻塞服务，确定要继续吗？")
+        }
+        .alert(
             "按前缀服务端删除全部键",
             isPresented: Binding(
                 get: { pendingDeletePatternPrefix != nil },
@@ -733,17 +821,19 @@ struct RedisWorkspaceView: View {
                             .foregroundStyle(.orange)
                     }
                     .buttonStyle(.plain)
-                    .help("批量修改已勾选 \(checkedKeys.count) 个键的 TTL")
+                    .disabled(isReadOnlyRedis)
+                    .help(isReadOnlyRedis ? "只读连接已禁用此操作" : "批量修改已勾选 \(checkedKeys.count) 个键的 TTL")
 
                     Button {
                         showBatchDeleteAlert = true
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 13))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(isReadOnlyRedis ? Color.secondary : Color.red)
                     }
                     .buttonStyle(.plain)
-                    .help("删除已勾选的 \(checkedKeys.count) 个键")
+                    .disabled(isReadOnlyRedis)
+                    .help(isReadOnlyRedis ? "只读连接已禁用此操作" : "删除已勾选的 \(checkedKeys.count) 个键")
                 }
 
                 Button {
@@ -768,7 +858,8 @@ struct RedisWorkspaceView: View {
                         .font(.system(size: 14, weight: .medium))
                 }
                 .buttonStyle(.plain)
-                .help("新建键 (String / Hash / List / Set / ZSet)")
+                .disabled(isReadOnlyRedis)
+                .help(isReadOnlyRedis ? "只读连接已禁用此操作" : "新建键 (String / Hash / List / Set / ZSet)")
 
                 Button(role: .destructive) {
                     showFlushDBAlert = true
@@ -778,7 +869,8 @@ struct RedisWorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("清空当前库 (FLUSHDB)")
+                .disabled(isReadOnlyRedis)
+                .help(isReadOnlyRedis ? "只读连接已禁用此操作" : "清空当前库 (FLUSHDB)")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -1062,7 +1154,7 @@ struct RedisWorkspaceView: View {
             )
             .contentShape(Rectangle())
             .onTapGesture {
-                Task { await appState.selectRedisKey(item) }
+                requestSelectRedisKey(item)
             }
         }
     }
@@ -1457,6 +1549,12 @@ struct RedisWorkspaceView: View {
                                     TextField("新键名", text: $renameInput)
                                         .textFieldStyle(.roundedBorder)
                                         .frame(width: 240)
+                                        .onSubmit {
+                                            let target = renameInput.trimmingCharacters(in: .whitespaces)
+                                            guard !target.isEmpty else { return }
+                                            showRenamePopover = false
+                                            Task { await appState.renameSelectedRedisKey(to: target) }
+                                        }
                                     HStack {
                                         Spacer()
                                         Button("取消") { showRenamePopover = false }
@@ -1541,12 +1639,28 @@ struct RedisWorkspaceView: View {
                             .buttonStyle(.plain)
                             .help("点击修改过期时间 (TTL)")
                             .popover(isPresented: $showTTLPopover, arrowEdge: .bottom) {
+                                let parsedTTL = Int64(appState.redisTTLInput.trimmingCharacters(in: .whitespaces))
+                                let isValidTTL = parsedTTL != nil && (parsedTTL ?? -2) >= -1
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("设置过期时间 TTL（秒，-1 为永不过期）")
                                         .font(.caption.weight(.semibold))
                                     TextField("-1", text: $appState.redisTTLInput)
                                         .textFieldStyle(.roundedBorder)
-                                        .frame(width: 220)
+                                        .frame(width: 240)
+                                        .onSubmit {
+                                            guard isValidTTL else { return }
+                                            showTTLPopover = false
+                                            Task { await appState.updateCurrentRedisTTL() }
+                                        }
+                                    HStack(spacing: 5) {
+                                        ForEach([("1m", "60"), ("1h", "3600"), ("1d", "86400"), ("永不过期", "-1")], id: \.0) { label, val in
+                                            Button(label) {
+                                                appState.redisTTLInput = val
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+                                    }
                                     HStack {
                                         Spacer()
                                         Button("取消") { showTTLPopover = false }
@@ -1555,6 +1669,7 @@ struct RedisWorkspaceView: View {
                                             Task { await appState.updateCurrentRedisTTL() }
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .disabled(!isValidTTL)
                                     }
                                 }
                                 .padding(12)
@@ -1584,6 +1699,12 @@ struct RedisWorkspaceView: View {
                                     TextField("目标键名", text: $copyTargetKeyInput)
                                         .textFieldStyle(.roundedBorder)
                                         .frame(width: 240)
+                                        .onSubmit {
+                                            let dst = copyTargetKeyInput.trimmingCharacters(in: .whitespaces)
+                                            guard !dst.isEmpty else { return }
+                                            showCopyKeyPopover = false
+                                            Task { await appState.copyCurrentRedisKey(to: dst) }
+                                        }
                                     HStack {
                                         Spacer()
                                         Button("取消") { showCopyKeyPopover = false }
@@ -1891,8 +2012,8 @@ struct RedisWorkspaceView: View {
                 if selectedDecoder == .none {
                     Button("格式化 JSON") {
                         appState.formatRedisValueJSON()
-                        if isValidJSONString(appState.redisValueText) {
-                            stringViewFormat = .json
+                        if stringViewFormat != .utf8 {
+                            stringViewFormat = .utf8
                         }
                     }
                     .buttonStyle(.bordered)
@@ -2586,8 +2707,7 @@ struct RedisWorkspaceView: View {
                     .textFieldStyle(.plain)
                     .font(.callout.monospaced())
                     .onSubmit {
-                        cliHistoryCursor = nil
-                        Task { await appState.runRedisCLI() }
+                        submitRedisCLI()
                     }
                     .onKeyPress(.upArrow) {
                         stepCLIHistory(up: true)
@@ -2598,8 +2718,7 @@ struct RedisWorkspaceView: View {
                         return .handled
                     }
                 Button("执行") {
-                    cliHistoryCursor = nil
-                    Task { await appState.runRedisCLI() }
+                    submitRedisCLI()
                 }
                 .disabled(appState.redisCLIInput.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -2611,7 +2730,7 @@ struct RedisWorkspaceView: View {
 
     private func matchingRedisCLISuggestions(for input: String) -> [(String, String)] {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return [] }
+        guard !trimmed.isEmpty else { return [] }
         let upper = trimmed.uppercased()
         let catalog: [(String, String)] = [
             ("GET", "key"),
@@ -2627,6 +2746,16 @@ struct RedisWorkspaceView: View {
             ("HGETALL", "key"),
             ("HGET", "key field"),
             ("HSET", "key field value"),
+            ("SLOWLOG GET", "[count]"),
+            ("CONFIG GET", "parameter"),
+            ("CONFIG SET", "parameter value"),
+            ("CLIENT LIST", ""),
+            ("MEMORY USAGE", "key"),
+            ("CLUSTER INFO", ""),
+            ("CLUSTER NODES", ""),
+            ("INFO KEYSPACE", ""),
+            ("INFO MEMORY", ""),
+            ("ACL LIST", ""),
             ("HTTL", "key FIELDS num field"),
             ("HEXPIRE", "key seconds FIELDS num field"),
             ("LRANGE", "key start stop"),

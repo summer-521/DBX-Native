@@ -374,9 +374,10 @@ struct ERDiagramSheet: View {
             Spacer()
 
             if let exportNotice {
+                let isErr = exportNotice.contains("失败") || exportNotice.contains("错误")
                 Text(exportNotice)
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(isErr ? .red : .green)
                     .lineLimit(1)
             }
 

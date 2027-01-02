@@ -948,6 +948,7 @@ struct RedisMonitorView: View {
     @State private var events: [RedisMonitorMessage] = []
     @State private var errorText: String? = nil
     @State private var pollTask: Task<Void, Never>? = nil
+    @State private var showMonitorConfirm: Bool = false
 
     private var filteredEvents: [RedisMonitorMessage] {
         let kw = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -977,13 +978,25 @@ struct RedisMonitorView: View {
                     .controlSize(.small)
                 } else {
                     Button {
-                        Task { await startMonitor() }
+                        showMonitorConfirm = true
                     } label: {
                         Label("开启 Live MONITOR", systemImage: "waveform.path.ecg")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(appState.selectedProfileID == nil)
+                    .alert(
+                        appState.selectedProfile?.environment == .prod ? "[PROD] 确认开启 Live MONITOR？" : "确认开启 Live MONITOR？",
+                        isPresented: $showMonitorConfirm
+                    ) {
+                        Button("取消", role: .cancel) {}
+                        Button("确认开启", role: .destructive) {
+                            Task { await startMonitor() }
+                        }
+                    } message: {
+                        let prefix = appState.selectedProfile?.environment == .prod ? "⚠️ 当前为生产环境 (PROD)！\n" : ""
+                        Text("\(prefix)Redis MONITOR 会将服务端处理的每一条命令实时回传，高并发下可能显著增加 CPU 与内存开销（约降低吞吐 30%~50%）。请仅在排障时短时间开启。")
+                    }
                 }
 
                 TextField("按命令或 Key 关键词过滤…", text: $filterText)

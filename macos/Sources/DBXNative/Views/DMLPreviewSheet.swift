@@ -154,7 +154,7 @@ struct DMLPreviewSheet: View {
             Divider()
 
             // Footer
-            HStack {
+            HStack(spacing: 10) {
                 Text(appState.dmlPreviewOriginalSQL.replacingOccurrences(of: "\n", with: " "))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -165,6 +165,29 @@ struct DMLPreviewSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+
+                let isProd = appState.activeProfile?.environment == .prod
+                let canExecute = !appState.isLoadingDMLPreview
+                    && appState.dmlPreviewError == nil
+                    && !appState.dmlPreviewOriginalSQL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && appState.activeProfile?.isReadOnly != true
+                Button(role: .destructive) {
+                    let sql = appState.dmlPreviewOriginalSQL
+                    dismiss()
+                    Task {
+                        await appState.runCurrentSQL(
+                            overrideSQL: sql,
+                            bypassSafetyCheck: true,
+                            bypassParameterPrompt: true
+                        )
+                    }
+                } label: {
+                    Label(isProd ? "[PROD] 确认执行该 DML" : "确认执行该 DML", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isProd ? .red : operationColor)
+                .disabled(!canExecute)
+                .help(appState.activeProfile?.isReadOnly == true ? "只读连接已禁用执行 DML" : "核对影响行无误后直接执行该语句")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -211,6 +234,13 @@ struct DMLPreviewSheet: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(isNewCol ? operationColor.opacity(0.06) : Color.clear)
+                    .help(val ?? "NULL")
+                    .contextMenu {
+                        Button("复制单元格值") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(val ?? "NULL", forType: .string)
+                        }
+                    }
             }
         }
         .background(rowIdx % 2 == 1 ? Color.secondary.opacity(0.04) : Color.clear)

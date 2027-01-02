@@ -166,7 +166,9 @@ struct DetachedSQLTabWindowView: View {
             }
         }
         .alert(
-            "高危 SQL 操作确认",
+            appState.profile(for: appState.sqlTabs.first(where: { $0.id == tabID })?.connectionID ?? "")?.environment == .prod
+                ? "[PROD] 高危 SQL 操作确认"
+                : "高危 SQL 操作确认",
             isPresented: Binding(
                 get: { appState.pendingDangerousSQL != nil && appState.pendingDangerousTabID == tabID },
                 set: { if !$0 && appState.pendingDangerousTabID == tabID { appState.cancelDangerousSQL() } }
@@ -176,11 +178,23 @@ struct DetachedSQLTabWindowView: View {
             Button("取消", role: .cancel) {
                 appState.cancelDangerousSQL()
             }
+            if snapshot.supportsDMLDryRun {
+                Button("预览变更 (Dry-Run)") {
+                    let sqlToPreview = snapshot.sql
+                    appState.cancelDangerousSQL()
+                    Task { await appState.previewDMLChanges(overrideSQL: sqlToPreview, targetTabID: tabID) }
+                }
+            }
             Button("确认执行", role: .destructive) {
                 Task { await appState.confirmAndRunDangerousSQL(snapshot: snapshot) }
             }
         } message: { snapshot in
-            Text(snapshot.reason)
+            let isProd = appState.profile(for: appState.sqlTabs.first(where: { $0.id == tabID })?.connectionID ?? "")?.environment == .prod
+            if isProd {
+                Text("⚠️ 当前连接为生产环境 (PROD)，请务必核对后再执行！\n\n\(snapshot.reason)")
+            } else {
+                Text(snapshot.reason)
+            }
         }
     }
 
@@ -203,6 +217,7 @@ struct DetachedSQLTabWindowView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                ConnectionEnvironmentBadgesView(profile: profile)
             }
 
             Spacer()

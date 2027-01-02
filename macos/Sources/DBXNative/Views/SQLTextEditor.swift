@@ -812,7 +812,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 symbol: "text.alignleft",
                 action: #selector(contextFormatSQL),
                 keyEquivalent: "f",
-                modifiers: [.shift, .command],
+                modifiers: [.shift, .option],
                 enabled: hasContent
             ))
 
@@ -906,7 +906,7 @@ struct SQLTextEditor: NSViewRepresentable {
                 symbol: "magnifyingglass",
                 action: #selector(contextOpenFindReplace),
                 keyEquivalent: "f",
-                modifiers: .command,
+                modifiers: [.option, .command],
                 enabled: true
             ))
 

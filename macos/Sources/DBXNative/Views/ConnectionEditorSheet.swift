@@ -100,6 +100,24 @@ struct ConnectionEditorSheet: View {
     @State private var uriParseHint: String? = nil
     @State private var suppressEngineDefaults: Bool = false
 
+    private var canTestOrSave: Bool {
+        if engine.isLocalFile {
+            return !database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if engine == .redis {
+            switch redisMode {
+            case .standalone:
+                return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .cluster:
+                return !redisNodes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .sentinel:
+                return !redisNodes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !redisSentinelMaster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        }
+        return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     // Redis 集群 / 哨兵配置
     @State private var redisMode: RedisConnectionMode = .standalone
     @State private var redisNodes: String = ""
@@ -520,7 +538,7 @@ struct ConnectionEditorSheet: View {
                         Text("测试连接")
                     }
                 }
-                .disabled(isTesting || (engine.isLocalFile ? database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : host.isEmpty))
+                .disabled(isTesting || !canTestOrSave)
 
                 if !engine.isLocalFile {
                     Button {
@@ -532,7 +550,7 @@ struct ConnectionEditorSheet: View {
                             Text("数据库")
                         }
                     }
-                    .disabled(isTesting || host.isEmpty)
+                    .disabled(isTesting || !canTestOrSave)
                     .help("选择要在侧边栏显示的数据库")
                 }
 
@@ -562,7 +580,7 @@ struct ConnectionEditorSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(engine.isLocalFile ? database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : host.isEmpty)
+                .disabled(!canTestOrSave)
             }
             .padding(16)
         }

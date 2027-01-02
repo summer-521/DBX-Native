@@ -63,6 +63,7 @@ struct SQLResultPanelView: View {
     @State private var resultSearchMatches: [CellCoordinate] = []
     @State private var resultSearchMatchIndex: Int = 0
     @State private var resultSearchDebounceTask: Task<Void, Never>? = nil
+    @State private var showDiscardPendingConfirm: Bool = false
     @State private var showPendingSQLPreview: Bool = false
     @State private var showPageJumpPopover: Bool = false
     @State private var pageJumpInput: String = ""
@@ -449,58 +450,63 @@ struct SQLResultPanelView: View {
         VStack(spacing: 0) {
             Group {
                 if let error = tab.errorMessage {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.red)
-                        Text("查询执行失败")
-                            .font(.headline)
-                        ScrollView {
-                            Text(error)
-                                .font(.callout.monospaced())
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                        }
-                        .frame(maxWidth: 640, maxHeight: 160)
-                        .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.28), lineWidth: 1))
+                    VStack(spacing: 0) {
+                        resultHeaderBar(tab: tab, currentResult: rawTabResult)
+                        Divider()
+                        VStack(spacing: 14) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.red)
+                            Text("查询执行失败")
+                                .font(.headline)
+                            ScrollView {
+                                Text(error)
+                                    .font(.callout.monospaced())
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                            }
+                            .frame(maxWidth: 640, maxHeight: 160)
+                            .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.28), lineWidth: 1))
 
-                        HStack(spacing: 10) {
-                            if let loc = tab.lastErrorLocation, tab.tableName == nil {
-                                Button {
-                                    appState.requestJumpToError(tabID: tab.id, location: loc)
-                                } label: {
-                                    let posText = loc.line.map { "第 \($0) 行" } ?? "报错位置"
-                                    Label("定位到\(posText)", systemImage: "scope")
+                            HStack(spacing: 10) {
+                                if let loc = tab.lastErrorLocation, tab.tableName == nil {
+                                    Button {
+                                        appState.requestJumpToError(tabID: tab.id, location: loc)
+                                    } label: {
+                                        let posText = loc.line.map { "第 \($0) 行" } ?? "报错位置"
+                                        Label("定位到\(posText)", systemImage: "scope")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
 
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(error, forType: .string)
-                                appState.statusMessage = "已复制错误信息"
-                            } label: {
-                                Label("复制错误信息", systemImage: "doc.on.doc")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            if tab.result != nil, let idx = currentTabIndex {
-                                Button("返回数据视图") {
-                                    appState.sqlTabs[idx].errorMessage = nil
-                                    appState.errorMessage = nil
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(error, forType: .string)
+                                    appState.statusMessage = "已复制错误信息"
+                                } label: {
+                                    Label("复制错误信息", systemImage: "doc.on.doc")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+
+                                if tab.result != nil, let idx = currentTabIndex {
+                                    Button("返回数据视图") {
+                                        appState.sqlTabs[idx].errorMessage = nil
+                                        appState.errorMessage = nil
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                             }
                         }
+                        .padding(24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if tab.showingMessages {
                     VStack(spacing: 0) {
@@ -854,13 +860,21 @@ struct SQLResultPanelView: View {
                     }
 
                     Button {
-                        appState.discardPendingEdits()
+                        showDiscardPendingConfirm = true
                     } label: {
                         Text("放弃修改")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .alert("放弃所有未提交的表格修改？", isPresented: $showDiscardPendingConfirm) {
+                        Button("取消", role: .cancel) {}
+                        Button("确认放弃", role: .destructive) {
+                            appState.discardPendingEdits()
+                        }
+                    } message: {
+                        Text("将丢弃当前表格的 \(summary) 待提交变更，且不可恢复。")
+                    }
 
                     Button {
                         Task { await appState.commitPendingEdits() }
