@@ -207,11 +207,56 @@ struct SQLWorkspacePanelView: View {
                         .background(Color(nsColor: .windowBackgroundColor))
                         .zIndex(2)
                 } else if appState.activeTab == nil {
-                    ContentUnavailableView(
-                        "暂无打开的标签页",
-                        systemImage: "doc.text",
-                        description: Text("点击左侧数据表，或点击上方“+”新建 SQL 查询。")
-                    )
+                    VStack(spacing: 14) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.secondary)
+                        Text("暂无打开的标签页")
+                            .font(.title3.weight(.semibold))
+                        if let profile = appState.activeProfile {
+                            let isConnected = appState.connectedIDs.contains(profile.id)
+                            Text(isConnected ? "点击左侧数据表，或直接新建 SQL 查询标签页。" : "当前连接「\(profile.name)」尚未建立连接。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            if let err = appState.errorMessage, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(3)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 36)
+                            }
+                            HStack(spacing: 10) {
+                                if !isConnected {
+                                    Button {
+                                        Task { await appState.selectAndConnect(profile) }
+                                    } label: {
+                                        Label("连接 \(profile.name)", systemImage: "bolt.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                } else {
+                                    Button {
+                                        appState.openNewQuery(
+                                            connectionID: profile.id,
+                                            database: appState.selectedDatabase ?? "",
+                                            schema: appState.selectedSchema
+                                        )
+                                    } label: {
+                                        Label("新建 SQL 查询 (⌘T)", systemImage: "plus")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                Button {
+                                    appState.showQuickSwitcher = true
+                                } label: {
+                                    Label("快速跳转 (⌘K)", systemImage: "magnifyingglass")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(nsColor: .windowBackgroundColor))
                     .zIndex(2)
@@ -936,12 +981,19 @@ struct SQLWorkspacePanelView: View {
                                             .font(.system(size: 9.5))
                                             .foregroundStyle(.orange)
                                     }
-                                    Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                    if appState.runningQueriesByTab[tab.id] != nil {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .frame(width: 12, height: 12)
+                                    } else {
+                                        Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                    }
                                     Text(tab.title)
                                         .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                                         .lineLimit(1)
+                                        .frame(maxWidth: 180, alignment: .leading)
                                     if tab.hasUncommittedManualTransaction {
                                         Text("TX")
                                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))
@@ -967,13 +1019,17 @@ struct SQLWorkspacePanelView: View {
                                             Image(systemName: "xmark")
                                                 .font(.system(size: 9.5, weight: .semibold))
                                                 .foregroundStyle(.secondary)
+                                                .frame(width: 18, height: 18)
+                                                .contentShape(Circle())
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel("关闭标签页 \(tab.title)")
                                     }
                                 }
-                                .padding(.horizontal, 10)
+                                .padding(.leading, 10)
+                                .padding(.trailing, tab.isPinned ? 10 : 6)
                                 .frame(height: 26)
+                                .help([tabProfile?.name, tab.database.isEmpty ? nil : tab.database, tab.schema].compactMap { $0 }.joined(separator: " · "))
                                 .background(
                                     isActive ? Color.accentColor.opacity(0.14) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 6)
@@ -1066,6 +1122,25 @@ struct SQLWorkspacePanelView: View {
                                     .disabled(!hasAnyUnpinned)
                                 }
                                 .id(tab.id.uuidString)
+                            }
+
+                            if let connID = appState.selectedProfileID, appState.activeProfile?.engine.isSQL == true {
+                                Button {
+                                    appState.openNewQuery(
+                                        connectionID: connID,
+                                        database: appState.selectedDatabase ?? "",
+                                        schema: appState.selectedSchema
+                                    )
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("新建 SQL 查询标签页 (⌘T)")
+                                .accessibilityLabel("新建 SQL 查询标签页")
                             }
                         }
                         .padding(.horizontal, 8)

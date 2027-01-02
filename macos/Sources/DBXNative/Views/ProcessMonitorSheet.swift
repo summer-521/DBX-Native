@@ -26,6 +26,9 @@ struct ProcessMonitorSheet: View {
     @State private var statusText: String = "就绪"
     @State private var refreshTimer: Task<Void, Never>? = nil
     @State private var pendingKillEntry: ProcessEntry? = nil
+    @State private var sortOrder: [KeyPathComparator<ProcessEntry>] = [
+        KeyPathComparator(\.timeSeconds, order: .reverse)
+    ]
 
     private func isIdleSession(_ item: ProcessEntry) -> Bool {
         let cmdLower = item.command.lowercased()
@@ -38,7 +41,7 @@ struct ProcessMonitorSheet: View {
 
     private var filteredEntries: [ProcessEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return entries.filter { item in
+        let matched = entries.filter { item in
             if onlyActive && isIdleSession(item) {
                 return false
             }
@@ -50,6 +53,7 @@ struct ProcessMonitorSheet: View {
                 || item.state.lowercased().contains(q)
                 || item.info.lowercased().contains(q)
         }
+        return matched.sorted(using: sortOrder)
     }
 
     var body: some View {
@@ -146,14 +150,14 @@ struct ProcessMonitorSheet: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Table(filteredEntries, selection: $selectedEntryID) {
-                    TableColumn("ID") { item in
+                Table(filteredEntries, selection: $selectedEntryID, sortOrder: $sortOrder) {
+                    TableColumn("ID", value: \.id) { item in
                         Text(item.id)
                             .font(.callout.monospacedDigit())
                     }
                     .width(min: 52, ideal: 68)
 
-                    TableColumn("用户") { item in
+                    TableColumn("用户", value: \.user) { item in
                         Text(item.user)
                             .font(.callout)
                             .lineLimit(1)
@@ -161,7 +165,7 @@ struct ProcessMonitorSheet: View {
                     }
                     .width(min: 70, ideal: 95)
 
-                    TableColumn("库") { item in
+                    TableColumn("库", value: \.database) { item in
                         Text(item.database)
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -170,9 +174,9 @@ struct ProcessMonitorSheet: View {
                     }
                     .width(min: 64, ideal: 95)
 
-                    TableColumn("耗时") { item in
+                    TableColumn(connection.engine == .redis ? "空闲" : "耗时", value: \.timeSeconds) { item in
                         let isSystem = item.user.lowercased() == "system user" || item.command.lowercased().contains("binlog")
-                        let isSlow = !isSystem && item.timeSeconds >= 5 && !isIdleSession(item)
+                        let isSlow = connection.engine != .redis && !isSystem && item.timeSeconds >= 5 && !isIdleSession(item)
                         Text("\(item.timeSeconds)s")
                             .font(.callout.monospacedDigit().weight(isSlow ? .semibold : .regular))
                             .foregroundStyle(isSlow ? (item.timeSeconds >= 30 ? Color.red : Color.orange) : Color.secondary)

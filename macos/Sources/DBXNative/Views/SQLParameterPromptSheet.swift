@@ -311,6 +311,7 @@ struct SQLParameterPromptSheet: View {
     var onExecute: ([SQLParameterEntry], String) -> Void
 
     @State private var entries: [SQLParameterEntry] = []
+    @FocusState private var focusedParamID: String?
 
     private var previewSQL: String {
         SQLParameterExtractor.substitute(
@@ -354,8 +355,15 @@ struct SQLParameterPromptSheet: View {
                                 TextField("输入参数值（支持 NULL）", text: $entry.value)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
+                                    .focused($focusedParamID, equals: entry.id)
                                     .onSubmit {
-                                        executeNow()
+                                        if let idx = entries.firstIndex(where: { $0.id == entry.id }),
+                                           idx + 1 < entries.count
+                                        {
+                                            focusedParamID = entries[idx + 1].id
+                                        } else {
+                                            executeNow()
+                                        }
                                     }
 
                                 let isNullVal = entry.value.trimmingCharacters(in: .whitespaces).uppercased() == "NULL"
@@ -444,6 +452,7 @@ struct SQLParameterPromptSheet: View {
                     mode: .auto
                 )
             }
+            focusedParamID = entries.first?.id
         }
     }
 

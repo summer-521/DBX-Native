@@ -197,8 +197,33 @@ struct ContentView: View {
 
             ToolbarItemGroup(placement: .primaryAction) {
                 if appState.activeProfile?.engine.isSQL == true {
-                    Button {
-                        showNativeExportMenu()
+                    Menu {
+                        Button {
+                            appState.exportOptionsTriggerToken += 1
+                        } label: {
+                            Label("高级导出选项…", systemImage: "slider.horizontal.3")
+                        }
+                        Divider()
+                        Button {
+                            appState.exportCurrentResult(format: .csv)
+                        } label: {
+                            Label("快捷导出 CSV…", systemImage: "tablecells")
+                        }
+                        Button {
+                            appState.exportCurrentResult(format: .xlsx)
+                        } label: {
+                            Label("快捷导出 Excel (.xlsx)…", systemImage: "tablecells.badge.ellipsis")
+                        }
+                        Button {
+                            appState.exportCurrentResult(format: .json)
+                        } label: {
+                            Label("快捷导出 JSON…", systemImage: "curlybraces")
+                        }
+                        Button {
+                            appState.exportCurrentResult(format: .sqlInsert)
+                        } label: {
+                            Label("快捷导出 SQL INSERT…", systemImage: "doc.plaintext")
+                        }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
                     }
@@ -215,21 +240,22 @@ struct ContentView: View {
                             ProgressView().controlSize(.mini)
                             Text("\(appState.activeBackgroundTaskCount)")
                                 .font(.caption.monospacedDigit().weight(.semibold))
+                        } else if hasFailedTask {
+                            Image(systemName: "tray.badge.exclamationmark")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.red, .primary)
                         } else {
                             Image(systemName: "tray.and.arrow.down")
-                                .overlay(alignment: .topTrailing) {
-                                    if hasFailedTask {
-                                        Circle()
-                                            .fill(.red)
-                                            .frame(width: 6, height: 6)
-                                            .offset(x: 2, y: -2)
-                                    }
-                                }
                         }
                     }
                 }
                 .help("后台任务中心（查看进度、取消任务与日志回看）")
                 .accessibilityLabel("后台任务中心")
+                .accessibilityValue(
+                    appState.activeBackgroundTaskCount > 0
+                        ? "\(appState.activeBackgroundTaskCount) 个任务运行中"
+                        : (appState.backgroundTasks.contains { $0.status == .failed } ? "有失败的后台任务" : "无运行中任务")
+                )
                 .popover(isPresented: $appState.showBackgroundTasksPopover, arrowEdge: .bottom) {
                     BackgroundTaskCenterPopover(appState: appState)
                 }

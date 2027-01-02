@@ -340,7 +340,7 @@ struct RedisWorkspaceView: View {
         }
         cachedFilteredKeys = filtered
 
-        guard isTreeView && !isSearchActive else {
+        guard isTreeView else {
             cachedTrieRoot = nil
             cachedVisibleTreeRows = filtered.map {
                 RedisVisibleTreeRow(id: "leaf::\($0.id)", depth: 0, kind: .key(item: $0, displayName: $0.key))
@@ -374,7 +374,7 @@ struct RedisWorkspaceView: View {
     }
 
     private func rebuildVisibleTreeRowsFromTrie() {
-        guard isTreeView && !isSearchActive, let root = cachedTrieRoot else {
+        guard isTreeView, let root = cachedTrieRoot else {
             cachedVisibleTreeRows = cachedFilteredKeys.map {
                 RedisVisibleTreeRow(id: "leaf::\($0.id)", depth: 0, kind: .key(item: $0, displayName: $0.key))
             }
@@ -2133,6 +2133,7 @@ struct RedisWorkspaceView: View {
                     Label("保存", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut("s", modifiers: .command)
                 .disabled(isReadOnlyRedis || !hasUnsavedStringChanges || isBinaryKey || isTruncatedKey)
                 .help(isReadOnlyRedis ? "只读连接已禁用保存修改" : "保存当前键值修改")
             }

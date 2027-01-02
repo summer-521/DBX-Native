@@ -11,6 +11,16 @@ struct AppSettingsView: View {
     @State private var knownHosts: [SSHKnownHostEntry] = []
     @State private var knownHostsError: String? = nil
 
+    private var adaptiveWindowHeight: CGFloat {
+        switch appState.selectedSettingsTab {
+        case .general: 590
+        case .snippets: 520
+        case .sshKnownHosts: 400
+        case .backup: 470
+        case .about: 300
+        }
+    }
+
     var body: some View {
         TabView(selection: $appState.selectedSettingsTab) {
             generalTab
@@ -43,7 +53,8 @@ struct AppSettingsView: View {
                 }
                 .tag(AppSettingsTab.about)
         }
-        .frame(width: 620, height: 590)
+        .frame(width: 620, height: adaptiveWindowHeight)
+        .animation(.easeInOut(duration: 0.16), value: appState.selectedSettingsTab)
     }
 
     private var sshKnownHostsTab: some View {

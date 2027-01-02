@@ -115,7 +115,7 @@ struct ResultDiffSheet: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 980, idealWidth: 1120, minHeight: 620, idealHeight: 720)
+        .frame(minWidth: 760, idealWidth: 1040, minHeight: 560, idealHeight: 680)
         .task(id: "\(leftSourceID)::\(rightSourceID)::\(alignColumnName)") {
             if mode == .resultSets {
                 await recomputeResultDiff()
@@ -430,7 +430,8 @@ struct ResultDiffSheet: View {
             let rowA = src.result.rows[safeA]
             let rowB = src.result.rows[safeB]
             let visibleCols = src.result.columns.indices.filter { idx in
-                guard src.result.columns[idx] != "__dbx_ctid" else { return false }
+                let colName = src.result.columns[idx]
+                guard colName != "__dbx_ctid" && colName != "__dbx_rowid" else { return false }
                 if !onlyDifferences { return true }
                 let a = idx < rowA.count ? rowA[idx] : nil
                 let b = idx < rowB.count ? rowB[idx] : nil
@@ -453,20 +454,24 @@ struct ResultDiffSheet: View {
                                 let a = idx < rowA.count ? rowA[idx] : nil
                                 let b = idx < rowB.count ? rowB[idx] : nil
                                 let diff = a != b
+                                let dispA = a.map { $0.isEmpty ? "EMPTY" : $0 } ?? "NULL"
+                                let dispB = b.map { $0.isEmpty ? "EMPTY" : $0 } ?? "NULL"
                                 HStack(alignment: .top, spacing: 12) {
                                     Text(colName)
                                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                         .frame(width: 190, alignment: .leading)
 
-                                    Text(a ?? "NULL")
+                                    Text(dispA)
                                         .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(a == nil ? Color.secondary.opacity(0.6) : (diff ? Color.red : Color.primary))
+                                        .italic(a == nil || a?.isEmpty == true)
+                                        .foregroundStyle((a == nil || a?.isEmpty == true) ? Color.secondary.opacity(0.6) : (diff ? Color.red : Color.primary))
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                                    Text(b ?? "NULL")
+                                    Text(dispB)
                                         .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(b == nil ? Color.secondary.opacity(0.6) : (diff ? Color.green : Color.primary))
+                                        .italic(b == nil || b?.isEmpty == true)
+                                        .foregroundStyle((b == nil || b?.isEmpty == true) ? Color.secondary.opacity(0.6) : (diff ? Color.green : Color.primary))
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
 

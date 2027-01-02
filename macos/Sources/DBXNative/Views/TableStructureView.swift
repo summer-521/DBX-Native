@@ -102,6 +102,28 @@ struct TableStructureView: View {
                     .controlSize(.small)
 
                     Button {
+                        if let tab = appState.activeTab,
+                           let tableName = tab.tableName,
+                           let profile = appState.profile(for: tab.connectionID)
+                        {
+                            Task {
+                                await appState.openEditTableDesigner(
+                                    connection: profile,
+                                    database: tab.database,
+                                    schema: tab.schema,
+                                    tableName: tableName
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("设计表", systemImage: "square.and.pencil")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.activeTab?.tableName == nil)
+                    .help("在表设计器中编辑字段、索引与外键")
+
+                    Button {
                         Task { await appState.refreshCurrentTableStructure() }
                     } label: {
                         Image(systemName: "arrow.clockwise")

@@ -360,7 +360,7 @@ struct ResultChartSheet: View {
             .padding(.vertical, 8)
             .background(.bar)
         }
-        .frame(minWidth: 980, idealWidth: 1040, minHeight: 580)
+        .frame(minWidth: 760, idealWidth: 1000, minHeight: 540)
         .onAppear {
             pickDefaultAxes()
         }

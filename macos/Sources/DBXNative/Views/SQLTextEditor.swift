@@ -1913,6 +1913,9 @@ struct SQLTextEditor: NSViewRepresentable {
                     }
                 }
             }
+            if popup.isVisible {
+                dismissCompletion()
+            }
             gutterView?.needsDisplay = true
         }
 
@@ -2890,10 +2893,20 @@ private enum SQLBackgroundEngine {
     }
 
     private static func columnDetail(table: String, col: ColumnMetadata) -> String {
-        if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
-            return comment
+        var parts: [String] = []
+        let dtype = col.dataType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dtype.isEmpty {
+            parts.append(dtype)
         }
-        return table
+        if col.isPrimaryKey {
+            parts.append("PK")
+        }
+        if let comment = col.comment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+            parts.append(comment)
+        } else if !table.isEmpty {
+            parts.append(table)
+        }
+        return parts.isEmpty ? table : parts.joined(separator: " · ")
     }
 
     private static func parseTableReferences(in sql: String) -> (aliasToTable: [String: String], tables: [String]) {

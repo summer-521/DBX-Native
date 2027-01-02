@@ -130,7 +130,7 @@ struct DBXNativeApp: App {
     var body: some Scene {
         Window("DBX Native", id: "main") {
             ContentView(appState: appState)
-                .frame(minWidth: 1160, minHeight: 700)
+                .frame(minWidth: 840, minHeight: 640)
                 .background(MainWindowCloseHider(delegate: appDelegate))
                 .onAppear {
                     appDelegate.onOpenURLs = { [appState] urls in
@@ -377,6 +377,11 @@ struct DBXNativeApp: App {
                 }
                 .keyboardShortcut("k", modifiers: .command)
 
+                Button("快速跳转表 / 对象…") {
+                    appState.showQuickSwitcher.toggle()
+                }
+                .keyboardShortcut("p", modifiers: .command)
+
                 Button("聚焦侧边栏搜索") {
                     appState.sidebarSearchFocusTriggerToken += 1
                 }
@@ -446,6 +451,11 @@ struct DBXNativeApp: App {
                     }
                 }
                 .disabled(appState.activeProfile == nil || appState.activeProfile?.engine == .sqlite)
+            }
+            CommandGroup(after: .windowList) {
+                Button("显示主工作区窗口") {
+                    appDelegate.bringMainWindowToFront()
+                }
             }
         }
 

@@ -503,6 +503,7 @@ struct QuickSwitcherSheet: View {
             .background(.bar)
         }
         .frame(width: 580, height: 420)
+        .background(.regularMaterial)
         .onAppear {
             isSearchFocused = true
             selectedIndex = 0

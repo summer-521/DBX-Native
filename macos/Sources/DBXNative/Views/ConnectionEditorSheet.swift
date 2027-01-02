@@ -67,9 +67,12 @@ private struct RevealablePasswordField: View {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(isRevealed ? "隐藏密码" : "显示密码")
+            .accessibilityLabel(isRevealed ? "隐藏密码" : "显示密码")
         }
     }
 }
@@ -520,7 +523,17 @@ struct ConnectionEditorSheet: View {
                     Text(testResult)
                         .font(.callout)
                         .foregroundStyle(testFailed ? .red : .secondary)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
                     Spacer()
+                    if testFailed {
+                        Button("复制") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(testResult, forType: .string)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
@@ -530,6 +543,9 @@ struct ConnectionEditorSheet: View {
 
             HStack {
                 Button {
+                    if !uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && uriParseHint == nil {
+                        parseConnectionURI()
+                    }
                     Task { await runTest() }
                 } label: {
                     if isTesting {
@@ -559,32 +575,37 @@ struct ConnectionEditorSheet: View {
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
 
-                Button("保存") {
-                    let profile = buildProfile()
-                    if httpTunnelEnabled && !httpTunnelToken.isEmpty {
-                        _ = KeychainService.savePassword(httpTunnelToken, account: "\(profile.id)::http_tunnel_token")
-                    } else {
-                        _ = KeychainService.deletePassword(account: "\(profile.id)::http_tunnel_token")
+                if !isEditing {
+                    Button("仅保存") {
+                        saveCurrentProfile(autoConnect: false)
                     }
-                    Task {
-                        await appState.saveConnection(
-                            profile,
-                            password: password,
-                            sshPassword: sshPassword,
-                            sshPassphrase: sshPassphrase,
-                            redisSentinelPassword: redisSentinelPassword,
-                            autoConnect: false
-                        )
-                        dismiss()
+                    .buttonStyle(.bordered)
+                    .disabled(!canTestOrSave)
+
+                    Button("保存并连接") {
+                        saveCurrentProfile(autoConnect: true)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canTestOrSave)
+                } else {
+                    Button("保存") {
+                        saveCurrentProfile(autoConnect: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canTestOrSave)
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canTestOrSave)
             }
             .padding(16)
         }
         .frame(width: 580, height: 560)
+        .onChange(of: host) { _, _ in testResult = nil }
+        .onChange(of: portText) { _, _ in testResult = nil }
+        .onChange(of: username) { _, _ in testResult = nil }
+        .onChange(of: password) { _, _ in testResult = nil }
+        .onChange(of: useTLS) { _, _ in testResult = nil }
+        .onChange(of: sshHost) { _, _ in testResult = nil }
         .onAppear {
             sshConfigHosts = SSHConfigParser.loadDefaultHosts()
             if let existing = appState.editingProfile {
@@ -849,8 +870,34 @@ struct ConnectionEditorSheet: View {
         return result
     }
 
+    private func saveCurrentProfile(autoConnect: Bool) {
+        if !uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && uriParseHint == nil {
+            parseConnectionURI()
+        }
+        let profile = buildProfile()
+        if httpTunnelEnabled && !httpTunnelToken.isEmpty {
+            _ = KeychainService.savePassword(httpTunnelToken, account: "\(profile.id)::http_tunnel_token")
+        } else {
+            _ = KeychainService.deletePassword(account: "\(profile.id)::http_tunnel_token")
+        }
+        Task {
+            await appState.saveConnection(
+                profile,
+                password: password,
+                sshPassword: sshPassword,
+                sshPassphrase: sshPassphrase,
+                redisSentinelPassword: redisSentinelPassword,
+                autoConnect: autoConnect
+            )
+            dismiss()
+        }
+    }
+
     private func parseConnectionURI() {
-        let raw = uriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        var raw = uriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.lowercased().hasPrefix("jdbc:") {
+            raw = String(raw.dropFirst(5))
+        }
         if raw.lowercased().hasPrefix("sqlite://") || raw.lowercased().hasPrefix("sqlite3://") {
             let path = raw
                 .replacingOccurrences(of: "sqlite3://", with: "", options: [.caseInsensitive, .anchored])
@@ -923,6 +970,7 @@ struct ConnectionEditorSheet: View {
         }
 
         if let queryItems = comps.queryItems {
+            var remainingParams: [String] = []
             for item in queryItems {
                 let key = item.name.lowercased()
                 let val = (item.value ?? "").lowercased()
@@ -947,7 +995,12 @@ struct ConnectionEditorSheet: View {
                         useTLS = true
                         tlsMode = "require"
                     }
+                } else if !item.name.isEmpty {
+                    remainingParams.append(item.value.map { "\(item.name)=\($0)" } ?? item.name)
                 }
+            }
+            if !remainingParams.isEmpty {
+                extraParams = remainingParams.joined(separator: "&")
             }
         }
 

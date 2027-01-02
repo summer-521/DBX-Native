@@ -95,9 +95,12 @@ struct BackgroundTaskCenterPopover: View {
                     } label: {
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.caption2)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("展开/收起任务日志")
+                    .accessibilityLabel(isExpanded ? "收起任务日志" : "展开任务日志")
                 }
             }
 
