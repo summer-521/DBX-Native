@@ -876,14 +876,25 @@ struct SQLResultPanelView: View {
                         Text("将丢弃当前表格的 \(summary) 待提交变更，且不可恢复。")
                     }
 
+                    let hasFilledInsert = tab.pendingInserts.contains { row in
+                        row.contains { $0 != nil }
+                    }
+                    let canCommitPending = editCount > 0 || deleteCount > 0 || hasFilledInsert
+
                     Button {
                         Task { await appState.commitPendingEdits() }
                     } label: {
                         Label("提交修改 (\(summary))", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(deleteCount > 0 ? .red : (insertCount > 0 && editCount == 0 ? .green : .orange))
+                            .foregroundStyle(
+                                !canCommitPending
+                                    ? Color.secondary.opacity(0.55)
+                                    : (deleteCount > 0 ? Color.red : (insertCount > 0 && editCount == 0 ? Color.green : Color.orange))
+                            )
                     }
                     .buttonStyle(.plain)
+                    .disabled(!canCommitPending)
+                    .help(canCommitPending ? "提交当前所有待保存修改 (⌘S)" : "请先为新增行填写至少一个字段值后再提交")
                 }
 
                 if mode == .table {

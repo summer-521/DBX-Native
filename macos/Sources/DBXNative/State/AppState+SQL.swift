@@ -3078,20 +3078,23 @@ extension AppState {
         return nonTextTokens.contains { lower.contains($0) }
     }
 
+    @discardableResult
     func insertRow(
         values: [String: String],
         nullColumns: Set<String> = [],
         expressionColumns: Set<String> = [],
         explicitEmptyColumns: Set<String> = []
-    ) async {
+    ) async -> String? {
         guard let idx = activeTabIndex,
               let db = sqlTabs[idx].database,
               let table = sqlTabs[idx].tableName
-        else { return }
+        else { return "未找到当前数据表上下文" }
 
         let targetTabID = sqlTabs[idx].id
         let connID = sqlTabs[idx].connectionID
-        guard !blockIfSQLReadOnly(connID, action: "插入数据行") else { return }
+        if isReadOnlyConnection(connID) {
+            return "当前连接已开启只读保护模式，已阻止插入数据行。"
+        }
         let schema = sqlTabs[idx].schema
         let connEngine = engine(for: connID)
         let doubleQuotes = connEngine.usesDoubleQuoteIdentifiers
@@ -3146,9 +3149,10 @@ extension AppState {
             if let currentIdx = tabIndex(for: targetTabID) {
                 sqlTabs[currentIdx].statusMessage = postStatus
             }
+            return nil
         } catch {
-            errorMessage = formatError(error)
             statusMessage = "插入行失败"
+            return formatError(error)
         }
     }
 

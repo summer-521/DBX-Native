@@ -199,7 +199,7 @@ struct InsertRowSheet: View {
                 }
             }
 
-            if let err = submitError ?? appState.errorMessage, !err.isEmpty {
+            if let err = submitError, !err.isEmpty {
                 Divider()
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -211,7 +211,6 @@ struct InsertRowSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button {
                         submitError = nil
-                        appState.errorMessage = nil
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2)
@@ -233,7 +232,6 @@ struct InsertRowSheet: View {
                 Spacer()
                 Button("取消") {
                     submitError = nil
-                    appState.errorMessage = nil
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
@@ -241,15 +239,14 @@ struct InsertRowSheet: View {
                     Task {
                         isSubmitting = true
                         submitError = nil
-                        appState.errorMessage = nil
-                        await appState.insertRow(
+                        let err = await appState.insertRow(
                             values: fieldValues,
                             nullColumns: nullColumns,
                             expressionColumns: expressionColumns,
                             explicitEmptyColumns: explicitEmptyColumns
                         )
                         isSubmitting = false
-                        if let err = appState.errorMessage, !err.isEmpty {
+                        if let err, !err.isEmpty {
                             submitError = err
                         } else {
                             dismiss()
@@ -263,10 +260,5 @@ struct InsertRowSheet: View {
             .padding(14)
         }
         .frame(width: 580, height: 480)
-        .onDisappear {
-            if submitError != nil {
-                appState.errorMessage = nil
-            }
-        }
     }
 }
