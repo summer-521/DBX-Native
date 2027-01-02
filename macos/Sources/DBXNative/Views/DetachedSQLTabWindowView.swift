@@ -72,6 +72,15 @@ struct DetachedSQLTabWindowView: View {
                                     engine: tabEngine,
                                     controller: editorController,
                                     fontSize: CGFloat(appState.preferences.editorFontSize),
+                                    fontFamily: appState.preferences.editorFontFamily,
+                                    onAdjustFontSize: { delta in
+                                        if delta == 0 {
+                                            appState.preferences.editorFontSize = 12.0
+                                        } else {
+                                            appState.preferences.editorFontSize = min(22.0, max(10.0, appState.preferences.editorFontSize + Double(delta)))
+                                        }
+                                        appState.persistPreferences()
+                                    },
                                     wordWrapEnabled: appState.preferences.editorWordWrap,
                                     autoCompletionEnabled: appState.preferences.autoCompletionEnabled,
                                     autoClosePairs: appState.preferences.autoClosePairs,

@@ -12,6 +12,8 @@ struct SQLTextEditor: NSViewRepresentable {
     var engine: DatabaseEngine = .mysql
     var controller: SQLEditorController? = nil
     var fontSize: CGFloat = 12
+    var fontFamily: String = ""
+    var onAdjustFontSize: ((Int) -> Void)? = nil
     var wordWrapEnabled: Bool = true
     var autoCompletionEnabled: Bool = true
     var autoClosePairs: Bool = true
@@ -29,6 +31,20 @@ struct SQLTextEditor: NSViewRepresentable {
     var onExecuteAll: (() -> Void)? = nil
     var onExplain: ((String?) -> Void)? = nil
     var onExecute: (String?) -> Void
+
+    static func resolveFont(family: String, size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        let trimmed = family.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let traits: NSFontTraitMask = (weight == .semibold || weight == .bold) ? .boldFontMask : []
+            if let font = NSFontManager.shared.font(withFamily: trimmed, traits: traits, weight: weight == .semibold ? 7 : 5, size: size) {
+                return font
+            }
+            if let font = NSFont(name: trimmed, size: size) {
+                return font
+            }
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -68,7 +84,7 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        let initialFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let initialFont = Self.resolveFont(family: fontFamily, size: fontSize, weight: .regular)
         textView.font = initialFont
         textView.textColor = .labelColor
         textView.typingAttributes = [
@@ -171,6 +187,7 @@ struct SQLTextEditor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
         let fontChanged = context.coordinator.parent.fontSize != fontSize
+            || context.coordinator.parent.fontFamily != fontFamily
         let wrapChanged = context.coordinator.parent.wordWrapEnabled != wordWrapEnabled
         let engineChanged = context.coordinator.parent.engine != engine
         let diagnosticsEnabledChanged = context.coordinator.parent.diagnosticsEnabled != diagnosticsEnabled
@@ -194,7 +211,7 @@ struct SQLTextEditor: NSViewRepresentable {
         }
 
         if fontChanged {
-            let newFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let newFont = Self.resolveFont(family: fontFamily, size: fontSize, weight: .regular)
             textView.font = newFont
             textView.typingAttributes = [
                 .font: newFont,
@@ -332,6 +349,7 @@ struct SQLTextEditor: NSViewRepresentable {
         textView.onOpenFind = { [weak controller] showReplace in
             controller?.openFind(showReplace: showReplace)
         }
+        textView.onAdjustFontSize = onAdjustFontSize
         textView.onOpenGoToLine = { [weak controller] in
             controller?.openGoToLine()
         }
@@ -390,6 +408,7 @@ struct SQLTextEditor: NSViewRepresentable {
         var onToggleComment: (() -> Void)?
         var onTransformCase: ((Bool) -> Void)?
         var onOpenFind: ((Bool) -> Void)?
+        var onAdjustFontSize: ((Int) -> Void)?
         var onOpenGoToLine: (() -> Void)?
         var onFindNext: (() -> Void)?
         var onFindPrevious: (() -> Void)?
@@ -410,6 +429,19 @@ struct SQLTextEditor: NSViewRepresentable {
                 return super.performKeyEquivalent(with: event)
             }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let rawChars = event.charactersIgnoringModifiers ?? ""
+            if flags == .command && (rawChars == "=" || rawChars == "+") {
+                onAdjustFontSize?(1)
+                return true
+            }
+            if flags == .command && rawChars == "-" {
+                onAdjustFontSize?(-1)
+                return true
+            }
+            if flags == [.option, .command] && rawChars == "0" {
+                onAdjustFontSize?(0)
+                return true
+            }
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
             // Cmd + Z -> Undo
@@ -2411,8 +2443,9 @@ struct SQLTextEditor: NSViewRepresentable {
             let fullString = textView.string
             let nsString = fullString as NSString
             let totalLen = nsString.length
-            let activeBaseFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .regular)
-            let activeBoldFont = NSFont.monospacedSystemFont(ofSize: parent.fontSize, weight: .semibold)
+            let fontFamily = parent.fontFamily
+            let activeBaseFont = SQLTextEditor.resolveFont(family: fontFamily, size: parent.fontSize, weight: .regular)
+            let activeBoldFont = SQLTextEditor.resolveFont(family: fontFamily, size: parent.fontSize, weight: .semibold)
 
             let targetRange: NSRange
             if visibleOnly,
@@ -2467,8 +2500,8 @@ struct SQLTextEditor: NSViewRepresentable {
                       NSMaxRange(targetRange) <= (textView.string as NSString).length
                 else { return }
 
-                let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-                let boldFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
+                let baseFont = SQLTextEditor.resolveFont(family: fontFamily, size: fontSize, weight: .regular)
+                let boldFont = SQLTextEditor.resolveFont(family: fontFamily, size: fontSize, weight: .semibold)
                 self.applyHighlightSpans(
                     spans,
                     targetRange: targetRange,

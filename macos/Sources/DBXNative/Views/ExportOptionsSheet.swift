@@ -5,6 +5,7 @@ struct ExportOptionsSheet: View {
 
     let title: String
     let totalRowCount: Int
+    var tableTotalRowCount: Int? = nil
     let filteredRowCount: Int
     let selectedRowCount: Int
     let totalColumnCount: Int
@@ -85,9 +86,20 @@ struct ExportOptionsSheet: View {
                     .disabled(selectedRowCount == 0)
 
                     if filteredRowCount < totalRowCount {
-                        Text("当前结果网格已启用筛选，将按当前筛选后的 \(filteredRowCount) 行（共 \(totalRowCount) 行）导出。")
+                        Text("当前结果网格已启用筛选，将按当前筛选后的 \(filteredRowCount) 行（本页共 \(totalRowCount) 行）导出。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if let fullTableRows = tableTotalRowCount, fullTableRows > totalRowCount {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.caption)
+                            Text("分页提示：当前表共 \(fullTableRows) 行，本次仅导出当前页已加载的 \(totalRowCount) 行。如需导出整表数据，请在底部分页栏调大每页条数或使用「整库/多表逻辑备份」。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

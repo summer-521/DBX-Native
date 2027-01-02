@@ -1167,6 +1167,7 @@ enum SQLRunShortcutScope: String, Codable, CaseIterable, Identifiable, Sendable 
 
 struct AppPreferences: Codable, Equatable, Sendable {
     var editorFontSize: Double = 12.0
+    var editorFontFamily: String = ""
     var defaultPageSize: Int = 1000
     var autoCompletionEnabled: Bool = true
     var appearance: AppAppearanceMode = .system
@@ -1185,6 +1186,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case editorFontSize
+        case editorFontFamily
         case defaultPageSize
         case autoCompletionEnabled
         case appearance
@@ -1204,6 +1206,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
 
     init(
         editorFontSize: Double = 12.0,
+        editorFontFamily: String = "",
         defaultPageSize: Int = 1000,
         autoCompletionEnabled: Bool = true,
         appearance: AppAppearanceMode = .system,
@@ -1221,6 +1224,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         sqlRunShortcutScope: SQLRunShortcutScope = .currentStatement
     ) {
         self.editorFontSize = editorFontSize
+        self.editorFontFamily = editorFontFamily
         self.defaultPageSize = defaultPageSize
         self.autoCompletionEnabled = autoCompletionEnabled
         self.appearance = appearance
@@ -1241,6 +1245,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         editorFontSize = try c.decodeIfPresent(Double.self, forKey: .editorFontSize) ?? 12.0
+        editorFontFamily = try c.decodeIfPresent(String.self, forKey: .editorFontFamily) ?? ""
         defaultPageSize = try c.decodeIfPresent(Int.self, forKey: .defaultPageSize) ?? 1000
         autoCompletionEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCompletionEnabled) ?? true
         appearance = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearance) ?? .system

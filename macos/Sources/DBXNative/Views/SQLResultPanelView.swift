@@ -428,6 +428,7 @@ struct SQLResultPanelView: View {
                 ExportOptionsSheet(
                     title: tab.title,
                     totalRowCount: raw.rows.count,
+                    tableTotalRowCount: tab.totalRowCount,
                     filteredRowCount: displayRes.rows.count,
                     selectedRowCount: selectedGridRows.count,
                     totalColumnCount: allUserCols.count,

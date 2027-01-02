@@ -378,22 +378,27 @@ struct CellDetailEditorSheet: View {
                 .background(.bar.opacity(0.5))
             }
 
-            // WKT / EWKB 空间数据提示条
+            // WKT / EWKB 空间数据提示条与 2D 矢量预览
             if let spatial = spatialInfo {
                 Divider()
-                HStack(spacing: 8) {
-                    Image(systemName: "map.fill")
-                        .foregroundStyle(.teal)
-                    Text("空间几何数据：\(spatial)")
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Button("复制几何文本") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        formatNotice = "已复制空间数据"
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "map.fill")
+                            .foregroundStyle(.teal)
+                        Text("空间几何数据：\(spatial)")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button("复制几何文本") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            formatNotice = "已复制空间数据"
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    if let wktPreview = WKTGeometryPreview(wkt: text) {
+                        wktPreview
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
@@ -415,6 +420,7 @@ struct CellDetailEditorSheet: View {
                 case .text:
                     TextEditor(text: $text)
                         .font(.system(size: 12.5, design: .monospaced))
+                        .autocorrectionDisabled(true)
                         .scrollContentBackground(.hidden)
                         .padding(10)
                         .background(Color(nsColor: .textBackgroundColor))
@@ -890,3 +896,125 @@ struct JSONTreeRowView: View {
         }
     }
 }
+
+/// 轻量级 WKT 空间几何 2D 矢量预览（支持 POINT / LINESTRING / POLYGON / MULTI*，可选 SRID 前缀）
+private struct WKTGeometryPreview: View {
+    let rings: [[CGPoint]]
+    let isPolygon: Bool
+    let isPoint: Bool
+    let minX: Double
+    let maxX: Double
+    let minY: Double
+    let maxY: Double
+    let vertexCount: Int
+
+    init?(wkt raw: String) {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let semiIdx = text.firstIndex(of: ";"), text[..<semiIdx].uppercased().contains("SRID") {
+            text = String(text[text.index(after: semiIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let upper = text.uppercased()
+        let isPoly = upper.hasPrefix("POLYGON") || upper.hasPrefix("MULTIPOLYGON")
+        let isPt = upper.hasPrefix("POINT") || upper.hasPrefix("MULTIPOINT")
+        let isLine = upper.hasPrefix("LINESTRING") || upper.hasPrefix("MULTILINESTRING")
+        guard isPoly || isPt || isLine else { return nil }
+
+        // Extract innermost parenthesized coordinate groups "(x1 y1, x2 y2, ...)"
+        guard let regex = try? NSRegularExpression(pattern: #"\(([^()]+)\)"#) else { return nil }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        var parsedRings: [[CGPoint]] = []
+        var totalVerts = 0
+        var loX = Double.greatestFiniteMagnitude
+        var hiX = -Double.greatestFiniteMagnitude
+        var loY = Double.greatestFiniteMagnitude
+        var hiY = -Double.greatestFiniteMagnitude
+
+        for match in matches {
+            guard match.numberOfRanges >= 2 else { continue }
+            let group = nsText.substring(with: match.range(at: 1))
+            var pts: [CGPoint] = []
+            for pairStr in group.split(separator: ",") {
+                let nums = pairStr.split(whereSeparator: { $0.isWhitespace })
+                if nums.count >= 2, let x = Double(nums[0]), let y = Double(nums[1]), x.isFinite, y.isFinite {
+                    pts.append(CGPoint(x: x, y: y))
+                    loX = min(loX, x); hiX = max(hiX, x)
+                    loY = min(loY, y); hiY = max(hiY, y)
+                }
+            }
+            if !pts.isEmpty {
+                totalVerts += pts.count
+                parsedRings.append(pts)
+            }
+        }
+        guard !parsedRings.isEmpty, loX.isFinite, hiX.isFinite else { return nil }
+        self.rings = parsedRings
+        self.isPolygon = isPoly
+        self.isPoint = isPt
+        self.minX = loX
+        self.maxX = hiX
+        self.minY = loY
+        self.maxY = hiY
+        self.vertexCount = totalVerts
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Canvas { ctx, size in
+                let pad: CGFloat = 12
+                let drawW = max(1, size.width - pad * 2)
+                let drawH = max(1, size.height - pad * 2)
+                let spanX = maxX - minX
+                let spanY = maxY - minY
+
+                func project(_ pt: CGPoint) -> CGPoint {
+                    let nx: CGFloat = spanX > 1e-12 ? CGFloat((Double(pt.x) - minX) / spanX) : 0.5
+                    let ny: CGFloat = spanY > 1e-12 ? CGFloat((Double(pt.y) - minY) / spanY) : 0.5
+                    return CGPoint(x: pad + nx * drawW, y: size.height - pad - ny * drawH)
+                }
+
+                for ring in rings {
+                    if isPoint || ring.count == 1 {
+                        for pt in ring {
+                            let p = project(pt)
+                            let dot = Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7))
+                            ctx.fill(dot, with: .color(.teal))
+                        }
+                    } else {
+                        var path = Path()
+                        for (idx, pt) in ring.enumerated() {
+                            let p = project(pt)
+                            if idx == 0 {
+                                path.move(to: p)
+                            } else {
+                                path.addLine(to: p)
+                            }
+                        }
+                        if isPolygon {
+                            path.closeSubpath()
+                            ctx.fill(path, with: .color(.teal.opacity(0.22)))
+                        }
+                        ctx.stroke(path, with: .color(.teal), lineWidth: 1.5)
+                    }
+                }
+            }
+            .frame(width: 150, height: 76)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.teal.opacity(0.3), lineWidth: 0.75))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("顶点数：\(vertexCount)（\(rings.count) 组坐标）")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text(String(format: "X: [%.4f, %.4f]", minX, maxX))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(String(format: "Y: [%.4f, %.4f]", minY, maxY))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+}
+

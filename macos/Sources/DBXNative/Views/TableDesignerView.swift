@@ -1087,12 +1087,13 @@ struct TableDesignerView: View {
 
             if subTab == .fields {
                 Button {
+                    let isSQLite = draft.engine == .sqlite
                     let newRow = DesignerFieldRow(
                         originalName: nil,
                         originalSnapshot: nil,
                         name: "",
-                        baseType: "varchar",
-                        length: "255",
+                        baseType: isSQLite ? "TEXT" : "varchar",
+                        length: isSQLite ? "" : "255",
                         decimals: "",
                         notNull: false,
                         isPrimaryKey: false,
@@ -1744,7 +1745,9 @@ struct TableDesignerView: View {
 
                                         AlignedMenuDropdown(
                                             selection: idx.indexKind,
-                                            options: ["NORMAL", "UNIQUE", "FULLTEXT"],
+                                            options: (draft.engine == .mysql || draft.engine == .mariadb)
+                                                ? ["NORMAL", "UNIQUE", "FULLTEXT"]
+                                                : ["NORMAL", "UNIQUE"],
                                             width: idxWKind
                                         ) { newKind in
                                             idx.indexKind = newKind
@@ -1752,14 +1755,22 @@ struct TableDesignerView: View {
 
                                         columnDivider
 
-                                        AlignedMenuDropdown(
-                                            selection: idx.indexMethod,
-                                            options: draft.engine == .postgresql
-                                                ? ["BTREE", "HASH", "GIN", "GIST", "BRIN"]
-                                                : ["BTREE", "HASH"],
-                                            width: idxWMethod
-                                        ) { newMethod in
-                                            idx.indexMethod = newMethod
+                                        if draft.engine == .sqlite {
+                                            Text("BTREE")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: idxWMethod, alignment: .leading)
+                                                .padding(.horizontal, 8)
+                                        } else {
+                                            AlignedMenuDropdown(
+                                                selection: idx.indexMethod,
+                                                options: draft.engine == .postgresql
+                                                    ? ["BTREE", "HASH", "GIN", "GIST", "BRIN"]
+                                                    : ["BTREE", "HASH"],
+                                                width: idxWMethod
+                                            ) { newMethod in
+                                                idx.indexMethod = newMethod
+                                            }
                                         }
 
                                         columnDivider

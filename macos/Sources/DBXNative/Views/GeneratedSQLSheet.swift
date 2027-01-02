@@ -71,27 +71,25 @@ struct GeneratedSQLSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary, lineWidth: 1))
 
                 GroupBox {
-                    HStack(spacing: 24) {
+                    HStack(spacing: 16) {
                         Toggle("使用完全限定名称", isOn: $useFullyQualifiedName)
                             .toggleStyle(.checkbox)
 
-                        Toggle("紧凑型 SQL", isOn: Binding(
-                            get: { compactSQL },
-                            set: { newVal in
-                                compactSQL = newVal
-                                if newVal { formatSQL = false }
-                            }
-                        ))
-                        .toggleStyle(.checkbox)
+                        Spacer()
 
-                        Toggle("格式化 SQL", isOn: Binding(
-                            get: { formatSQL },
-                            set: { newVal in
-                                formatSQL = newVal
-                                if newVal { compactSQL = false }
+                        Picker("格式", selection: Binding<Int>(
+                            get: { compactSQL ? 1 : (formatSQL ? 2 : 0) },
+                            set: { mode in
+                                compactSQL = (mode == 1)
+                                formatSQL = (mode == 2)
                             }
-                        ))
-                        .toggleStyle(.checkbox)
+                        )) {
+                            Text("标准").tag(0)
+                            Text("紧凑单行").tag(1)
+                            Text("多行格式化").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 240)
                     }
                     .font(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -107,18 +105,19 @@ struct GeneratedSQLSheet: View {
                 Spacer()
 
                 Button {
-                    copyToPasteboard()
-                } label: {
-                    Text(copiedRecently ? "已复制" : "复制")
-                        .frame(minWidth: 72)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
                     dismiss()
                 } label: {
                     Text("关闭")
                         .frame(minWidth: 72)
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    copyToPasteboard()
+                } label: {
+                    Text(copiedRecently ? "已复制" : "复制 SQL")
+                        .frame(minWidth: 80)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

@@ -11,6 +11,16 @@ struct AppSettingsView: View {
     @State private var knownHosts: [SSHKnownHostEntry] = []
     @State private var knownHostsError: String? = nil
 
+    private static let installedMonospaceFonts: [String] = {
+        let preferredOrder = [
+            "JetBrains Mono", "JetBrainsMono Nerd Font", "Fira Code", "Maple Mono",
+            "Cascadia Mono", "Cascadia Code", "Hack", "Source Code Pro",
+            "Menlo", "Monaco", "Courier New", "Andale Mono",
+        ]
+        let available = Set(NSFontManager.shared.availableFontFamilies)
+        return preferredOrder.filter { available.contains($0) }
+    }()
+
     private var adaptiveWindowHeight: CGFloat {
         switch appState.selectedSettingsTab {
         case .general: 590
@@ -160,6 +170,12 @@ struct AppSettingsView: View {
             }
 
             Section("SQL 编辑器") {
+                Picker("编辑器字体", selection: $appState.preferences.editorFontFamily) {
+                    Text("系统等宽 (SF Mono)").tag("")
+                    ForEach(Self.installedMonospaceFonts, id: \.self) { family in
+                        Text(family).tag(family)
+                    }
+                }
                 LabeledContent("编辑器字号") {
                     HStack(spacing: 8) {
                         Text("\(Int(appState.preferences.editorFontSize)) pt")
@@ -167,7 +183,7 @@ struct AppSettingsView: View {
                         Stepper(
                             "",
                             value: $appState.preferences.editorFontSize,
-                            in: 10...20,
+                            in: 10...22,
                             step: 1
                         )
                         .labelsHidden()

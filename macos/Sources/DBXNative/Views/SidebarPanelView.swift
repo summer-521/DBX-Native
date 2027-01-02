@@ -381,18 +381,29 @@ struct SidebarPanelView: View {
                 isSidebarSearchFocused = true
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(appState.connectionGroups) { group in
-                        groupTreeNode(group, depth: 0)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(appState.connectionGroups) { group in
+                            groupTreeNode(group, depth: 0)
+                        }
+                        ForEach(appState.ungroupedProfiles) { profile in
+                            connectionTreeNode(profile, depth: 0)
+                                .id("conn::\(profile.id)")
+                        }
                     }
-                    ForEach(appState.ungroupedProfiles) { profile in
-                        connectionTreeNode(profile, depth: 0)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                .environment(\.sidebarTreeIsFocused, isSidebarTreeFocused)
+                .onChange(of: appState.selectedProfileID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            scrollProxy.scrollTo("conn::\(newID)", anchor: .center)
+                        }
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .contentShape(Rectangle())
@@ -1783,7 +1794,21 @@ struct SidebarPanelView: View {
 
 }
 
+private struct SidebarTreeFocusedKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+private extension EnvironmentValues {
+    var sidebarTreeIsFocused: Bool {
+        get { self[SidebarTreeFocusedKey.self] }
+        set { self[SidebarTreeFocusedKey.self] = newValue }
+    }
+}
+
 private struct SidebarRowView<Label: View>: View {
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.sidebarTreeIsFocused) private var isTreeFocused
+
     let depth: Int
     let hasChevron: Bool
     var isExpanded: Bool = false
@@ -1796,12 +1821,16 @@ private struct SidebarRowView<Label: View>: View {
     @State private var isHovered: Bool = false
     @State private var lastClickTime: Date? = nil
 
+    private var isEmphasizedSelection: Bool {
+        isSelected && isTreeFocused && controlActiveState == .key
+    }
+
     var body: some View {
         HStack(spacing: 3) {
             if hasChevron {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
+                    .foregroundStyle(isEmphasizedSelection ? Color.white.opacity(0.9) : Color.secondary)
                     .frame(width: 20, height: 22)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -1812,7 +1841,7 @@ private struct SidebarRowView<Label: View>: View {
                     .frame(width: 20)
             }
 
-            label(isSelected)
+            label(isEmphasizedSelection)
         }
         .padding(.leading, CGFloat(depth) * 14 + 2)
         .padding(.trailing, 8)
@@ -1820,7 +1849,7 @@ private struct SidebarRowView<Label: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             isSelected
-                ? Color.accentColor
+                ? (isEmphasizedSelection ? Color.accentColor : Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
                 : (isHovered ? Color.primary.opacity(0.06) : Color.clear),
             in: RoundedRectangle(cornerRadius: 5)
         )
