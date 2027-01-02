@@ -449,7 +449,14 @@ struct SQLResultPanelView: View {
     private func resultGridArea(tab: SQLWorkspaceTab, showExecuteButton: Bool) -> some View {
         VStack(spacing: 0) {
             Group {
-                if let error = tab.errorMessage {
+                if tab.showingMessages {
+                    VStack(spacing: 0) {
+                        resultHeaderBar(tab: tab, currentResult: rawTabResult)
+                        Divider()
+                        executionLogsView(tab: tab)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error = tab.errorMessage, tab.activePinnedResultID == nil {
                     VStack(spacing: 0) {
                         resultHeaderBar(tab: tab, currentResult: rawTabResult)
                         Divider()
@@ -506,13 +513,6 @@ struct SQLResultPanelView: View {
                         }
                         .padding(24)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if tab.showingMessages {
-                    VStack(spacing: 0) {
-                        resultHeaderBar(tab: tab, currentResult: rawTabResult)
-                        Divider()
-                        executionLogsView(tab: tab)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let displayResult = activeDisplayResult {

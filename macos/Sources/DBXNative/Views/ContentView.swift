@@ -642,7 +642,15 @@ private struct ContentViewAlertsModifier: ViewModifier {
             .alert(
                 appState.activeProfile?.environment == .prod ? "[PROD] 高危 SQL 操作确认" : "高危 SQL 操作确认",
                 isPresented: Binding(
-                    get: { appState.pendingDangerousSQL != nil },
+                    get: {
+                        guard appState.pendingDangerousSQL != nil else { return false }
+                        if let tabID = appState.pendingDangerousTabID,
+                           appState.detachedTabIDs.contains(tabID)
+                        {
+                            return false
+                        }
+                        return true
+                    },
                     set: { if !$0 { appState.cancelDangerousSQL() } }
                 ),
                 presenting: appState.currentDangerousSQLSnapshot

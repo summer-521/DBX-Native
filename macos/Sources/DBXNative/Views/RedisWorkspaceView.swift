@@ -459,6 +459,31 @@ struct RedisWorkspaceView: View {
                     dbTabBar(connectionID: connID, currentDB: currentDB)
                     Divider()
 
+                    if let err = appState.errorMessage, !err.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                                .lineLimit(2)
+                            Spacer()
+                            Button {
+                                appState.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.08))
+                        Divider()
+                    }
+
                     HSplitView {
                         keyBrowserPane
                         rightWorkspacePane
@@ -1540,7 +1565,8 @@ struct RedisWorkspaceView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .help("重命名键")
+                            .disabled(isReadOnlyRedis)
+                            .help(isReadOnlyRedis ? "只读连接已禁用重命名键" : "重命名键")
                             .accessibilityLabel("重命名键")
                             .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -1576,11 +1602,12 @@ struct RedisWorkspaceView: View {
                                 Image(systemName: "trash")
                                     .font(.system(size: 12))
                                     .frame(width: 16, height: 16)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(isReadOnlyRedis ? Color.secondary : Color.red)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .help("删除键")
+                            .disabled(isReadOnlyRedis)
+                            .help(isReadOnlyRedis ? "只读连接已禁用删除键" : "删除键")
                             .accessibilityLabel("删除键")
                         }
 
@@ -1637,30 +1664,35 @@ struct RedisWorkspaceView: View {
                                 .foregroundStyle(.orange)
                             }
                             .buttonStyle(.plain)
-                            .help("点击修改过期时间 (TTL)")
+                            .disabled(isReadOnlyRedis)
+                            .help(isReadOnlyRedis ? "只读连接已禁用修改 TTL" : "点击修改过期时间 (TTL)")
                             .popover(isPresented: $showTTLPopover, arrowEdge: .bottom) {
                                 let parsedTTL = Int64(appState.redisTTLInput.trimmingCharacters(in: .whitespaces))
                                 let isValidTTL = parsedTTL != nil && (parsedTTL ?? -2) >= -1
-                                VStack(alignment: .leading, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 10) {
                                     Text("设置过期时间 TTL（秒，-1 为永不过期）")
                                         .font(.caption.weight(.semibold))
                                     TextField("-1", text: $appState.redisTTLInput)
                                         .textFieldStyle(.roundedBorder)
-                                        .frame(width: 240)
+                                        .frame(width: 260)
                                         .onSubmit {
                                             guard isValidTTL else { return }
                                             showTTLPopover = false
                                             Task { await appState.updateCurrentRedisTTL() }
                                         }
-                                    HStack(spacing: 5) {
-                                        ForEach([("1m", "60"), ("1h", "3600"), ("1d", "86400"), ("永不过期", "-1")], id: \.0) { label, val in
-                                            Button(label) {
+                                    HStack(spacing: 6) {
+                                        ForEach([("1 分钟", "60"), ("1 小时", "3600"), ("1 天", "86400"), ("永不过期", "-1")], id: \.0) { label, val in
+                                            Button {
                                                 appState.redisTTLInput = val
+                                            } label: {
+                                                Text(label)
+                                                    .frame(maxWidth: .infinity)
                                             }
                                             .buttonStyle(.bordered)
-                                            .controlSize(.mini)
+                                            .controlSize(.small)
                                         }
                                     }
+                                    .frame(width: 260)
                                     HStack {
                                         Spacer()
                                         Button("取消") { showTTLPopover = false }
@@ -1672,7 +1704,7 @@ struct RedisWorkspaceView: View {
                                         .disabled(!isValidTTL)
                                     }
                                 }
-                                .padding(12)
+                                .padding(14)
                             }
 
                             Button {
@@ -1689,9 +1721,11 @@ struct RedisWorkspaceView: View {
                                 .frame(height: 24)
                                 .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
                                 .contentShape(RoundedRectangle(cornerRadius: 6))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(isReadOnlyRedis ? Color.secondary : Color.primary)
                             }
                             .buttonStyle(.plain)
+                            .disabled(isReadOnlyRedis)
+                            .help(isReadOnlyRedis ? "只读连接已禁用复制 Key" : "复制为新 Key (COPY)")
                             .popover(isPresented: $showCopyKeyPopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("复制键 (COPY)")
@@ -1735,9 +1769,11 @@ struct RedisWorkspaceView: View {
                                     .frame(height: 24)
                                     .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
                                     .contentShape(RoundedRectangle(cornerRadius: 6))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(isReadOnlyRedis ? Color.secondary : Color.primary)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(isReadOnlyRedis)
+                                .help(isReadOnlyRedis ? "只读连接已禁用移动库" : "移动键到其它数据库 (MOVE)")
                                 .popover(isPresented: $showMoveKeyPopover, arrowEdge: .bottom) {
                                     VStack(alignment: .leading, spacing: 8) {
                                         Text("移动键到其它数据库 (MOVE)")
@@ -2075,7 +2111,8 @@ struct RedisWorkspaceView: View {
                     Label("保存", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!hasUnsavedStringChanges || isBinaryKey || isTruncatedKey)
+                .disabled(isReadOnlyRedis || !hasUnsavedStringChanges || isBinaryKey || isTruncatedKey)
+                .help(isReadOnlyRedis ? "只读连接已禁用保存修改" : "保存当前键值修改")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

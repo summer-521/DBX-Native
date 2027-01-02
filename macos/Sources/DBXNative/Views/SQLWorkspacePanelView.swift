@@ -828,259 +828,368 @@ struct SQLWorkspacePanelView: View {
     }
 
     private var sqlTabBar: some View {
-        HStack(spacing: 0) {
+        let visibleSQLTabs = appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }
+        let allTabIDs: [UUID] = appState.designerTabs.map(\.id) + visibleSQLTabs.map(\.id)
+        let currentActiveTabUUID: UUID? = appState.activeDesignerID ?? appState.activeTabID
+
+        return HStack(spacing: 0) {
             ScrollViewReader { scrollProxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(appState.showingObjectBrowser ? Color.accentColor : .secondary)
-                    Text("对象")
-                        .font(.system(size: 11.5, weight: appState.showingObjectBrowser ? .semibold : .medium))
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(
-                    appState.showingObjectBrowser ? Color.accentColor.opacity(0.14) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    appState.showingObjectBrowser = true
-                    appState.activeDesignerID = nil
-                    if let connID = appState.selectedProfileID, let db = appState.selectedDatabase {
-                        Task {
-                            await appState.loadDatabaseObjects(
-                                connectionID: connID,
-                                database: db,
-                                schema: appState.selectedSchema
+                HStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(appState.showingObjectBrowser ? Color.accentColor : .secondary)
+                                Text("对象")
+                                    .font(.system(size: 11.5, weight: appState.showingObjectBrowser ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(
+                                appState.showingObjectBrowser ? Color.accentColor.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6)
                             )
-                        }
-                    }
-                }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                appState.showingObjectBrowser = true
+                                appState.activeDesignerID = nil
+                                if let connID = appState.selectedProfileID, let db = appState.selectedDatabase {
+                                    Task {
+                                        await appState.loadDatabaseObjects(
+                                            connectionID: connID,
+                                            database: db,
+                                            schema: appState.selectedSchema
+                                        )
+                                    }
+                                }
+                            }
 
-                ForEach(appState.designerTabs) { draft in
-                    let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == draft.id
-                    HStack(spacing: 6) {
-                        Image(systemName: "pencil.and.list.clipboard")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(isActive ? Color.accentColor : .orange)
-                        Text(draft.tabTitle)
-                            .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
-                            .lineLimit(1)
-                        if draft.hasUnsavedChanges {
-                            Circle()
-                                .fill(.orange)
-                                .frame(width: 6, height: 6)
-                        }
-                        Button {
-                            appState.closeDesignerTab(draft.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(
-                        isActive ? Color.accentColor.opacity(0.14) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        appState.showingObjectBrowser = false
-                        appState.activeDesignerID = draft.id
-                    }
-                    .id(draft.id)
-                }
-
-                ForEach(appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }) { tab in
-                    let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == nil && appState.activeTabID == tab.id
-                    let tabIndex = appState.sqlTabs.firstIndex(where: { $0.id == tab.id }) ?? 0
-                    let hasOtherUnpinned = appState.sqlTabs.contains { $0.id != tab.id && !$0.isPinned }
-                    let hasRightUnpinned = tabIndex + 1 < appState.sqlTabs.count
-                        && appState.sqlTabs.suffix(from: tabIndex + 1).contains { !$0.isPinned }
-                    let hasAnyUnpinned = appState.sqlTabs.contains { !$0.isPinned }
-
-                    let tabProfile = appState.profile(for: tab.connectionID)
-                    let tabEnv = tabProfile?.environment ?? .none
-
-                    HStack(spacing: 6) {
-                        if tab.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(.orange)
-                        }
-                        Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                        Text(tab.title)
-                            .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
-                            .lineLimit(1)
-                        if tab.hasUncommittedManualTransaction {
-                            Text("TX")
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.orange, in: Capsule())
-                                .help("存在未提交的手动事务，请注意及时提交或回滚")
-                        }
-                        if tab.hasAnyPendingGridChanges || tab.isModified {
-                            Circle()
-                                .fill(
-                                    !tab.pendingDeletes.isEmpty
-                                        ? .red
-                                        : (tab.isModified || !tab.pendingEdits.isEmpty ? .orange : .green)
+                            ForEach(appState.designerTabs) { draft in
+                                let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == draft.id
+                                HStack(spacing: 6) {
+                                    Image(systemName: "pencil.and.list.clipboard")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(isActive ? Color.accentColor : .orange)
+                                    Text(draft.tabTitle)
+                                        .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                                        .lineLimit(1)
+                                    if draft.hasUnsavedChanges {
+                                        Circle()
+                                            .fill(.orange)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Button {
+                                        appState.closeDesignerTab(draft.id)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
+                                .background(
+                                    isActive ? Color.accentColor.opacity(0.14) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6)
                                 )
-                                .frame(width: 6, height: 6)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    appState.showingObjectBrowser = false
+                                    appState.activeDesignerID = draft.id
+                                }
+                                .id(draft.id)
+                            }
+
+                            ForEach(visibleSQLTabs) { tab in
+                                let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == nil && appState.activeTabID == tab.id
+                                let tabIndex = appState.sqlTabs.firstIndex(where: { $0.id == tab.id }) ?? 0
+                                let hasOtherUnpinned = appState.sqlTabs.contains { $0.id != tab.id && !$0.isPinned }
+                                let hasRightUnpinned = tabIndex + 1 < appState.sqlTabs.count
+                                    && appState.sqlTabs.suffix(from: tabIndex + 1).contains { !$0.isPinned }
+                                let hasAnyUnpinned = appState.sqlTabs.contains { !$0.isPinned }
+
+                                let tabProfile = appState.profile(for: tab.connectionID)
+                                let tabEnv = tabProfile?.environment ?? .none
+
+                                HStack(spacing: 6) {
+                                    if tab.isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.orange)
+                                    }
+                                    Image(systemName: tab.tableName != nil ? "tablecells" : "terminal")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                    Text(tab.title)
+                                        .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                                        .lineLimit(1)
+                                    if tab.hasUncommittedManualTransaction {
+                                        Text("TX")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange, in: Capsule())
+                                            .help("存在未提交的手动事务，请注意及时提交或回滚")
+                                    }
+                                    if tab.hasAnyPendingGridChanges || tab.isModified {
+                                        Circle()
+                                            .fill(
+                                                !tab.pendingDeletes.isEmpty
+                                                    ? .red
+                                                    : (tab.isModified || !tab.pendingEdits.isEmpty ? .orange : .green)
+                                            )
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    if !tab.isPinned {
+                                        Button {
+                                            appState.closeTab(tab.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("关闭标签页 \(tab.title)")
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
+                                .background(
+                                    isActive ? Color.accentColor.opacity(0.14) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
+                                .overlay(alignment: .top) {
+                                    if tabEnv != .none {
+                                        Capsule()
+                                            .fill(tabEnv.tintColor.opacity(isActive ? 0.9 : 0.45))
+                                            .frame(height: 2)
+                                            .padding(.horizontal, 6)
+                                    }
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(
+                                            draggingTabID == tab.id ? Color.accentColor.opacity(0.55) : Color.clear,
+                                            lineWidth: 1
+                                        )
+                                )
+                                .opacity(draggingTabID == tab.id ? 0.55 : 1.0)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    let now = Date()
+                                    if lastTabTapID == tab.id,
+                                       now.timeIntervalSince(lastTabTapTime) < 0.35,
+                                       tab.tableName == nil {
+                                        lastTabTapID = nil
+                                        renameTabInput = tab.title
+                                        renamingTabID = tab.id
+                                    } else {
+                                        lastTabTapID = tab.id
+                                        lastTabTapTime = now
+                                        if !isActive {
+                                            appState.activeTabID = tab.id
+                                            appState.activeDesignerID = nil
+                                            appState.showingObjectBrowser = false
+                                            Task { await appState.selectTab(tab.id) }
+                                        }
+                                    }
+                                }
+                                .onDrag {
+                                    draggingTabID = tab.id
+                                    return NSItemProvider(object: tab.id.uuidString as NSString)
+                                }
+                                .onDrop(
+                                    of: [UTType.plainText],
+                                    delegate: SQLTabDropDelegate(
+                                        targetTabID: tab.id,
+                                        draggingTabID: $draggingTabID,
+                                        appState: appState
+                                    )
+                                )
+                                .contextMenu {
+                                    Button("拆出到独立窗口") {
+                                        appState.detachTab(id: tab.id)
+                                        openWindow(id: "detached-sql-tab", value: tab.id)
+                                    }
+                                    if tab.tableName == nil {
+                                        Button("重命名标签页...") {
+                                            renameTabInput = tab.title
+                                            renamingTabID = tab.id
+                                        }
+                                    }
+                                    Divider()
+                                    Button(tab.isPinned ? "取消固定标签页" : "固定标签页") {
+                                        appState.togglePinTab(tab.id)
+                                    }
+                                    if tab.tableName == nil {
+                                        Button("复制查询标签页") {
+                                            appState.duplicateTab(tab.id)
+                                        }
+                                    }
+                                    Divider()
+                                    Button("关闭标签页") {
+                                        appState.closeTab(tab.id)
+                                    }
+                                    .disabled(tab.isPinned)
+                                    Button("关闭其他标签页") {
+                                        appState.closeOtherTabs(keeping: tab.id)
+                                    }
+                                    .disabled(!hasOtherUnpinned)
+                                    Button("关闭右侧标签页") {
+                                        appState.closeTabsToRight(of: tab.id)
+                                    }
+                                    .disabled(!hasRightUnpinned)
+                                    Divider()
+                                    Button("关闭所有未固定标签页") {
+                                        appState.closeAllUnpinnedTabs()
+                                    }
+                                    .disabled(!hasAnyUnpinned)
+                                }
+                                .id(tab.id)
+                            }
+
+                            if let connID = appState.selectedProfileID {
+                                Button {
+                                    appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.primary.opacity(0.8))
+                                        .frame(width: 26, height: 24)
+                                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.leading, 2)
+                                .help("新建查询标签页 (⌘T)")
+                                .accessibilityLabel("新建查询标签页")
+                            }
                         }
-                        if !tab.isPinned {
+                        .padding(.horizontal, 8)
+                        .frame(height: 36)
+                    }
+                    .onChange(of: appState.activeTabID) { _, newID in
+                        if let newID {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                scrollProxy.scrollTo(newID, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: appState.activeDesignerID) { _, newID in
+                        if let newID {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                scrollProxy.scrollTo(newID, anchor: .center)
+                            }
+                        }
+                    }
+
+                    if allTabIDs.count > 1 {
+                        Divider()
+                            .frame(height: 16)
+                            .padding(.horizontal, 2)
+
+                        HStack(spacing: 2) {
                             Button {
-                                appState.closeTab(tab.id)
+                                if let cur = currentActiveTabUUID,
+                                   let idx = allTabIDs.firstIndex(of: cur)
+                                {
+                                    let targetIdx = max(0, idx - 3)
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        scrollProxy.scrollTo(allTabIDs[targetIdx], anchor: .leading)
+                                    }
+                                } else if let first = allTabIDs.first {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        scrollProxy.scrollTo(first, anchor: .leading)
+                                    }
+                                }
                             } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 20, height: 24)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("关闭标签页 \(tab.title)")
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(
-                        isActive ? Color.accentColor.opacity(0.14) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .overlay(alignment: .top) {
-                        if tabEnv != .none {
-                            Capsule()
-                                .fill(tabEnv.tintColor.opacity(isActive ? 0.9 : 0.45))
-                                .frame(height: 2)
-                                .padding(.horizontal, 6)
-                        }
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(
-                                draggingTabID == tab.id ? Color.accentColor.opacity(0.55) : Color.clear,
-                                lineWidth: 1
-                            )
-                    )
-                    .opacity(draggingTabID == tab.id ? 0.55 : 1.0)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        let now = Date()
-                        if lastTabTapID == tab.id,
-                           now.timeIntervalSince(lastTabTapTime) < 0.35,
-                           tab.tableName == nil {
-                            lastTabTapID = nil
-                            renameTabInput = tab.title
-                            renamingTabID = tab.id
-                        } else {
-                            lastTabTapID = tab.id
-                            lastTabTapTime = now
-                            if !isActive {
-                                appState.activeTabID = tab.id
-                                appState.activeDesignerID = nil
-                                appState.showingObjectBrowser = false
-                                Task { await appState.selectTab(tab.id) }
-                            }
-                        }
-                    }
-                    .onDrag {
-                        draggingTabID = tab.id
-                        return NSItemProvider(object: tab.id.uuidString as NSString)
-                    }
-                    .onDrop(
-                        of: [UTType.plainText],
-                        delegate: SQLTabDropDelegate(
-                            targetTabID: tab.id,
-                            draggingTabID: $draggingTabID,
-                            appState: appState
-                        )
-                    )
-                    .contextMenu {
-                        Button("拆出到独立窗口") {
-                            appState.detachTab(id: tab.id)
-                            openWindow(id: "detached-sql-tab", value: tab.id)
-                        }
-                        if tab.tableName == nil {
-                            Button("重命名标签页...") {
-                                renameTabInput = tab.title
-                                renamingTabID = tab.id
-                            }
-                        }
-                        Divider()
-                        Button(tab.isPinned ? "取消固定标签页" : "固定标签页") {
-                            appState.togglePinTab(tab.id)
-                        }
-                        if tab.tableName == nil {
-                            Button("复制查询标签页") {
-                                appState.duplicateTab(tab.id)
-                            }
-                        }
-                        Divider()
-                        Button("关闭标签页") {
-                            appState.closeTab(tab.id)
-                        }
-                        .disabled(tab.isPinned)
-                        Button("关闭其他标签页") {
-                            appState.closeOtherTabs(keeping: tab.id)
-                        }
-                        .disabled(!hasOtherUnpinned)
-                        Button("关闭右侧标签页") {
-                            appState.closeTabsToRight(of: tab.id)
-                        }
-                        .disabled(!hasRightUnpinned)
-                        Divider()
-                        Button("关闭所有未固定标签页") {
-                            appState.closeAllUnpinnedTabs()
-                        }
-                        .disabled(!hasAnyUnpinned)
-                    }
-                    .id(tab.id)
-                }
-            }
-                .padding(.horizontal, 8)
-                .frame(height: 36)
-                }
-                .onChange(of: appState.activeTabID) { _, newID in
-                    if let newID {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            scrollProxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
-                }
-                .onChange(of: appState.activeDesignerID) { _, newID in
-                    if let newID {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            scrollProxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
-                }
-            }
+                            .foregroundStyle(.secondary)
+                            .help("向左滚动标签栏")
 
-            if let connID = appState.selectedProfileID {
-                Divider()
-                    .frame(height: 16)
-                    .padding(.horizontal, 2)
-                Button {
-                    appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
+                            Button {
+                                if let cur = currentActiveTabUUID,
+                                   let idx = allTabIDs.firstIndex(of: cur)
+                                {
+                                    let targetIdx = min(allTabIDs.count - 1, idx + 3)
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        scrollProxy.scrollTo(allTabIDs[targetIdx], anchor: .trailing)
+                                    }
+                                } else if let last = allTabIDs.last {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        scrollProxy.scrollTo(last, anchor: .trailing)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 20, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("向右滚动标签栏")
+
+                            Menu {
+                                if let connID = appState.selectedProfileID {
+                                    Button {
+                                        appState.openNewQuery(
+                                            connectionID: connID,
+                                            database: appState.selectedDatabase ?? "",
+                                            schema: appState.selectedSchema
+                                        )
+                                    } label: {
+                                        Label("新建查询标签页 (⌘T)", systemImage: "plus")
+                                    }
+                                    Divider()
+                                }
+                                ForEach(appState.designerTabs) { draft in
+                                    Button {
+                                        appState.showingObjectBrowser = false
+                                        appState.activeDesignerID = draft.id
+                                    } label: {
+                                        Label(draft.tabTitle, systemImage: "pencil.and.list.clipboard")
+                                    }
+                                }
+                                ForEach(visibleSQLTabs) { tab in
+                                    Button {
+                                        appState.activeTabID = tab.id
+                                        appState.activeDesignerID = nil
+                                        appState.showingObjectBrowser = false
+                                        Task { await appState.selectTab(tab.id) }
+                                    } label: {
+                                        Label(tab.title, systemImage: tab.tableName != nil ? "tablecells" : "terminal")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text("\(allTabIDs.count)")
+                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .frame(height: 24)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("查看并切换所有已打开的标签页")
+                        }
+                        .padding(.trailing, 6)
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 4)
-                .help("新建查询标签页 (⌘T)")
-                .accessibilityLabel("新建查询标签页")
             }
 
             if let profile = appState.activeProfile,

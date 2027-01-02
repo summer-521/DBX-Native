@@ -83,8 +83,15 @@ struct DataTransferSheet: View {
         let trimmedTargetTable = targetTableName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !selectedSourceTable.isEmpty, !trimmedTargetTable.isEmpty else { return false }
         let sameConn = targetConnectionID == target.sourceConnectionID
-        let sameDB = targetDatabase == target.sourceDatabase
-        let sameSchema = (targetSchema ?? "") == (target.sourceSchema ?? "")
+        let sameDB = targetDatabase.caseInsensitiveCompare(target.sourceDatabase) == .orderedSame
+        let sameSchema: Bool = {
+            if sourceIsPG || targetIsPG {
+                let srcSch = (target.sourceSchema?.isEmpty == false ? target.sourceSchema! : "public")
+                let dstSch = targetSchema.isEmpty ? "public" : targetSchema
+                return srcSch.caseInsensitiveCompare(dstSch) == .orderedSame
+            }
+            return true
+        }()
         let sameTable = trimmedTargetTable.caseInsensitiveCompare(selectedSourceTable) == .orderedSame
         return sameConn && sameDB && sameSchema && sameTable
     }

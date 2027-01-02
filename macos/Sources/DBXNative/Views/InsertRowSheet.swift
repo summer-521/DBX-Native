@@ -9,6 +9,8 @@ struct InsertRowSheet: View {
     @State private var nullColumns: Set<String> = []
     @State private var expressionColumns: Set<String> = []
     @State private var explicitEmptyColumns: Set<String> = []
+    @State private var submitError: String? = nil
+    @State private var isSubmitting: Bool = false
 
     private var canPrefillFromSelectedRow: Bool {
         guard let result = appState.queryResult,
@@ -197,7 +199,7 @@ struct InsertRowSheet: View {
                 }
             }
 
-            if let err = appState.errorMessage, !err.isEmpty {
+            if let err = submitError ?? appState.errorMessage, !err.isEmpty {
                 Divider()
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -208,6 +210,7 @@ struct InsertRowSheet: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button {
+                        submitError = nil
                         appState.errorMessage = nil
                     } label: {
                         Image(systemName: "xmark")
@@ -228,10 +231,16 @@ struct InsertRowSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("插入数据") {
+                Button("取消") {
+                    submitError = nil
+                    appState.errorMessage = nil
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(isSubmitting ? "正在插入…" : "插入数据") {
                     Task {
+                        isSubmitting = true
+                        submitError = nil
                         appState.errorMessage = nil
                         await appState.insertRow(
                             values: fieldValues,
@@ -239,16 +248,25 @@ struct InsertRowSheet: View {
                             expressionColumns: expressionColumns,
                             explicitEmptyColumns: explicitEmptyColumns
                         )
-                        if appState.errorMessage == nil {
+                        isSubmitting = false
+                        if let err = appState.errorMessage, !err.isEmpty {
+                            submitError = err
+                        } else {
                             dismiss()
                         }
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(isSubmitting)
             }
             .padding(14)
         }
         .frame(width: 580, height: 480)
+        .onDisappear {
+            if submitError != nil {
+                appState.errorMessage = nil
+            }
+        }
     }
 }

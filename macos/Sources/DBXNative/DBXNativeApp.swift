@@ -477,7 +477,8 @@ struct DBXNativeApp: App {
             alert.alertStyle = .warning
             alert.messageText = "存在 \(activeTxTabs.count) 个未提交的手动事务"
             alert.informativeText = "退出应用将关闭数据库连接，请先选择如何处理未提交的事务。"
-            alert.addButton(withTitle: "取消")
+            let cancelBtn = alert.addButton(withTitle: "取消")
+            cancelBtn.keyEquivalent = "\r"
             let rollbackBtn = alert.addButton(withTitle: "回滚并退出")
             rollbackBtn.hasDestructiveAction = true
             let commitBtn = alert.addButton(withTitle: "提交并退出")
@@ -519,7 +520,8 @@ struct DBXNativeApp: App {
             alert.alertStyle = .warning
             alert.messageText = "存在未保存的更改"
             alert.informativeText = parts.joined(separator: "、") + "。确定要放弃未保存更改并退出吗？"
-            alert.addButton(withTitle: "取消")
+            let cancelBtn = alert.addButton(withTitle: "取消")
+            cancelBtn.keyEquivalent = "\r"
             let quitBtn = alert.addButton(withTitle: "仍然退出")
             quitBtn.hasDestructiveAction = true
             if alert.runModal() != .alertSecondButtonReturn {
