@@ -157,12 +157,42 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Button {
-                    appState.beginCreateConnection()
+                let canOpenSQLTab = appState.activeProfile?.engine.isSQL == true && appState.selectedProfileID != nil
+                Menu {
+                    Button {
+                        if let connID = appState.selectedProfileID {
+                            appState.openNewQuery(
+                                connectionID: connID,
+                                database: appState.selectedDatabase ?? "",
+                                schema: appState.selectedSchema
+                            )
+                        }
+                    } label: {
+                        Label("新建查询标签页 (⌘T)", systemImage: "terminal")
+                    }
+                    .disabled(!canOpenSQLTab)
+
+                    Divider()
+
+                    Button {
+                        appState.beginCreateConnection()
+                    } label: {
+                        Label("新建数据库连接… (⌘N)", systemImage: "externaldrive.badge.plus")
+                    }
                 } label: {
-                    Label("新建连接", systemImage: "plus")
+                    Label(canOpenSQLTab ? "新建查询标签页" : "新建连接", systemImage: "plus")
+                } primaryAction: {
+                    if canOpenSQLTab, let connID = appState.selectedProfileID {
+                        appState.openNewQuery(
+                            connectionID: connID,
+                            database: appState.selectedDatabase ?? "",
+                            schema: appState.selectedSchema
+                        )
+                    } else {
+                        appState.beginCreateConnection()
+                    }
                 }
-                .help("新建 MySQL、MariaDB、PostgreSQL 或 Redis 连接")
+                .help(canOpenSQLTab ? "点击新建查询标签页 (⌘T)，点击箭头可新建数据库连接 (⌘N)" : "新建 MySQL、MariaDB、PostgreSQL、SQLite 或 Redis 连接 (⌘N)")
             }
 
             ToolbarItemGroup(placement: .primaryAction) {

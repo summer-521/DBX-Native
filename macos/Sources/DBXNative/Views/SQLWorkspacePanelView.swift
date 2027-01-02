@@ -830,12 +830,11 @@ struct SQLWorkspacePanelView: View {
     private var sqlTabBar: some View {
         let visibleSQLTabs = appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }
         let allTabIDs: [UUID] = appState.designerTabs.map(\.id) + visibleSQLTabs.map(\.id)
-        let currentActiveTabUUID: UUID? = appState.activeDesignerID ?? appState.activeTabID
 
         return HStack(spacing: 0) {
             ScrollViewReader { scrollProxy in
                 HStack(spacing: 0) {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    HorizontalWheelScrollView {
                         HStack(spacing: 5) {
                             HStack(spacing: 6) {
                                 Image(systemName: "square.grid.2x2")
@@ -864,6 +863,7 @@ struct SQLWorkspacePanelView: View {
                                     }
                                 }
                             }
+                            .id("__obj__")
 
                             ForEach(appState.designerTabs) { draft in
                                 let isActive = !appState.showingObjectBrowser && appState.activeDesignerID == draft.id
@@ -899,7 +899,7 @@ struct SQLWorkspacePanelView: View {
                                     appState.showingObjectBrowser = false
                                     appState.activeDesignerID = draft.id
                                 }
-                                .id(draft.id)
+                                .id(draft.id.uuidString)
                             }
 
                             ForEach(visibleSQLTabs) { tab in
@@ -1048,27 +1048,7 @@ struct SQLWorkspacePanelView: View {
                                     }
                                     .disabled(!hasAnyUnpinned)
                                 }
-                                .id(tab.id)
-                            }
-
-                            if let connID = appState.selectedProfileID {
-                                Button {
-                                    appState.openNewQuery(connectionID: connID, database: appState.selectedDatabase ?? "", schema: appState.selectedSchema)
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.primary.opacity(0.8))
-                                        .frame(width: 26, height: 24)
-                                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.leading, 2)
-                                .help("新建查询标签页 (⌘T)")
-                                .accessibilityLabel("新建查询标签页")
+                                .id(tab.id.uuidString)
                             }
                         }
                         .padding(.horizontal, 8)
@@ -1077,14 +1057,14 @@ struct SQLWorkspacePanelView: View {
                     .onChange(of: appState.activeTabID) { _, newID in
                         if let newID {
                             withAnimation(.easeInOut(duration: 0.18)) {
-                                scrollProxy.scrollTo(newID, anchor: .center)
+                                scrollProxy.scrollTo(newID.uuidString, anchor: .center)
                             }
                         }
                     }
                     .onChange(of: appState.activeDesignerID) { _, newID in
                         if let newID {
                             withAnimation(.easeInOut(duration: 0.18)) {
-                                scrollProxy.scrollTo(newID, anchor: .center)
+                                scrollProxy.scrollTo(newID.uuidString, anchor: .center)
                             }
                         }
                     }
@@ -1092,102 +1072,56 @@ struct SQLWorkspacePanelView: View {
                     if allTabIDs.count > 1 {
                         Divider()
                             .frame(height: 16)
-                            .padding(.horizontal, 2)
+                            .padding(.horizontal, 4)
 
-                        HStack(spacing: 2) {
-                            Button {
-                                if let cur = currentActiveTabUUID,
-                                   let idx = allTabIDs.firstIndex(of: cur)
-                                {
-                                    let targetIdx = max(0, idx - 3)
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        scrollProxy.scrollTo(allTabIDs[targetIdx], anchor: .leading)
-                                    }
-                                } else if let first = allTabIDs.first {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        scrollProxy.scrollTo(first, anchor: .leading)
-                                    }
+                        Menu {
+                            if let connID = appState.selectedProfileID {
+                                Button {
+                                    appState.openNewQuery(
+                                        connectionID: connID,
+                                        database: appState.selectedDatabase ?? "",
+                                        schema: appState.selectedSchema
+                                    )
+                                } label: {
+                                    Label("新建查询标签页 (⌘T)", systemImage: "plus")
                                 }
-                            } label: {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .frame(width: 20, height: 24)
+                                Divider()
                             }
-                            .buttonStyle(.plain)
+                            ForEach(appState.designerTabs) { draft in
+                                Button {
+                                    appState.showingObjectBrowser = false
+                                    appState.activeDesignerID = draft.id
+                                } label: {
+                                    Label(draft.tabTitle, systemImage: "pencil.and.list.clipboard")
+                                }
+                            }
+                            ForEach(visibleSQLTabs) { tab in
+                                Button {
+                                    appState.activeTabID = tab.id
+                                    appState.activeDesignerID = nil
+                                    appState.showingObjectBrowser = false
+                                    Task { await appState.selectTab(tab.id) }
+                                } label: {
+                                    Label(tab.title, systemImage: tab.tableName != nil ? "tablecells" : "terminal")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("\(allTabIDs.count)")
+                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
                             .foregroundStyle(.secondary)
-                            .help("向左滚动标签栏")
-
-                            Button {
-                                if let cur = currentActiveTabUUID,
-                                   let idx = allTabIDs.firstIndex(of: cur)
-                                {
-                                    let targetIdx = min(allTabIDs.count - 1, idx + 3)
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        scrollProxy.scrollTo(allTabIDs[targetIdx], anchor: .trailing)
-                                    }
-                                } else if let last = allTabIDs.last {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        scrollProxy.scrollTo(last, anchor: .trailing)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .frame(width: 20, height: 24)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .help("向右滚动标签栏")
-
-                            Menu {
-                                if let connID = appState.selectedProfileID {
-                                    Button {
-                                        appState.openNewQuery(
-                                            connectionID: connID,
-                                            database: appState.selectedDatabase ?? "",
-                                            schema: appState.selectedSchema
-                                        )
-                                    } label: {
-                                        Label("新建查询标签页 (⌘T)", systemImage: "plus")
-                                    }
-                                    Divider()
-                                }
-                                ForEach(appState.designerTabs) { draft in
-                                    Button {
-                                        appState.showingObjectBrowser = false
-                                        appState.activeDesignerID = draft.id
-                                    } label: {
-                                        Label(draft.tabTitle, systemImage: "pencil.and.list.clipboard")
-                                    }
-                                }
-                                ForEach(visibleSQLTabs) { tab in
-                                    Button {
-                                        appState.activeTabID = tab.id
-                                        appState.activeDesignerID = nil
-                                        appState.showingObjectBrowser = false
-                                        Task { await appState.selectTab(tab.id) }
-                                    } label: {
-                                        Label(tab.title, systemImage: tab.tableName != nil ? "tablecells" : "terminal")
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 2) {
-                                    Text("\(allTabIDs.count)")
-                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .frame(height: 24)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .help("查看并切换所有已打开的标签页")
+                            .padding(.horizontal, 6)
+                            .frame(height: 24)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
                         }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
                         .padding(.trailing, 6)
+                        .help("查看并切换所有已打开的标签页")
                     }
                 }
             }
@@ -1203,6 +1137,129 @@ struct SQLWorkspacePanelView: View {
         .background(.bar)
     }
 
+}
+
+/// 横向滚动容器：在 macOS 15+ 上使用原生 ScrollPosition + onScrollGeometryChange，将鼠标垂直滚轮直接映射为横向滚动
+private struct HorizontalWheelScrollView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(macOS 15.0, *) {
+            ModernHorizontalWheelScrollView(content: content)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                content()
+            }
+        }
+    }
+}
+
+@available(macOS 15.0, *)
+private struct ModernHorizontalWheelScrollView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    @State private var scrollPosition = ScrollPosition(edge: .leading)
+    @State private var currentOffsetX: CGFloat = 0
+    @State private var maxOffsetX: CGFloat = 0
+
+    private struct Metrics: Equatable {
+        let offsetX: CGFloat
+        let maxX: CGFloat
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            content()
+        }
+        .scrollPosition($scrollPosition)
+        .onScrollGeometryChange(for: Metrics.self) { geo in
+            Metrics(
+                offsetX: geo.contentOffset.x + geo.contentInsets.leading,
+                maxX: max(0, geo.contentSize.width - geo.containerSize.width)
+            )
+        } action: { _, newMetrics in
+            currentOffsetX = newMetrics.offsetX
+            maxOffsetX = newMetrics.maxX
+        }
+        .background(
+            WheelDeltaCaptureView { step in
+                guard maxOffsetX > 0 else { return false }
+                let targetX = min(max(0, currentOffsetX - step), maxOffsetX)
+                currentOffsetX = targetX
+                scrollPosition.scrollTo(x: targetX)
+                return true
+            }
+        )
+    }
+}
+
+private struct WheelDeltaCaptureView: NSViewRepresentable {
+    var onVerticalWheel: (CGFloat) -> Bool
+
+    func makeNSView(context: Context) -> CaptureNSView {
+        let view = CaptureNSView()
+        view.onVerticalWheel = onVerticalWheel
+        return view
+    }
+
+    func updateNSView(_ nsView: CaptureNSView, context: Context) {
+        nsView.onVerticalWheel = onVerticalWheel
+    }
+
+    static func dismantleNSView(_ nsView: CaptureNSView, coordinator: ()) {
+        nsView.teardownMonitor()
+    }
+
+    final class CaptureNSView: NSView {
+        var onVerticalWheel: ((CGFloat) -> Bool)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                installMonitorIfNeeded()
+            } else {
+                teardownMonitor()
+            }
+        }
+
+        deinit {
+            teardownMonitor()
+        }
+
+        private func installMonitorIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self,
+                      let window = self.window,
+                      event.window === window
+                else {
+                    return event
+                }
+                let locInSelf = self.convert(event.locationInWindow, from: nil)
+                guard self.bounds.contains(locInSelf) else {
+                    return event
+                }
+                let rawY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY
+                let rawX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.deltaX
+                guard abs(rawY) > abs(rawX), rawY != 0 else {
+                    return event
+                }
+                let step: CGFloat = event.hasPreciseScrollingDeltas ? rawY : rawY * 32
+                if self.onVerticalWheel?(step) == true {
+                    return nil
+                }
+                return event
+            }
+        }
+
+        func teardownMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+    }
 }
 
 @MainActor

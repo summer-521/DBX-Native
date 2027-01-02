@@ -2027,7 +2027,7 @@ extension AppState {
                             sqlTabs[idx].activeResultIndex = 0
                             displayResult = combinedResult
                             displaySQL = nil
-                            if sqlTabs[idx].tableName == nil && execList.count > 1 {
+                            if sqlTabs[idx].tableName == nil {
                                 sqlTabs[idx].showingMessages = true
                             }
                         }
