@@ -902,6 +902,8 @@ struct TableDesignerView: View {
     @State private var selectedForeignKeyID: UUID?
     @State private var scrollToFieldID: UUID?
     @State private var scrollToIndexID: UUID?
+    @State private var showDestructiveSaveConfirm: Bool = false
+    @State private var pendingDestructiveDDLPreview: String = ""
     @FocusState private var focusedFieldID: UUID?
     @FocusState private var focusedIndexID: UUID?
 
@@ -996,6 +998,17 @@ struct TableDesignerView: View {
                 selectedFieldID = newID
             }
         }
+        .alert("确认执行破坏性表结构变更？", isPresented: $showDestructiveSaveConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("查看 SQL 预览") {
+                subTab = .sqlPreview
+            }
+            Button("确认执行", role: .destructive) {
+                Task { await appState.saveTableDesigner(draft) }
+            }
+        } message: {
+            Text("本次保存包含删除列、重建表或字符集转换等高风险 DDL，可能导致数据不可逆丢失：\n\n\(pendingDestructiveDDLPreview)")
+        }
     }
 
     private func validateDraftBeforeSave() -> String? {
@@ -1041,6 +1054,21 @@ struct TableDesignerView: View {
             Button {
                 if let validationError = validateDraftBeforeSave() {
                     appState.errorMessage = validationError
+                    return
+                }
+                let stmts = draft.generateSQLStatements()
+                let joined = stmts.joined(separator: ";\n")
+                let upperDDL = joined.uppercased()
+                let isDestructive = !draft.isNewTable && (
+                    !draft.deletedFieldNames.isEmpty
+                        || upperDDL.contains("DROP COLUMN")
+                        || upperDDL.contains("DROP TABLE")
+                        || upperDDL.contains("__DBX_REBUILD_")
+                        || upperDDL.contains("CONVERT TO CHARACTER SET")
+                )
+                if isDestructive {
+                    pendingDestructiveDDLPreview = joined.count > 420 ? String(joined.prefix(420)) + "\n…" : joined
+                    showDestructiveSaveConfirm = true
                     return
                 }
                 Task { await appState.saveTableDesigner(draft) }

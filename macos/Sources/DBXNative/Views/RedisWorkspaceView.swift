@@ -765,7 +765,7 @@ struct RedisWorkspaceView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "cylinder")
                                     .font(.caption)
-                                    .foregroundStyle(isActive ? .red : .secondary)
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
                                 Text(redisDBDisplayName(dbName))
                                     .font(.callout.weight(isActive ? .semibold : .regular))
                                     .foregroundStyle(.primary)
@@ -781,27 +781,27 @@ struct RedisWorkspaceView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 14, height: 14)
+                                .frame(width: 18, height: 18)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("关闭 \(dbName)")
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 24)
+                    .frame(height: 26)
                     .background(
-                        isActive ? Color.green.opacity(0.14) : Color.secondary.opacity(0.08),
+                        isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
                         in: RoundedRectangle(cornerRadius: 6)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(isActive ? Color.green.opacity(0.35) : Color.clear, lineWidth: 1)
+                            .stroke(isActive ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
                     )
                 }
             }
             .padding(.horizontal, 12)
         }
-        .frame(height: 34)
+        .frame(height: 36)
         .background(.bar)
     }
 
@@ -862,7 +862,12 @@ struct RedisWorkspaceView: View {
                 }
 
                 Button {
-                    Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                    let vq = valueSearchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if searchByValueMode && !vq.isEmpty {
+                        Task { await appState.searchRedisKeysByValue(valueQuery: vq, reset: true) }
+                    } else {
+                        Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13))
@@ -1020,10 +1025,17 @@ struct RedisWorkspaceView: View {
 
             // 扁平化键树列表
             if visibleTreeRows.isEmpty {
+                let isCursorPending = appState.redisKeys.isEmpty && appState.redisNextCursor != 0
                 ContentUnavailableView(
-                    appState.redisKeys.isEmpty ? "当前库暂无键" : "无匹配结果",
+                    isCursorPending
+                        ? "当前批次未命中匹配键（游标未结束）"
+                        : (appState.redisKeys.isEmpty ? "当前库暂无键" : "无匹配结果"),
                     systemImage: "key",
-                    description: Text(appState.redisKeys.isEmpty ? "点击右上角 + 新建键或调整扫描模式" : "尝试清除过滤条件")
+                    description: Text(
+                        isCursorPending
+                            ? "Redis SCAN 尚未扫完整个键空间，点击下方「加载更多」继续向后扫描。"
+                            : (appState.redisKeys.isEmpty ? "点击右上角 + 新建键或调整扫描模式" : "尝试清除过滤条件")
+                    )
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1041,12 +1053,17 @@ struct RedisWorkspaceView: View {
 
             Divider()
 
-            // 底部获取更多 / 重新获取全部按钮栏
+            // 底部获取更多 / 重新扫描按钮栏
             HStack(spacing: 8) {
                 Button {
-                    Task { await appState.loadRedisKeys(reset: false, patternOverride: effectiveScanPattern) }
+                    let vq = valueSearchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if searchByValueMode && !vq.isEmpty {
+                        Task { await appState.searchRedisKeysByValue(valueQuery: vq, reset: false) }
+                    } else {
+                        Task { await appState.loadRedisKeys(reset: false, patternOverride: effectiveScanPattern) }
+                    }
                 } label: {
-                    Text(appState.redisNextCursor == 0 ? "已全部获取" : "加载更多")
+                    Text(appState.redisNextCursor == 0 ? "已全部扫描" : "加载更多")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
                 }
@@ -1055,9 +1072,14 @@ struct RedisWorkspaceView: View {
                 .disabled(appState.redisNextCursor == 0 || appState.isBusy)
 
                 Button {
-                    Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                    let vq = valueSearchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if searchByValueMode && !vq.isEmpty {
+                        Task { await appState.searchRedisKeysByValue(valueQuery: vq, reset: true) }
+                    } else {
+                        Task { await appState.loadRedisKeys(reset: true, patternOverride: effectiveScanPattern) }
+                    }
                 } label: {
-                    Text("重新获取全部")
+                    Text("重新扫描")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
                 }

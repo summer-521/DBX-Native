@@ -274,6 +274,12 @@ struct SQLTextEditor: NSViewRepresentable {
                     return
                 }
             }
+            if controller?.runCurrentStatementByDefault == true,
+               let stmt = controller?.currentStatementAtCursor()
+            {
+                onExecute(stmt)
+                return
+            }
             onExecute(nil)
         }
         textView.onExecuteCurrentStatement = { [weak textView] in

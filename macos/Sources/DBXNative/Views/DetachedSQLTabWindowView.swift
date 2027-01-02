@@ -107,9 +107,13 @@ struct DetachedSQLTabWindowView: View {
                             }
                             .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 220)
                             .onAppear {
+                                editorController.runCurrentStatementByDefault = (appState.preferences.sqlRunShortcutScope == .currentStatement)
                                 editorController.statementAtCursorResolver = { [backend = appState.backend] sql, offset in
                                     backend.findSQLStatementAtCursor(engine: tabEngine, sql: sql, utf16Offset: offset)
                                 }
+                            }
+                            .onChange(of: appState.preferences.sqlRunShortcutScope) { _, newScope in
+                                editorController.runCurrentStatementByDefault = (newScope == .currentStatement)
                             }
                             .onChange(of: appState.errorJumpToken) { _, _ in
                                 if appState.errorJumpTabID == tab.id, let loc = appState.errorJumpLocation {
@@ -233,17 +237,27 @@ struct DetachedSQLTabWindowView: View {
                     .tint(.red)
                     .controlSize(.small)
                 } else {
+                    let runCurrentDefault = appState.preferences.sqlRunShortcutScope == .currentStatement
+                    let runLabel = !selectedSQL.isEmpty ? "运行选中" : (runCurrentDefault ? "运行当前 (⌘↩)" : "运行全部 (⌘↩)")
                     Button {
+                        let override: String? = if !selectedSQL.isEmpty {
+                            selectedSQL
+                        } else if runCurrentDefault {
+                            editorController.currentStatementAtCursor()
+                        } else {
+                            nil
+                        }
                         Task {
                             await appState.runCurrentSQL(
-                                overrideSQL: selectedSQL.isEmpty ? nil : selectedSQL,
+                                overrideSQL: override,
                                 targetTabID: tab.id
                             )
                         }
                     } label: {
-                        Label(selectedSQL.isEmpty ? "运行 (⌘↵)" : "运行选中", systemImage: "play.fill")
+                        Label(runLabel, systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(profile?.environment == .prod ? .red : nil)
                     .controlSize(.small)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!tab.hasSQLContent)

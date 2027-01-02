@@ -45,6 +45,40 @@ struct ObjectBrowserView: View {
             toolbarBar
             Divider()
 
+            if let errorMessage = appState.errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("复制") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(errorMessage, forType: .string)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button {
+                        appState.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("关闭错误提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.08))
+                Divider()
+            }
+
             if filteredObjects.isEmpty {
                 ContentUnavailableView(
                     appState.objectSearchText.isEmpty ? "暂无\(appState.objectBrowserFilter.title)" : "未找到匹配对象",

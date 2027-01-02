@@ -1151,12 +1151,26 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+enum SQLRunShortcutScope: String, Codable, CaseIterable, Identifiable, Sendable {
+    case currentStatement = "currentStatement"
+    case allStatements = "allStatements"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .currentStatement: "当前光标语句（推荐）"
+        case .allStatements: "全部 SQL 语句"
+        }
+    }
+}
+
 struct AppPreferences: Codable, Equatable, Sendable {
     var editorFontSize: Double = 12.0
     var defaultPageSize: Int = 1000
     var autoCompletionEnabled: Bool = true
     var appearance: AppAppearanceMode = .system
-    var gridSingleClickToEdit: Bool = true
+    var gridSingleClickToEdit: Bool = false
     var autoClosePairs: Bool = true
     var autoSpaceAfterCompletion: Bool = true
     var functionCompletionWithParams: Bool = true
@@ -1167,6 +1181,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var maxQueryRows: Int = 10_000
     var queryTimeoutSeconds: Int = 60
     var gridDensity: GridDensity = .standard
+    var sqlRunShortcutScope: SQLRunShortcutScope = .currentStatement
 
     enum CodingKeys: String, CodingKey {
         case editorFontSize
@@ -1184,6 +1199,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case maxQueryRows
         case queryTimeoutSeconds
         case gridDensity
+        case sqlRunShortcutScope
     }
 
     init(
@@ -1191,7 +1207,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         defaultPageSize: Int = 1000,
         autoCompletionEnabled: Bool = true,
         appearance: AppAppearanceMode = .system,
-        gridSingleClickToEdit: Bool = true,
+        gridSingleClickToEdit: Bool = false,
         autoClosePairs: Bool = true,
         autoSpaceAfterCompletion: Bool = true,
         functionCompletionWithParams: Bool = true,
@@ -1201,7 +1217,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         sqlDiagnosticsEnabled: Bool = true,
         maxQueryRows: Int = 10_000,
         queryTimeoutSeconds: Int = 60,
-        gridDensity: GridDensity = .standard
+        gridDensity: GridDensity = .standard,
+        sqlRunShortcutScope: SQLRunShortcutScope = .currentStatement
     ) {
         self.editorFontSize = editorFontSize
         self.defaultPageSize = defaultPageSize
@@ -1218,6 +1235,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         self.maxQueryRows = maxQueryRows
         self.queryTimeoutSeconds = queryTimeoutSeconds
         self.gridDensity = gridDensity
+        self.sqlRunShortcutScope = sqlRunShortcutScope
     }
 
     init(from decoder: Decoder) throws {
@@ -1226,7 +1244,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         defaultPageSize = try c.decodeIfPresent(Int.self, forKey: .defaultPageSize) ?? 1000
         autoCompletionEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCompletionEnabled) ?? true
         appearance = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearance) ?? .system
-        gridSingleClickToEdit = try c.decodeIfPresent(Bool.self, forKey: .gridSingleClickToEdit) ?? true
+        gridSingleClickToEdit = try c.decodeIfPresent(Bool.self, forKey: .gridSingleClickToEdit) ?? false
         autoClosePairs = try c.decodeIfPresent(Bool.self, forKey: .autoClosePairs) ?? true
         autoSpaceAfterCompletion = try c.decodeIfPresent(Bool.self, forKey: .autoSpaceAfterCompletion) ?? true
         functionCompletionWithParams = try c.decodeIfPresent(Bool.self, forKey: .functionCompletionWithParams) ?? true
@@ -1237,6 +1255,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         maxQueryRows = try c.decodeIfPresent(Int.self, forKey: .maxQueryRows) ?? 10_000
         queryTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .queryTimeoutSeconds) ?? 60
         gridDensity = try c.decodeIfPresent(GridDensity.self, forKey: .gridDensity) ?? .standard
+        sqlRunShortcutScope = try c.decodeIfPresent(SQLRunShortcutScope.self, forKey: .sqlRunShortcutScope) ?? .currentStatement
     }
 }
 

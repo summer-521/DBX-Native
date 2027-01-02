@@ -624,15 +624,28 @@ struct InspectorPanelView: View {
     private var inspectorRowDetailView: some View {
         if let result = resultDisplayBridge.displayResult(for: appState.queryResult),
            let rowIdx = appState.selectedRowIndex,
-           rowIdx >= 0, rowIdx < result.rows.count {
-            let srcRow = resultDisplayBridge.sourceRowIndex(forDisplayRow: rowIdx, source: appState.queryResult)
-            let canEdit = appState.canEditCurrentGrid && resultDisplayBridge.filteredCache == nil
+           let activeTab = appState.activeTab,
+           let draftCount = (resultDisplayBridge.filteredCache == nil ? activeTab.pendingInserts.count : 0) as Int?,
+           rowIdx >= 0, rowIdx < result.rows.count + draftCount {
+            let isDraft = rowIdx >= result.rows.count
+            let draftIdx = rowIdx - result.rows.count
+            let srcRow = isDraft ? rowIdx : resultDisplayBridge.sourceRowIndex(forDisplayRow: rowIdx, source: appState.queryResult)
+            let canEdit = appState.canEditCurrentGrid
+            let totalDisplayRows = result.rows.count + draftCount
             let visibleCols: [(Int, String)] = result.columns.enumerated().compactMap { idx, colName in
                 guard colName != "__dbx_ctid" && colName != "__dbx_rowid" else { return nil }
                 let kw = fieldSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !kw.isEmpty {
-                    let baseVal = idx < result.rows[rowIdx].count ? (result.rows[rowIdx][idx] ?? "") : ""
-                    if !colName.localizedCaseInsensitiveContains(kw) && !baseVal.localizedCaseInsensitiveContains(kw) {
+                    let currentVal: String
+                    if isDraft {
+                        let draftRow = activeTab.pendingInserts[draftIdx]
+                        currentVal = (idx < draftRow.count ? draftRow[idx] : nil) ?? ""
+                    } else {
+                        let coord = CellCoordinate(row: srcRow, col: idx)
+                        let baseVal = idx < result.rows[rowIdx].count ? (result.rows[rowIdx][idx] ?? "") : ""
+                        currentVal = appState.pendingEdits.keys.contains(coord) ? ((appState.pendingEdits[coord] ?? nil) ?? "") : baseVal
+                    }
+                    if !colName.localizedCaseInsensitiveContains(kw) && !currentVal.localizedCaseInsensitiveContains(kw) {
                         return nil
                     }
                 }
@@ -643,9 +656,9 @@ struct InspectorPanelView: View {
                 // Row Navigation + Edit Toggle + Field Search
                 VStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        Text("#\(srcRow + 1) / \(result.rows.count)")
+                        Text(isDraft ? "+新行 #\(draftIdx + 1) / \(totalDisplayRows)" : "#\(srcRow + 1) / \(totalDisplayRows)")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isDraft ? .green : .secondary)
 
                         Button {
                             if let tabIdx = appState.activeTabIndex, rowIdx > 0 {
@@ -662,7 +675,7 @@ struct InspectorPanelView: View {
                         .accessibilityLabel("上一行")
 
                         Button {
-                            if let tabIdx = appState.activeTabIndex, rowIdx + 1 < result.rows.count {
+                            if let tabIdx = appState.activeTabIndex, rowIdx + 1 < totalDisplayRows {
                                 appState.sqlTabs[tabIdx].selectedRowIndex = rowIdx + 1
                             }
                         } label: {
@@ -671,7 +684,7 @@ struct InspectorPanelView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(rowIdx + 1 >= result.rows.count)
+                        .disabled(rowIdx + 1 >= totalDisplayRows)
                         .help("下一行")
                         .accessibilityLabel("下一行")
 
@@ -699,6 +712,8 @@ struct InspectorPanelView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("清除字段搜索")
@@ -716,17 +731,26 @@ struct InspectorPanelView: View {
                 Divider()
 
                 List {
-                    Section("第 #\(srcRow + 1) 行（显示 \(visibleCols.count) 列）") {
+                    Section(isDraft ? "新增草稿行 #\(draftIdx + 1)（显示 \(visibleCols.count) 列）" : "第 #\(srcRow + 1) 行（显示 \(visibleCols.count) 列）") {
                         ForEach(visibleCols, id: \.0) { idx, colName in
                             let coord = CellCoordinate(row: srcRow, col: idx)
-                            let isDirty = appState.pendingEdits.keys.contains(coord)
-                            let baseVal = idx < result.rows[rowIdx].count ? result.rows[rowIdx][idx] : nil
-                            let rawVal = isDirty ? (appState.pendingEdits[coord] ?? nil) : baseVal
+                            let draftRow = isDraft ? activeTab.pendingInserts[draftIdx] : nil
+                            let draftVal: String? = (draftRow != nil && idx < draftRow!.count) ? draftRow![idx] : nil
+                            let isDirty = isDraft
+                                ? (draftVal != nil)
+                                : appState.pendingEdits.keys.contains(coord)
+                            let rawVal: String? = {
+                                if isDraft {
+                                    return draftVal
+                                }
+                                let baseVal = idx < result.rows[rowIdx].count ? result.rows[rowIdx][idx] : nil
+                                return isDirty ? (appState.pendingEdits[coord] ?? nil) : baseVal
+                            }()
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text(colName)
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(isDirty ? .orange : .secondary)
+                                        .foregroundStyle(isDirty ? (isDraft ? .green : .orange) : .secondary)
                                     Spacer()
                                     if canEdit && isEditingInspectorRow {
                                         Button {

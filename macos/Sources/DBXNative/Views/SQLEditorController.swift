@@ -21,6 +21,7 @@ final class SQLEditorController {
     // Dialect & editor display preferences
     var isPostgreSQL: Bool = false
     var wordWrapEnabled: Bool = true
+    var runCurrentStatementByDefault: Bool = true
 
     // Dialect-aware statement extraction hook (backed by Rust dbx-sql-core)
     var statementAtCursorResolver: ((String, Int) -> String)? = nil
@@ -61,6 +62,7 @@ final class SQLEditorController {
 
     private static let allMatchHighlightColor = NSColor.systemYellow.withAlphaComponent(0.32)
     private static let activeMatchHighlightColor = NSColor.systemOrange.withAlphaComponent(0.55)
+    private static let currentStatementHighlightColor = NSColor.controlAccentColor.withAlphaComponent(0.055)
     private static let currentLineHighlightColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.08)
     private static let errorHighlightColor = NSColor.systemRed.withAlphaComponent(0.18)
     private static let bracketHighlightColor = NSColor.systemBlue.withAlphaComponent(0.24)
@@ -250,8 +252,17 @@ final class SQLEditorController {
         layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: fullRange)
         layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: fullRange)
 
-        // 1. Subtle current line highlight (only when no multi-char selection)
+        // 0. Subtle active SQL statement highlight when multiple statements exist
         let sel = tv.selectedRange()
+        if sel.length == 0 && sel.location <= nsLen {
+            if let stmtRange = activeStatementRangeIfMultiStatement(in: nsText, cursor: sel.location),
+               stmtRange.length > 0, NSMaxRange(stmtRange) <= nsLen
+            {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: Self.currentStatementHighlightColor, forCharacterRange: stmtRange)
+            }
+        }
+
+        // 1. Subtle current line highlight (only when no multi-char selection)
         if sel.length == 0 && sel.location <= nsLen {
             let lineRange = nsText.lineRange(for: NSRange(location: sel.location, length: 0))
             if lineRange.length > 0 && NSMaxRange(lineRange) <= nsLen {
@@ -508,6 +519,153 @@ final class SQLEditorController {
     }
 
     // MARK: - SQL Statement Extraction & Editing Helpers
+
+    /// Returns the trimmed UTF-16 NSRange of the statement enclosing `cursor` only when the editor
+    /// contains 2+ non-empty top-level statements, giving users clear visual statement boundaries.
+    private func activeStatementRangeIfMultiStatement(in nsText: NSString, cursor: Int) -> NSRange? {
+        let len = nsText.length
+        guard len > 0, len <= 60_000 else { return nil }
+        let rawRanges = splitTopLevelStatementRanges(in: nsText)
+        let nonEmptyRanges: [NSRange] = rawRanges.compactMap { range in
+            trimWhitespaceRange(range, in: nsText)
+        }
+        guard nonEmptyRanges.count > 1 else { return nil }
+        let clampedCursor = min(max(0, cursor), len)
+        for (idx, raw) in rawRanges.enumerated() {
+            let endWithSemicolon = min(len, NSMaxRange(raw) + 1)
+            if clampedCursor >= raw.location && clampedCursor <= endWithSemicolon {
+                if let trimmed = trimWhitespaceRange(raw, in: nsText) {
+                    return trimmed
+                }
+                // Cursor is in trailing whitespace after a statement; highlight preceding non-empty statement
+                for prev in rawRanges[..<idx].reversed() {
+                    if let trimmed = trimWhitespaceRange(prev, in: nsText) {
+                        return trimmed
+                    }
+                }
+            }
+        }
+        return nonEmptyRanges.last(where: { $0.location <= clampedCursor }) ?? nonEmptyRanges.first
+    }
+
+    private func trimWhitespaceRange(_ range: NSRange, in nsText: NSString) -> NSRange? {
+        guard range.length > 0 else { return nil }
+        var start = range.location
+        var end = NSMaxRange(range)
+        let ws = CharacterSet.whitespacesAndNewlines
+        while start < end, let scalar = UnicodeScalar(nsText.character(at: start)), ws.contains(scalar) {
+            start += 1
+        }
+        while end > start, let scalar = UnicodeScalar(nsText.character(at: end - 1)), ws.contains(scalar) {
+            end -= 1
+        }
+        guard end > start else { return nil }
+        return NSRange(location: start, length: end - start)
+    }
+
+    private func splitTopLevelStatementRanges(in nsText: NSString) -> [NSRange] {
+        var statementRanges: [NSRange] = []
+        var stmtStart = 0
+        var inSingle = false
+        var inDouble = false
+        var inBacktick = false
+        var inLineComment = false
+        var inBlockComment = false
+        var dollarTag: String? = nil
+        var i = 0
+        let len = nsText.length
+
+        func matchDollarTag(at start: Int) -> String? {
+            guard start < len, nsText.character(at: start) == 36 else { return nil }
+            var j = start + 1
+            while j < len {
+                let c = nsText.character(at: j)
+                if c == 36 {
+                    return nsText.substring(with: NSRange(location: start, length: j - start + 1))
+                }
+                let isLetter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+                let isDigit = (c >= 48 && c <= 57)
+                if j == start + 1 {
+                    if !isLetter { return nil }
+                } else if !(isLetter || isDigit) {
+                    return nil
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        while i < len {
+            let ch = nsText.character(at: i)
+            let next: unichar = (i + 1 < len) ? nsText.character(at: i + 1) : 0
+            if let tag = dollarTag {
+                let tagLen = (tag as NSString).length
+                if ch == 36 && i + tagLen <= len && nsText.substring(with: NSRange(location: i, length: tagLen)) == tag {
+                    dollarTag = nil
+                    i += tagLen
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inLineComment {
+                if ch == 10 || ch == 13 { inLineComment = false }
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if ch == 42 && next == 47 { inBlockComment = false; i += 2; continue }
+                i += 1
+                continue
+            }
+            if inSingle {
+                if ch == 92 { i += 2; continue }
+                if ch == 39 {
+                    if next == 39 { i += 2; continue }
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                if ch == 92 { i += 2; continue }
+                if ch == 34 {
+                    if next == 34 { i += 2; continue }
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inBacktick {
+                if ch == 96 {
+                    if next == 96 { i += 2; continue }
+                    inBacktick = false
+                }
+                i += 1
+                continue
+            }
+            if ch == 45 && next == 45 { inLineComment = true; i += 2; continue }
+            if ch == 35 { inLineComment = true; i += 1; continue }
+            if ch == 47 && next == 42 { inBlockComment = true; i += 2; continue }
+            if ch == 36, let tag = matchDollarTag(at: i) {
+                dollarTag = tag
+                i += (tag as NSString).length
+                continue
+            }
+            if ch == 39 { inSingle = true; i += 1; continue }
+            if ch == 34 { inDouble = true; i += 1; continue }
+            if ch == 96 { inBacktick = true; i += 1; continue }
+            if ch == 59 {
+                statementRanges.append(NSRange(location: stmtStart, length: i - stmtStart))
+                stmtStart = i + 1
+            }
+            i += 1
+        }
+        if stmtStart < len {
+            statementRanges.append(NSRange(location: stmtStart, length: len - stmtStart))
+        }
+        return statementRanges
+    }
 
     /// Extracts the single SQL statement enclosing the current cursor position (respecting quotes and comments).
     func currentStatementAtCursor() -> String? {

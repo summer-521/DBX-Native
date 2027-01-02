@@ -92,7 +92,15 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             }
             tv.onCopySelection = { [weak coordinator = context.coordinator, weak tv] in
                 guard let tv else { return }
-                coordinator?.copyCurrentSelectionAsTSV(in: tv)
+                coordinator?.copyCurrentSelectionAsTSV(in: tv, forceFullRows: false)
+            }
+            tv.onCopyRowSelection = { [weak coordinator = context.coordinator, weak tv] in
+                guard let tv else { return }
+                coordinator?.copyCurrentSelectionAsTSV(in: tv, forceFullRows: true)
+            }
+            tv.onKeyNavigate = { [weak coordinator = context.coordinator, weak tv] event in
+                guard let tv else { return false }
+                return coordinator?.handleGridKeyDown(event, in: tv) ?? false
             }
             tv.onPasteSelection = { [weak coordinator = context.coordinator, weak tv] in
                 guard let tv else { return }
@@ -440,6 +448,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var onSingleClickCell: ((Int, Int) -> Void)?
         var onCommandClickCell: ((Int, Int) -> Bool)?
         var onCopySelection: (() -> Void)?
+        var onCopyRowSelection: (() -> Void)?
+        var onKeyNavigate: ((NSEvent) -> Bool)?
         var onPasteSelection: (() -> Void)?
         var onUndo: (() -> Void)?
         var onRedo: (() -> Void)?
@@ -452,6 +462,13 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             onPasteSelection?()
         }
 
+        override func keyDown(with event: NSEvent) {
+            if onKeyNavigate?(event) == true {
+                return
+            }
+            super.keyDown(with: event)
+        }
+
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if window?.firstResponder === self {
                 let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -462,6 +479,10 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 }
                 if flags == [.shift, .command] && chars == "z" {
                     onRedo?()
+                    return true
+                }
+                if flags == [.shift, .command] && chars == "c" {
+                    onCopyRowSelection?()
                     return true
                 }
                 if flags == .command && chars == "c" {
@@ -508,6 +529,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var rowIndex: Int = -1
         var colIndex: Int = -1
         var wasNullBeforeEdit: Bool = false
+        var didMutateTextDuringEdit: Bool = false
+        var forceNullOnCommit: Bool = false
         var onCancelInlineEdit: ((EditableGridTextField) -> Void)?
 
         override func cancelOperation(_ sender: Any?) {
@@ -521,6 +544,12 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.keyCode == 53, currentEditor() != nil {
                 onCancelInlineEdit?(self)
+                return true
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags == .option && event.keyCode == 51, currentEditor() != nil {
+                forceNullOnCommit = true
+                window?.makeFirstResponder(superview?.enclosingScrollView?.documentView)
                 return true
             }
             return super.performKeyEquivalent(with: event)
@@ -834,6 +863,18 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 btn.frame = NSRect(x: bounds.width - btnWidth - 2, y: btnY, width: btnWidth, height: btnH)
             }
         }
+
+        func setFocusedCell(_ isFocused: Bool) {
+            wantsLayer = true
+            layer?.cornerRadius = 3
+            if isFocused {
+                layer?.borderWidth = 1.5
+                layer?.borderColor = NSColor.controlAccentColor.cgColor
+            } else {
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+            }
+        }
     }
 
     @MainActor
@@ -874,6 +915,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
         var lastColumnTypeOverrides: [String: String] = [:]
         var lastForeignKeyTargets: [String: ForeignKeyJumpTarget] = [:]
         var selectedDataColumnIndex: Int? = nil
+        var focusedDataColumnIndex: Int? = nil
+        var focusedCellRow: Int? = nil
         var lastResultID: UUID?
         var lastPendingEdits: [CellCoordinate: String?] = [:]
         var lastPendingInserts: [[String?]] = []
@@ -1421,6 +1464,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             if cell !== activeAccessoryCell {
                 cell.setAccessoryVisible(false)
             }
+            cell.setFocusedCell(row == focusedCellRow && dataCol == focusedDataColumnIndex)
             cell.applySelectionAppearance()
             return cell
         }
@@ -1579,15 +1623,17 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             let colName = parent.result.columns[dataCol]
             let colType = effectiveColumnType(forDataCol: dataCol)
 
-            // ENUM / BOOLEAN 列直接弹出原生下拉菜单选择，避免手打出错
+            // ENUM / BOOLEAN 列仅在双击或键盘确认时弹出原生下拉菜单，避免单击选中行时阻塞交互
             if let options = SmartValueInspector.dropdownOptions(forColumnType: colType, isPostgreSQL: parent.isPostgreSQL) {
-                showDropdownMenu(
-                    row: row,
-                    dataCol: dataCol,
-                    options: options,
-                    currentValue: currentVal,
-                    anchorCell: cell
-                )
+                if !isSingleClick {
+                    showDropdownMenu(
+                        row: row,
+                        dataCol: dataCol,
+                        options: options,
+                        currentValue: currentVal,
+                        anchorCell: cell
+                    )
+                }
                 return
             }
 
@@ -1611,6 +1657,8 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return
             }
             tf.wasNullBeforeEdit = (currentVal == nil)
+            tf.didMutateTextDuringEdit = false
+            tf.forceNullOnCommit = false
             if let val = currentVal {
                 tf.stringValue = val
             } else {
@@ -1646,15 +1694,121 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             installEscapeMonitor(for: tf)
         }
 
+        func updateFocusedCell(row: Int?, dataCol: Int?) {
+            let oldRow = focusedCellRow
+            let oldCol = focusedDataColumnIndex
+            if oldRow == row && oldCol == dataCol { return }
+            focusedCellRow = row
+            focusedDataColumnIndex = dataCol
+
+            if let r = oldRow, let c = oldCol,
+               let (tv, vCol) = tableAndVisualCol(forDataCol: c),
+               let oldCell = tv.view(atColumn: vCol, row: r, makeIfNecessary: false) as? FastGridCellView
+            {
+                oldCell.setFocusedCell(false)
+            }
+            if let r = row, let c = dataCol,
+               let (tv, vCol) = tableAndVisualCol(forDataCol: c)
+            {
+                tv.scrollColumnToVisible(vCol)
+                tv.scrollRowToVisible(r)
+                if let newCell = tv.view(atColumn: vCol, row: r, makeIfNecessary: false) as? FastGridCellView {
+                    newCell.setFocusedCell(true)
+                }
+            }
+        }
+
         func handleDirectSingleClick(in sourceTable: NSTableView, row: Int, visualCol: Int) {
             clearSelectedColumnIfNeeded()
-            guard parent.isEditable,
-                  parent.singleClickToEdit,
-                  row >= 0, row < totalRowCount,
-                  visualCol >= 0, visualCol < sourceTable.tableColumns.count,
-                  let dataCol = dataColIndex(for: sourceTable.tableColumns[visualCol])
+            guard row >= 0, row < totalRowCount,
+                  visualCol >= 0, visualCol < sourceTable.tableColumns.count
             else { return }
+            guard let dataCol = dataColIndex(for: sourceTable.tableColumns[visualCol]) else {
+                // Clicked the `#` row-number column: clear focused cell so Cmd+C copies full row(s)
+                updateFocusedCell(row: nil, dataCol: nil)
+                return
+            }
+            updateFocusedCell(row: row, dataCol: dataCol)
+            guard parent.isEditable, parent.singleClickToEdit else { return }
             beginEditing(row: row, dataCol: dataCol, isSingleClick: true)
+        }
+
+        func handleGridKeyDown(_ event: NSEvent, in sourceTable: NSTableView) -> Bool {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let visibleCols = visibleDataColumnIndices()
+            guard !visibleCols.isEmpty, totalRowCount > 0 else { return false }
+
+            let currentRow: Int = {
+                if let r = focusedCellRow, r >= 0, r < totalRowCount { return r }
+                if sourceTable.selectedRow >= 0 && sourceTable.selectedRow < totalRowCount { return sourceTable.selectedRow }
+                return 0
+            }()
+
+            // Left / Right Arrow -> move 2D focused cell across visible data columns
+            if (event.keyCode == 123 || event.keyCode == 124) && flags.isDisjoint(with: [.command, .control, .option]) {
+                let delta = event.keyCode == 124 ? 1 : -1
+                let nextDataCol: Int
+                if let curCol = focusedDataColumnIndex, let curIdx = visibleCols.firstIndex(of: curCol) {
+                    let nextIdx = max(0, min(visibleCols.count - 1, curIdx + delta))
+                    nextDataCol = visibleCols[nextIdx]
+                } else {
+                    nextDataCol = delta > 0 ? visibleCols[0] : visibleCols[visibleCols.count - 1]
+                }
+                if sourceTable.selectedRow != currentRow {
+                    sourceTable.selectRowIndexes(IndexSet(integer: currentRow), byExtendingSelection: false)
+                }
+                updateFocusedCell(row: currentRow, dataCol: nextDataCol)
+                return true
+            }
+
+            // Up / Down Arrow -> keep focused column synced when stepping rows
+            if (event.keyCode == 125 || event.keyCode == 126) && flags.isDisjoint(with: [.command, .control, .option]) {
+                let delta = event.keyCode == 125 ? 1 : -1
+                let nextRow = max(0, min(totalRowCount - 1, currentRow + delta))
+                if nextRow != currentRow {
+                    sourceTable.selectRowIndexes(IndexSet(integer: nextRow), byExtendingSelection: false)
+                    let col = focusedDataColumnIndex ?? visibleCols.first
+                    updateFocusedCell(row: nextRow, dataCol: col)
+                }
+                return true
+            }
+
+            // Return / Enter -> begin inline edit on focused cell
+            if (event.keyCode == 36 || event.keyCode == 76) && flags.isDisjoint(with: [.command, .control, .option]) {
+                let targetCol = focusedDataColumnIndex ?? visibleCols.first
+                if let col = targetCol, parent.isEditable {
+                    updateFocusedCell(row: currentRow, dataCol: col)
+                    beginEditing(row: currentRow, dataCol: col, isSingleClick: false)
+                    return true
+                }
+            }
+
+            // Space -> Quick Look (open CellDetailEditorSheet) for focused cell
+            if event.keyCode == 49 && flags.isDisjoint(with: [.command, .control, .option, .shift]) {
+                if let col = focusedDataColumnIndex ?? visibleCols.first,
+                   col >= 0, col < parent.result.columns.count,
+                   let inspect = parent.onInspectCell
+                {
+                    let colName = parent.result.columns[col]
+                    let colType = effectiveColumnType(forDataCol: col)
+                    let currentVal = effectiveValue(row: currentRow, col: col)
+                    inspect(currentRow, col, colName, colType, currentVal)
+                    return true
+                }
+            }
+
+            // Option + Delete -> set focused cell to NULL
+            if event.keyCode == 51 && flags == .option {
+                if let col = focusedDataColumnIndex,
+                   parent.isEditable,
+                   isColumnEditable(col)
+                {
+                    parent.onCellEdited(currentRow, col, nil)
+                    return true
+                }
+            }
+
+            return false
         }
 
         func handleCommandClick(in sourceTable: NSTableView, row: Int, visualCol: Int) -> Bool {
@@ -1814,6 +1968,12 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             return true
         }
 
+        func controlTextDidChange(_ obj: Notification) {
+            if let tf = obj.object as? EditableGridTextField {
+                tf.didMutateTextDuringEdit = true
+            }
+        }
+
         func controlTextDidEndEditing(_ obj: Notification) {
             removeEscapeMonitor()
             guard let tf = obj.object as? EditableGridTextField else { return }
@@ -1862,7 +2022,9 @@ struct VirtualizedDataGrid: NSViewRepresentable {
 
             guard tf.rowIndex >= 0, tf.colIndex >= 0 else { return }
             let raw = tf.stringValue
-            if tf.wasNullBeforeEdit && raw.isEmpty {
+            let shouldWriteNull = tf.forceNullOnCommit || (tf.wasNullBeforeEdit && raw.isEmpty && !tf.didMutateTextDuringEdit)
+            tf.forceNullOnCommit = false
+            if shouldWriteNull {
                 tf.stringValue = isDraftRow(tf.rowIndex) ? "DEFAULT / NULL" : "NULL"
                 tf.font = Self.nullFont
                 if let cell = tf.superview as? FastGridCellView {
@@ -1875,8 +2037,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 parent.onCellEdited(tf.rowIndex, tf.colIndex, nil)
                 return
             }
-            let newValue: String? = (tf.wasNullBeforeEdit && raw.isEmpty) ? nil : raw
-            parent.onCellEdited(tf.rowIndex, tf.colIndex, newValue)
+            parent.onCellEdited(tf.rowIndex, tf.colIndex, raw)
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
@@ -2479,7 +2640,7 @@ struct VirtualizedDataGrid: NSViewRepresentable {
             NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         }
 
-        func copyCurrentSelectionAsTSV(in sourceTable: NSTableView) {
+        func copyCurrentSelectionAsTSV(in sourceTable: NSTableView, forceFullRows: Bool = false) {
             if let selCol = selectedDataColumnIndex,
                selCol >= 0, selCol < parent.result.columns.count
             {
@@ -2492,8 +2653,18 @@ struct VirtualizedDataGrid: NSViewRepresentable {
                 return
             }
             let selected = sourceTable.selectedRowIndexes
-            let rowIndices = Array(selected).filter { $0 >= 0 && $0 < parent.result.rows.count }
+            let rowIndices = Array(selected).filter { $0 >= 0 && $0 < totalRowCount }
             guard !rowIndices.isEmpty else { return }
+            if !forceFullRows,
+               rowIndices.count == 1,
+               let focusedCol = focusedDataColumnIndex,
+               focusedCol >= 0, focusedCol < parent.result.columns.count
+            {
+                let val = effectiveValue(row: rowIndices[0], col: focusedCol) ?? "NULL"
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(val, forType: .string)
+                return
+            }
             let visibleCols = visibleDataColumnIndices()
             let lines: [String] = rowIndices.map { rowIdx in
                 visibleCols.map { colIdx in

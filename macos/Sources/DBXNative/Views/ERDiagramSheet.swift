@@ -590,7 +590,7 @@ struct ERDiagramSheet: View {
         let virtualW = max(1600, canvasBounds.maxX + 420)
         let virtualH = max(1100, canvasBounds.maxY + 420)
 
-        return GeometryReader { _ in
+        return GeometryReader { geo in
             ZStack(alignment: .topLeading) {
                 // 空白背景点击取消选中 & 拖拽平移
                 Color.clear
@@ -685,8 +685,16 @@ struct ERDiagramSheet: View {
                             height: canvasOffset.height + dy
                         )
                     },
-                    onZoom: { delta in
-                        zoomScale = min(2.0, max(0.35, zoomScale + delta))
+                    onZoom: { delta, focal in
+                        let oldZoom = zoomScale
+                        let newZoom = min(2.0, max(0.15, oldZoom + delta))
+                        guard abs(newZoom - oldZoom) > 0.0001 else { return }
+                        let ratio = newZoom / oldZoom
+                        canvasOffset = CGSize(
+                            width: focal.x - (focal.x - canvasOffset.width) * ratio,
+                            height: focal.y - (focal.y - canvasOffset.height) * ratio
+                        )
+                        zoomScale = newZoom
                     }
                 )
             }
@@ -697,7 +705,16 @@ struct ERDiagramSheet: View {
                         if pinchBaseZoom == nil {
                             pinchBaseZoom = base
                         }
-                        zoomScale = min(2.0, max(0.35, base * value))
+                        let oldZoom = zoomScale
+                        let newZoom = min(2.0, max(0.15, base * value))
+                        guard abs(newZoom - oldZoom) > 0.0001 else { return }
+                        let focal = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+                        let ratio = newZoom / oldZoom
+                        canvasOffset = CGSize(
+                            width: focal.x - (focal.x - canvasOffset.width) * ratio,
+                            height: focal.y - (focal.y - canvasOffset.height) * ratio
+                        )
+                        zoomScale = newZoom
                     }
                     .onEnded { _ in
                         pinchBaseZoom = nil
@@ -2157,7 +2174,7 @@ struct ERDiagramSheet: View {
 /// 监听画布区域内的触控板/Magic Mouse 滑动与 ⌘+滚轮缩放（不拦截点击与拖拽事件）
 private struct ERDScrollWheelMonitor: NSViewRepresentable {
     let onPan: (CGFloat, CGFloat) -> Void
-    let onZoom: (CGFloat) -> Void
+    let onZoom: (CGFloat, CGPoint) -> Void
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
@@ -2177,7 +2194,7 @@ private struct ERDScrollWheelMonitor: NSViewRepresentable {
 
     final class MonitorView: NSView {
         var onPan: ((CGFloat, CGFloat) -> Void)?
-        var onZoom: ((CGFloat) -> Void)?
+        var onZoom: ((CGFloat, CGPoint) -> Void)?
         private var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? {
@@ -2204,10 +2221,11 @@ private struct ERDScrollWheelMonitor: NSViewRepresentable {
                     return event
                 }
                 let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
-                if event.modifierFlags.contains(.command) {
+                if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
                     let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.004 : 0.04)
                     if delta != 0 {
-                        self.onZoom?(delta)
+                        let swiftUIFocal = CGPoint(x: localPoint.x, y: self.bounds.height - localPoint.y)
+                        self.onZoom?(delta, swiftUIFocal)
                         return nil
                     }
                 } else {

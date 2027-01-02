@@ -199,6 +199,7 @@ struct ImportDataSheet: View {
     @State private var isParsingFile: Bool = false
     @State private var importError: String?
     @State private var isImporting: Bool = false
+    @State private var showDestructiveImportConfirm: Bool = false
     @State private var importTask: Task<Void, Never>?
     @State private var importSucceeded: Bool = false
     @State private var importedRowCount: Int = 0
@@ -355,6 +356,22 @@ struct ImportDataSheet: View {
             parseTask = nil
             importTask?.cancel()
             importTask = nil
+        }
+        .alert(
+            importMode == .copy ? "确认清空目标表并重新导入？" : "确认按导入文件批量删除目标表记录？",
+            isPresented: $showDestructiveImportConfirm
+        ) {
+            Button("取消", role: .cancel) {}
+            Button(importMode == .copy ? "清空并导入" : "确认删除", role: .destructive) {
+                importTask?.cancel()
+                importTask = Task { await executeImport() }
+            }
+        } message: {
+            if importMode == .copy {
+                Text("当前选择了「复制」模式，开始前将先清空表「\(target.tableName)」中的全部现有数据，再导入新数据。此操作不可撤销。")
+            } else {
+                Text("当前选择了「删除」模式，将根据匹配主键删除表「\(target.tableName)」中对应的记录。此操作不可撤销。")
+            }
         }
     }
 
@@ -1030,10 +1047,15 @@ struct ImportDataSheet: View {
                 .disabled(isImporting || !canProceedNext || currentStepPos >= activeSteps.count - 1)
 
                 Button("开始") {
-                    importTask?.cancel()
-                    importTask = Task { await executeImport() }
+                    if importMode == .copy || importMode == .delete {
+                        showDestructiveImportConfirm = true
+                    } else {
+                        importTask?.cancel()
+                        importTask = Task { await executeImport() }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint((importMode == .copy || importMode == .delete) ? .red : nil)
                 .disabled(!canStartImport)
             }
         }
@@ -1052,6 +1074,7 @@ struct ImportDataSheet: View {
         fileURL = url
         selectedSheetIndex = 0
         workbookSheets = []
+        mappings = []
         reparseCurrentSource()
     }
 
@@ -1281,8 +1304,35 @@ struct ImportDataSheet: View {
     }
 
     private func rebuildMappings() {
-        var usedTargets = Set<String>()
+        let validTargetNames = Set(targetColumns.map(\.name))
+        let existingBySourceName: [String: FieldMappingRow] = Dictionary(
+            mappings.compactMap { row in
+                guard row.sourceIndex != nil else { return nil }
+                return (row.sourceName.lowercased(), row)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let preservedVirtualRows = mappings.filter { row in
+            row.sourceIndex == nil && (row.targetColumn.isEmpty || validTargetNames.contains(row.targetColumn))
+        }
+
+        var usedTargets = Set<String>(preservedVirtualRows.map(\.targetColumn).filter { !$0.isEmpty })
         var result: [FieldMappingRow] = parsedColumns.enumerated().map { idx, srcName in
+            if let existing = existingBySourceName[srcName.lowercased()],
+               existing.targetColumn.isEmpty || validTargetNames.contains(existing.targetColumn)
+            {
+                if !existing.targetColumn.isEmpty {
+                    usedTargets.insert(existing.targetColumn)
+                }
+                return FieldMappingRow(
+                    id: "src:\(idx)",
+                    sourceIndex: idx,
+                    sourceName: srcName,
+                    targetColumn: existing.targetColumn,
+                    isPrimaryKey: existing.isPrimaryKey,
+                    valueStrategy: existing.valueStrategy
+                )
+            }
             let matched = targetColumns.first { $0.name.caseInsensitiveCompare(srcName) == .orderedSame }
             let targetName: String
             let isPK: Bool
@@ -1306,22 +1356,26 @@ struct ImportDataSheet: View {
             )
         }
 
-        // 若目标表存在字符/UUID 主键且源文件中无此列，自动补充虚拟生成列（默认生成 UUID）
-        var virtualPKRows: [FieldMappingRow] = []
-        for col in targetColumns where col.isPrimaryKey && !col.isAutoIncrement && col.isStringOrUUIDType && !usedTargets.contains(col.name) {
-            usedTargets.insert(col.name)
-            virtualPKRows.append(
-                FieldMappingRow(
-                    id: "gen:\(col.name)",
-                    sourceIndex: nil,
-                    sourceName: "<自动生成>",
-                    targetColumn: col.name,
-                    isPrimaryKey: true,
-                    valueStrategy: col.preferredUUIDCompact ? .uuid32 : .uuid36
+        if !preservedVirtualRows.isEmpty {
+            result.insert(contentsOf: preservedVirtualRows, at: 0)
+        } else {
+            // 若目标表存在字符/UUID 主键且源文件中无此列，自动补充虚拟生成列（默认生成 UUID）
+            var virtualPKRows: [FieldMappingRow] = []
+            for col in targetColumns where col.isPrimaryKey && !col.isAutoIncrement && col.isStringOrUUIDType && !usedTargets.contains(col.name) {
+                usedTargets.insert(col.name)
+                virtualPKRows.append(
+                    FieldMappingRow(
+                        id: "gen:\(col.name)",
+                        sourceIndex: nil,
+                        sourceName: "<自动生成>",
+                        targetColumn: col.name,
+                        isPrimaryKey: true,
+                        valueStrategy: col.preferredUUIDCompact ? .uuid32 : .uuid36
+                    )
                 )
-            )
+            }
+            result.insert(contentsOf: virtualPKRows, at: 0)
         }
-        result.insert(contentsOf: virtualPKRows, at: 0)
         mappings = result
     }
 

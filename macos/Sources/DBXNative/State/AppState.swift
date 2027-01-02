@@ -207,11 +207,15 @@ final class AppState {
     var pendingRowDeletePrompt: PendingRowDeletePrompt?
     var statusMessage: String = "就绪 — 请展开连接或点击左上角“+”新建" {
         didSet {
-            guard statusMessage != oldValue else { return }
+            let trimmed = statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isWarning = Self.warningToastPrefixes.contains { trimmed.hasPrefix($0) }
+            guard statusMessage != oldValue || isWarning else { return }
             maybeAutoToast(for: statusMessage)
         }
     }
     var errorMessage: String?
+
+    private static let warningToastPrefixes = ["已拦截", "连接失败", "保存失败", "写入失败", "加载失败"]
 
     var activeToast: ToastItem?
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
@@ -253,9 +257,25 @@ final class AppState {
     private func maybeAutoToast(for message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let warningPrefixes = ["已拦截", "连接失败", "保存失败", "写入失败", "加载失败"]
-        if warningPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
-            showToast(trimmed, systemImage: "exclamationmark.triangle.fill", isWarning: true, duration: 3.0)
+        if Self.warningToastPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !detail.isEmpty && trimmed.count <= 12 {
+                let firstLine = detail.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? detail
+                let preview = firstLine.count > 88 ? String(firstLine.prefix(88)) + "…" : firstLine
+                showToast(
+                    "\(trimmed)：\(preview)",
+                    systemImage: "exclamationmark.triangle.fill",
+                    isWarning: true,
+                    duration: 4.5,
+                    undoTitle: "复制详情",
+                    onUndo: {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(detail, forType: .string)
+                    }
+                )
+            } else {
+                showToast(trimmed, systemImage: "exclamationmark.triangle.fill", isWarning: true, duration: 3.5)
+            }
             return
         }
         let infoPrefixes = [

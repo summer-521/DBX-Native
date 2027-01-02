@@ -568,14 +568,45 @@ struct SQLResultPanelView: View {
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
+                        let displayPendingEdits: [CellCoordinate: String?] = {
+                            guard !isViewingPinned else { return [:] }
+                            guard isFilteringRows, let cache = filteredRowCache else { return tab.pendingEdits }
+                            var mapped: [CellCoordinate: String?] = [:]
+                            for (displayRow, srcRow) in cache.sourceRowIndices.enumerated() {
+                                for (coord, val) in tab.pendingEdits where coord.row == srcRow {
+                                    mapped[CellCoordinate(row: displayRow, col: coord.col)] = val
+                                }
+                            }
+                            return mapped
+                        }()
+                        let displayPendingDeletes: Set<Int> = {
+                            guard !isViewingPinned else { return [] }
+                            guard isFilteringRows, let cache = filteredRowCache else { return tab.pendingDeletes }
+                            var mapped: Set<Int> = []
+                            for (displayRow, srcRow) in cache.sourceRowIndices.enumerated() where tab.pendingDeletes.contains(srcRow) {
+                                mapped.insert(displayRow)
+                            }
+                            return mapped
+                        }()
+                        let displayPendingExprs: Set<CellCoordinate> = {
+                            guard !isViewingPinned else { return [] }
+                            guard isFilteringRows, let cache = filteredRowCache else { return tab.pendingExpressionCells }
+                            var mapped: Set<CellCoordinate> = []
+                            for (displayRow, srcRow) in cache.sourceRowIndices.enumerated() {
+                                for coord in tab.pendingExpressionCells where coord.row == srcRow {
+                                    mapped.insert(CellCoordinate(row: displayRow, col: coord.col))
+                                }
+                            }
+                            return mapped
+                        }()
                         VirtualizedDataGrid(
                             result: displayResult,
-                            pendingEdits: (isFilteringRows || isViewingPinned) ? [:] : tab.pendingEdits,
+                            pendingEdits: displayPendingEdits,
                             pendingInserts: (isFilteringRows || isViewingPinned) ? [] : tab.pendingInserts,
-                            pendingDeletes: (isFilteringRows || isViewingPinned) ? [] : tab.pendingDeletes,
-                            pendingExpressionCells: (isFilteringRows || isViewingPinned) ? [] : tab.pendingExpressionCells,
+                            pendingDeletes: displayPendingDeletes,
+                            pendingExpressionCells: displayPendingExprs,
                             rowHeight: appState.preferences.gridDensity.rowHeight,
-                            isEditable: tabCanEdit && !isFilteringRows && !isViewingPinned,
+                            isEditable: tabCanEdit && !isViewingPinned,
                             editableColumnNames: editableColSet,
                             singleClickToEdit: appState.preferences.gridSingleClickToEdit,
                             isPostgreSQL: appState.isPostgreSQL(connectionID: tab.connectionID),
@@ -592,7 +623,8 @@ struct SQLResultPanelView: View {
                             pinnedColumns: tab.pinnedColumns,
                             selectedRowIndex: tabSelectedRowBinding,
                             onCellEdited: { row, col, newValue in
-                                appState.recordCellEdit(row: row, col: col, newValue: newValue)
+                                let srcRow = sourceRowIndex(forDisplayRow: row)
+                                appState.recordCellEdit(row: srcRow, col: col, newValue: newValue)
                             },
                             onDeleteRows: { rows in
                                 let mapped = rows.map { sourceRowIndex(forDisplayRow: $0) }

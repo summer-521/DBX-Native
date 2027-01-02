@@ -746,24 +746,33 @@ struct SidebarPanelView: View {
                     isSelected: isSelected,
                     onToggleExpand: toggleExpand,
                     onSingleClick: {
-                        if profile.engine == .postgresql {
-                            Task {
-                                await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name)
-                                await appState.showObjectBrowser(
-                                    connectionID: profile.id,
-                                    database: db.name,
-                                    schema: appState.selectedSchema ?? "public",
-                                    filter: .all
-                                )
-                            }
-                        } else {
-                            Task {
-                                await appState.showObjectBrowser(
-                                    connectionID: profile.id,
-                                    database: db.name,
-                                    schema: nil,
-                                    filter: .all
-                                )
+                        appState.selectedProfileID = profile.id
+                        appState.selectedDatabase = db.name
+                        if profile.engine != .postgresql {
+                            appState.selectedSchema = nil
+                        }
+                        let shouldShowBrowser = appState.showingObjectBrowser
+                            || (appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.isEmpty && appState.activeDesignerID == nil)
+                        if shouldShowBrowser {
+                            if profile.engine == .postgresql {
+                                Task {
+                                    await appState.expandAndLoadDatabase(connectionID: profile.id, database: db.name)
+                                    await appState.showObjectBrowser(
+                                        connectionID: profile.id,
+                                        database: db.name,
+                                        schema: appState.selectedSchema ?? "public",
+                                        filter: .all
+                                    )
+                                }
+                            } else {
+                                Task {
+                                    await appState.showObjectBrowser(
+                                        connectionID: profile.id,
+                                        database: db.name,
+                                        schema: nil,
+                                        filter: .all
+                                    )
+                                }
                             }
                         }
                     },
@@ -993,13 +1002,20 @@ struct SidebarPanelView: View {
                 isSelected: isSelected,
                 onToggleExpand: toggleExpand,
                 onSingleClick: {
-                    Task {
-                        await appState.showObjectBrowser(
-                            connectionID: profile.id,
-                            database: db.name,
-                            schema: schema,
-                            filter: .all
-                        )
+                    appState.selectedProfileID = profile.id
+                    appState.selectedDatabase = db.name
+                    appState.selectedSchema = schema
+                    let shouldShowBrowser = appState.showingObjectBrowser
+                        || (appState.sqlTabs.filter { !appState.detachedTabIDs.contains($0.id) }.isEmpty && appState.activeDesignerID == nil)
+                    if shouldShowBrowser {
+                        Task {
+                            await appState.showObjectBrowser(
+                                connectionID: profile.id,
+                                database: db.name,
+                                schema: schema,
+                                filter: .all
+                            )
+                        }
                     }
                 },
                 onDoubleClick: toggleExpand
@@ -1786,19 +1802,19 @@ private struct SidebarRowView<Label: View>: View {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
-                    .frame(width: 14, height: 22)
+                    .frame(width: 20, height: 22)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         onToggleExpand?()
                     }
             } else {
                 Spacer()
-                    .frame(width: 14)
+                    .frame(width: 20)
             }
 
             label(isSelected)
         }
-        .padding(.leading, CGFloat(depth) * 14 + 4)
+        .padding(.leading, CGFloat(depth) * 14 + 2)
         .padding(.trailing, 8)
         .frame(height: 22)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1809,6 +1825,9 @@ private struct SidebarRowView<Label: View>: View {
             in: RoundedRectangle(cornerRadius: 5)
         )
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityValue(hasChevron ? (isExpanded ? "已展开" : "已折叠") : "")
         .onHover { hovering in
             isHovered = hovering
         }

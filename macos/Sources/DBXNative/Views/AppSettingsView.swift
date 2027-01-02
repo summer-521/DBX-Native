@@ -234,9 +234,15 @@ struct AppSettingsView: View {
                     Text("1000 条 / 页").tag(1000)
                     Text("2000 条 / 页").tag(2000)
                 }
+                Picker("无选中文本时 ⌘↩ 执行范围", selection: $appState.preferences.sqlRunShortcutScope) {
+                    ForEach(SQLRunShortcutScope.allCases) { scope in
+                        Text(scope.displayName).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
                 Picker("单元格编辑触发方式", selection: $appState.preferences.gridSingleClickToEdit) {
                     Text("单击编辑").tag(true)
-                    Text("双击编辑").tag(false)
+                    Text("双击编辑（推荐）").tag(false)
                 }
                 .pickerStyle(.segmented)
                 Picker("数据网格行高密度", selection: $appState.preferences.gridDensity) {

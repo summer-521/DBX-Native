@@ -146,9 +146,13 @@ struct SQLWorkspacePanelView: View {
                         }
                         .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 210)
                         .onAppear {
+                            editorController.runCurrentStatementByDefault = (appState.preferences.sqlRunShortcutScope == .currentStatement)
                             editorController.statementAtCursorResolver = { [backend = appState.backend] sql, offset in
                                 backend.findSQLStatementAtCursor(engine: tabEngine, sql: sql, utf16Offset: offset)
                             }
+                        }
+                        .onChange(of: appState.preferences.sqlRunShortcutScope) { _, newScope in
+                            editorController.runCurrentStatementByDefault = (newScope == .currentStatement)
                         }
                         .onChange(of: queryTab.connectionID) { _, newConnID in
                             let newEngine = appState.engine(for: newConnID)
@@ -575,12 +579,21 @@ struct SQLWorkspacePanelView: View {
                     }
                     .disabled(!hasContent)
                 } label: {
+                    let runCurrentDefault = appState.preferences.sqlRunShortcutScope == .currentStatement
                     Label(
-                        editorController.hasSelection ? "运行已选中" : "运行全部",
+                        editorController.hasSelection
+                            ? "运行已选中"
+                            : (runCurrentDefault ? "运行当前语句" : "运行全部"),
                         systemImage: "play.fill"
                     )
                 } primaryAction: {
-                    let override = editorController.hasSelection ? editorController.selectedText : nil
+                    let override: String? = if editorController.hasSelection {
+                        editorController.selectedText
+                    } else if appState.preferences.sqlRunShortcutScope == .currentStatement {
+                        editorController.currentStatementAtCursor()
+                    } else {
+                        nil
+                    }
                     Task { await appState.runCurrentSQL(overrideSQL: override) }
                 }
                 .buttonStyle(.borderedProminent)
@@ -592,7 +605,11 @@ struct SQLWorkspacePanelView: View {
                 .help(
                     currentProfile?.environment == .prod
                         ? "当前为生产环境 (PROD)！请谨慎执行 SQL (⌘↩)"
-                        : (editorController.hasSelection ? "点击执行选中 SQL (⌘↩)，点击箭头展开更多执行选项" : "点击执行全部 SQL (⌘↩)，点击箭头展开更多执行选项")
+                        : (editorController.hasSelection
+                            ? "点击执行选中 SQL (⌘↩)，点击箭头展开更多执行选项"
+                            : (appState.preferences.sqlRunShortcutScope == .currentStatement
+                                ? "点击执行当前光标语句 (⌘↩)，⇧⌘↩ 执行全部，可在偏好设置中调整默认范围"
+                                : "点击执行全部 SQL (⌘↩)，⌥⌘↩ 执行当前语句，可在偏好设置中调整默认范围"))
                 )
 
                 if editorController.hasSelection {

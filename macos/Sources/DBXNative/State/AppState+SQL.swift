@@ -301,7 +301,7 @@ extension AppState {
 
     private func closeTabsBatch(_ targets: [SQLWorkspaceTab], preferredActiveID: UUID?) {
         guard !targets.isEmpty else { return }
-        let dirtyTargets = targets.filter { !$0.pendingEdits.isEmpty || !$0.pendingInserts.isEmpty }
+        let dirtyTargets = targets.filter { $0.hasAnyPendingGridChanges || $0.isModified }
         let performClose: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
             let targetIDs = Set(targets.map(\.id))
@@ -313,6 +313,10 @@ extension AppState {
                     let sid = tab.id.uuidString
                     Task { await self.backend.closeTransactionSession(sessionId: sid) }
                 }
+                self.recentlyClosedTabs.append(tab)
+            }
+            if self.recentlyClosedTabs.count > 20 {
+                self.recentlyClosedTabs.removeFirst(self.recentlyClosedTabs.count - 20)
             }
             self.sqlTabs.removeAll { targetIDs.contains($0.id) }
             self.persistSessionTabs()
@@ -1340,13 +1344,18 @@ extension AppState {
         Task { await backend.cancelQuery(queryId: prevQueryID) }
         if let idx = tabIndex(for: queryKey) {
             let wasTx = sqlTabs[idx].manualTransactionMode && sqlTabs[idx].hasOpenTransaction
+            let hasUncommittedWrites = sqlTabs[idx].hasUncommittedTxChanges
             let sessionID = sqlTabs[idx].id.uuidString
-            if wasTx {
+            if wasTx && !hasUncommittedWrites {
                 sqlTabs[idx].hasOpenTransaction = false
                 sqlTabs[idx].manualTransactionMode = false
                 Task { await backend.closeTransactionSession(sessionId: sessionID) }
             }
-            sqlTabs[idx].statusMessage = wasTx ? "查询已取消（事务会话已自动断开并回滚）" : "查询已取消"
+            if wasTx && hasUncommittedWrites {
+                sqlTabs[idx].statusMessage = "查询已取消（手动事务仍保持打开，请确认提交或回滚）"
+            } else {
+                sqlTabs[idx].statusMessage = wasTx ? "查询已取消（空事务会话已关闭）" : "查询已取消"
+            }
             appendExecutionLog(
                 QueryLogEntry(
                     timestamp: Date(),
@@ -1355,7 +1364,9 @@ extension AppState {
                     durationMs: 0,
                     affectedRows: 0,
                     rowCount: 0,
-                    message: wasTx ? "用户手动中止了查询，独占事务会话已断开并回滚" : "用户手动中止了查询执行"
+                    message: (wasTx && hasUncommittedWrites)
+                        ? "用户手动中止了查询，未提交的手动事务已保留"
+                        : (wasTx ? "用户手动中止了查询，独占事务会话已关闭" : "用户手动中止了查询执行")
                 ),
                 toTabAt: idx
             )
@@ -2141,7 +2152,25 @@ extension AppState {
                         sqlTabs[idx].pendingEdits = [:]
                     }
                     sqlTabs[idx].errorMessage = formatted
-                    sqlTabs[idx].lastErrorLocation = (parsedLoc.line != nil || parsedLoc.offset != nil) ? parsedLoc : nil
+                    let adjustedLoc: SQLErrorLocation? = {
+                        guard parsedLoc.line != nil || parsedLoc.offset != nil else { return nil }
+                        let fullSQL = sqlTabs[idx].sqlText
+                        guard !fullSQL.isEmpty, currentStmtSQL != fullSQL,
+                              let range = fullSQL.range(of: currentStmtSQL)
+                        else {
+                            return parsedLoc
+                        }
+                        let prefixText = fullSQL[..<range.lowerBound]
+                        let lineDelta = prefixText.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+                        let charDelta = prefixText.utf16.count
+                        return SQLErrorLocation(
+                            cleanMessage: parsedLoc.cleanMessage,
+                            line: parsedLoc.line.map { $0 + lineDelta },
+                            column: parsedLoc.column,
+                            offset: parsedLoc.offset.map { $0 + charDelta }
+                        )
+                    }()
+                    sqlTabs[idx].lastErrorLocation = adjustedLoc
                     sqlTabs[idx].statusMessage = execList.count > 1
                         ? "第 \(currentStmtIdx + 1)/\(execList.count) 条语句出错（已保留前序结果）"
                         : "查询出错"

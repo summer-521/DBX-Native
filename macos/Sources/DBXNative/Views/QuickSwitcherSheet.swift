@@ -182,7 +182,7 @@ struct QuickSwitcherSheet: View {
         ))
         list.append(QuickSwitchEntry(
             id: "act::shortcuts",
-            title: "快捷键速查表 (⌘/)",
+            title: "快捷键速查表 (⌥⌘/)",
             subtitle: "查看导航、标签页、SQL 编辑与数据网格的全部快捷键",
             badge: "命令",
             systemImage: "keyboard",

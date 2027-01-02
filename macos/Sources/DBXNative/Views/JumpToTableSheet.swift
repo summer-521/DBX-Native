@@ -117,14 +117,25 @@ struct JumpToTableSheet: View {
                             performJump()
                         }
                     }
+                    .onKeyPress(.downArrow) {
+                        stepSelection(delta: 1)
+                        return .handled
+                    }
+                    .onKeyPress(.upArrow) {
+                        stepSelection(delta: -1)
+                        return .handled
+                    }
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
             }
             .padding(.horizontal, 12)
@@ -283,9 +294,29 @@ struct JumpToTableSheet: View {
         .task(id: request.id) {
             await loadTables()
         }
+        .onChange(of: searchText) { _, _ in
+            let matches = filteredTables
+            if !matches.contains(where: { $0.name == selectedTableName }) {
+                selectedTableName = matches.first?.name ?? ""
+            }
+        }
         .onChange(of: selectedTableName) { _, newTable in
             guard !newTable.isEmpty else { return }
             Task { await loadColumns(for: newTable) }
+        }
+    }
+
+    private func stepSelection(delta: Int) {
+        let matches = filteredTables
+        guard !matches.isEmpty else {
+            selectedTableName = ""
+            return
+        }
+        if let idx = matches.firstIndex(where: { $0.name == selectedTableName }) {
+            let nextIdx = (idx + delta + matches.count) % matches.count
+            selectedTableName = matches[nextIdx].name
+        } else {
+            selectedTableName = matches[0].name
         }
     }
 

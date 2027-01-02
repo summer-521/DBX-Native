@@ -253,9 +253,22 @@ struct DBXNativeApp: App {
                 }
             }
             CommandMenu("查询") {
-                Button("执行选中 / 当前 SQL") {
+                Button(appState.preferences.sqlRunShortcutScope == .currentStatement ? "执行选中 / 当前语句" : "执行选中 / 全部 SQL") {
                     let sel = appState.activeEditorSelectedSQL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task { await appState.runCurrentSQL(overrideSQL: sel.isEmpty ? nil : sel) }
+                    if !sel.isEmpty {
+                        Task { await appState.runCurrentSQL(overrideSQL: sel) }
+                    } else if appState.preferences.sqlRunShortcutScope == .currentStatement {
+                        let sql = appState.activeTab?.sqlText ?? ""
+                        let engine = appState.engine(for: appState.activeTab?.connectionID ?? "")
+                        let stmt = appState.backend.findSQLStatementAtCursor(
+                            engine: engine,
+                            sql: sql,
+                            utf16Offset: sql.utf16.count
+                        ).trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await appState.runCurrentSQL(overrideSQL: stmt.isEmpty ? nil : stmt) }
+                    } else {
+                        Task { await appState.runCurrentSQL(overrideSQL: nil) }
+                    }
                 }
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(appState.activeProfile?.engine.isSQL != true)

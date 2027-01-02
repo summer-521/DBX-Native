@@ -587,7 +587,7 @@ private struct ShortcutCheatSheetView: View {
             ShortcutRow(keys: "⌘1 – ⌘9", title: "直达第 1 至第 9 个标签页"),
         ]),
         ShortcutGroup(title: "SQL 编辑与执行", icon: "terminal", items: [
-            ShortcutRow(keys: "⌘↩", title: "执行选中 SQL（无选中时执行全部）"),
+            ShortcutRow(keys: "⌘↩", title: "执行选中 SQL（无选中按设置执行当前语句或全部）"),
             ShortcutRow(keys: "⌥⌘↩", title: "执行当前光标所在语句"),
             ShortcutRow(keys: "⇧⌘↩", title: "执行编辑器中的全部 SQL"),
             ShortcutRow(keys: "⌘.", title: "中止当前正在执行的查询"),
